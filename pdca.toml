@@ -451,12 +451,14 @@ repo = "getwyrd/nl-shell"
 # specs are all `v1.md`, so paths must be kept.
 #   - Exported with `git archive` from nl-shell's main (base_remote + its single branch
 #     target), never from the working tree: local edits or a topic branch in
-#     ../nl-shell can't leak in. The revision is FETCH_HEAD after `fetch origin main`
-#     (a single-branch clone records no origin/main); only if the fetch fails does it
-#     fall back to the local origin/main ref. COMMIT holds the revision on line 1 and
+#     ../nl-shell can't leak in. main is fetched into a per-invocation ref (not the
+#     shared FETCH_HEAD, which a concurrent fetch can overwrite; a single-branch clone
+#     records no origin/main either), deleted afterwards; only if the fetch fails does
+#     it fall back to the local origin/main ref. COMMIT holds the revision on line 1 and
 #     how it was obtained on line 2 ("fetched" or "cached origin/main (fetch failed)").
-#   - The previous snapshot is removed first, and the new one is built in a temp dir and
-#     moved in only after every step succeeds: a re-plan drops ADRs/specs removed
+#   - The previous snapshot is removed first (stop if that fails), and the new one is
+#     staged under $PDCA_SOURCES (same filesystem, so the final mv is an atomic rename)
+#     and moved in only after every step succeeds: a re-plan drops ADRs/specs removed
 #     upstream, and a failed or partial export leaves NO sources/design/ (never stale or
 #     partial docs) and exits nonzero, which `_command` logs.
 #   - No pipes (POSIX sh has no pipefail) and no GNU-only flags (BSD/macOS portable).
@@ -464,15 +466,19 @@ repo = "getwyrd/nl-shell"
 # A missing ../nl-shell checkout skips the source.
 [[plan.source]]
 type = "command"
-cmd = '''t=../nl-shell; d="$PDCA_SOURCES/design"; rm -rf "$d"; [ -e "$t/.git" ] || exit 0
-if git -C "$t" fetch -q origin main; then
-  rev=$(git -C "$t" rev-parse --verify -q "FETCH_HEAD^{{commit}}"); via=fetched
+cmd = '''t=../nl-shell; d="$PDCA_SOURCES/design"
+rm -rf "$d" && [ ! -e "$d" ] || {{ echo "sources: design docs: cannot remove old $d" >&2; exit 1; }}
+[ -e "$t/.git" ] || exit 0
+ref="refs/pdca-seed/design-$$"
+if git -C "$t" fetch -q origin "+refs/heads/main:$ref"; then
+  rev=$(git -C "$t" rev-parse --verify -q "$ref^{{commit}}"); via=fetched
+  git -C "$t" update-ref -d "$ref"
 else
   echo "sources: design docs: fetch failed, using cached origin/main" >&2
   rev=$(git -C "$t" rev-parse --verify -q "origin/main^{{commit}}"); via="cached origin/main (fetch failed)"
 fi
 [ -n "$rev" ] || {{ echo "sources: design docs: no main revision in $t" >&2; exit 1; }}
-tmp=$(mktemp -d) || exit 1
+tmp=$(mktemp -d "$PDCA_SOURCES/.design.XXXXXX") || exit 1
 trap 'rm -rf "$tmp"' EXIT
 git -C "$t" archive -o "$tmp/design.tar" "$rev" docs/design/architecture docs/design/adr docs/design/specs &&
 mkdir "$tmp/x" && tar -xf "$tmp/design.tar" -C "$tmp/x" &&
