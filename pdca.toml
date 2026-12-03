@@ -449,27 +449,35 @@ repo = "getwyrd/nl-shell"
 # shipped without ADR-0013 §2's session-altering warning because ADR-0013 was never in
 # front of Plan. A `command` source, not `file`: `file` copies flat by basename and the
 # specs are all `v1.md`, so paths must be kept.
-#   - Exported with `git archive` from origin/main (base_remote + nl-shell's single
-#     branch target), never from the working tree: local edits or a topic branch in
-#     ../nl-shell can't leak in, and COMMIT names exactly the revision exported.
-#   - Built in a temp dir and swapped in only after every step succeeds, so a re-plan
-#     drops ADRs/specs removed upstream, and a failed or partial export leaves no
-#     snapshot and exits nonzero (`_command` logs it) instead of a stamped partial one.
+#   - Exported with `git archive` from nl-shell's main (base_remote + its single branch
+#     target), never from the working tree: local edits or a topic branch in
+#     ../nl-shell can't leak in. The revision is FETCH_HEAD after `fetch origin main`
+#     (a single-branch clone records no origin/main); only if the fetch fails does it
+#     fall back to the local origin/main ref. COMMIT holds the revision on line 1 and
+#     how it was obtained on line 2 ("fetched" or "cached origin/main (fetch failed)").
+#   - The previous snapshot is removed first, and the new one is built in a temp dir and
+#     moved in only after every step succeeds: a re-plan drops ADRs/specs removed
+#     upstream, and a failed or partial export leaves NO sources/design/ (never stale or
+#     partial docs) and exits nonzero, which `_command` logs.
 #   - No pipes (POSIX sh has no pipefail) and no GNU-only flags (BSD/macOS portable).
-# Best-effort: no ../nl-shell checkout skips it; a failed fetch falls back to the local
-# origin/main ref.
+#   - `_command` runs `.format(id=…)` on cmd first, so literal braces are doubled.
+# A missing ../nl-shell checkout skips the source.
 [[plan.source]]
 type = "command"
-cmd = '''t=../nl-shell; [ -e "$t/.git" ] || exit 0
-git -C "$t" fetch -q origin main || echo "sources: design docs: fetch failed, using local origin/main" >&2
-rev=$(git -C "$t" rev-parse --verify -q "origin/main^{commit}") || { echo "sources: design docs: no origin/main in $t" >&2; exit 1; }
+cmd = '''t=../nl-shell; d="$PDCA_SOURCES/design"; rm -rf "$d"; [ -e "$t/.git" ] || exit 0
+if git -C "$t" fetch -q origin main; then
+  rev=$(git -C "$t" rev-parse --verify -q "FETCH_HEAD^{{commit}}"); via=fetched
+else
+  echo "sources: design docs: fetch failed, using cached origin/main" >&2
+  rev=$(git -C "$t" rev-parse --verify -q "origin/main^{{commit}}"); via="cached origin/main (fetch failed)"
+fi
+[ -n "$rev" ] || {{ echo "sources: design docs: no main revision in $t" >&2; exit 1; }}
 tmp=$(mktemp -d) || exit 1
 trap 'rm -rf "$tmp"' EXIT
 git -C "$t" archive -o "$tmp/design.tar" "$rev" docs/design/architecture docs/design/adr docs/design/specs &&
 mkdir "$tmp/x" && tar -xf "$tmp/design.tar" -C "$tmp/x" &&
-printf '%s\n' "$rev" > "$tmp/x/docs/design/COMMIT" &&
-rm -rf "$PDCA_SOURCES/design" &&
-mv "$tmp/x/docs/design" "$PDCA_SOURCES/design"'''
+printf '%s\n%s\n' "$rev" "$via" > "$tmp/x/docs/design/COMMIT" &&
+mv "$tmp/x/docs/design" "$d"'''
 
 # Publish mechanics — `nl-shell-pdca publish` and the flow's publish-on-accept (docs 03 §Check
 # closing step). Branch patterns are `{id}` / `{slug}` format strings; the
