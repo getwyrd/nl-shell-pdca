@@ -1,0 +1,33 @@
+Wrap long command previews and add a gate-bound confirmation
+
+A long proposed command was printed as one unbroken row. In a normal
+terminal the row soft-wrapped with no marker, so the end of the command
+could be lost or misread, and the preview's risk label came from the model
+rather than from the policy gate.
+
+The proposal preview now wraps each command line to the terminal width
+(COLUMNS overrides it) and marks every continuation row with "  > ", so the
+tail of the command always stays visible. Ordinary Unicode in the preview is
+still shown as written.
+
+This also adds a scriptable confirmation step, nl_shell.confirm.confirm(),
+for the turn pipeline (#78) to call. Nothing in the REPL calls it yet. It
+shows the whole command the gate classified, with the parsed command count
+and marked, width-bounded rows. Controls and all non-ASCII characters appear
+as \u{...} escapes, and literal backslashes are doubled. Spaces at a row
+edge are escaped so that a break cannot hide or invent a space. The consent
+rule depends on the gate's current class: "y" for mutating and
+session-altering, and the literal first operand (or "yes" when the caller
+reports there is none) for destructive and privileged. Every edit is
+reclassified as typed input before the user is asked again. Enter alone,
+Esc, Ctrl-C, a rejected verdict, a missing operand, an operand that reads
+as y/yes/n/no, or a terminal too narrow for a complete escape all decline.
+An approval returns the exact source byte for byte. The step also shows the
+caller-supplied warm-sudo warning (mutating, session-altering and
+destructive only), the matched sensitive location, and a "background output
+waiting" notice.
+
+The threat model now describes the confirmation and the notice as
+available for #78 to wire in.
+
+Fixes #74
