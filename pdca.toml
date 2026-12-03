@@ -443,17 +443,33 @@ role = "tracker"
 repo = "getwyrd/nl-shell"
 
 # nl-shell's design docs are the source of truth for WHAT to build (INTEGRATION.md
-# §preamble): seed the architecture, every ADR and the versioned specs into
+# §preamble): seed the architecture, the ADRs and the versioned specs into
 # sources/design/ so the planner (and the plan-advisory leaf, which gets sources/ whole)
 # reads the full requirement, not only the sections the issue happens to quote. issue_74
 # shipped without ADR-0013 §2's session-altering warning because ADR-0013 was never in
 # front of Plan. A `command` source, not `file`: `file` copies flat by basename and the
-# specs are all `v1.md`, so paths are kept with a tar pipe (portable to BSD/macOS, which
-# lacks GNU `cp --parents`). COMMIT pins the target
-# revision the brief was planned against. Best-effort: a missing checkout skips it.
+# specs are all `v1.md`, so paths must be kept.
+#   - Exported with `git archive` from origin/main (base_remote + nl-shell's single
+#     branch target), never from the working tree: local edits or a topic branch in
+#     ../nl-shell can't leak in, and COMMIT names exactly the revision exported.
+#   - Built in a temp dir and swapped in only after every step succeeds, so a re-plan
+#     drops ADRs/specs removed upstream, and a failed or partial export leaves no
+#     snapshot and exits nonzero (`_command` logs it) instead of a stamped partial one.
+#   - No pipes (POSIX sh has no pipefail) and no GNU-only flags (BSD/macOS portable).
+# Best-effort: no ../nl-shell checkout skips it; a failed fetch falls back to the local
+# origin/main ref.
 [[plan.source]]
 type = "command"
-cmd = '''t=../nl-shell; [ -d "$t/docs/design" ] || exit 0; mkdir -p "$PDCA_SOURCES/design" && cd "$t/docs/design" && tar -cf - architecture/*.md adr/0*.md specs/*/*.md | tar -xf - -C "$PDCA_SOURCES/design" && git rev-parse HEAD > "$PDCA_SOURCES/design/COMMIT"'''
+cmd = '''t=../nl-shell; [ -e "$t/.git" ] || exit 0
+git -C "$t" fetch -q origin main || echo "sources: design docs: fetch failed, using local origin/main" >&2
+rev=$(git -C "$t" rev-parse --verify -q "origin/main^{commit}") || { echo "sources: design docs: no origin/main in $t" >&2; exit 1; }
+tmp=$(mktemp -d) || exit 1
+trap 'rm -rf "$tmp"' EXIT
+git -C "$t" archive -o "$tmp/design.tar" "$rev" docs/design/architecture docs/design/adr docs/design/specs &&
+mkdir "$tmp/x" && tar -xf "$tmp/design.tar" -C "$tmp/x" &&
+printf '%s\n' "$rev" > "$tmp/x/docs/design/COMMIT" &&
+rm -rf "$PDCA_SOURCES/design" &&
+mv "$tmp/x/docs/design" "$PDCA_SOURCES/design"'''
 
 # Publish mechanics — `nl-shell-pdca publish` and the flow's publish-on-accept (docs 03 §Check
 # closing step). Branch patterns are `{id}` / `{slug}` format strings; the
