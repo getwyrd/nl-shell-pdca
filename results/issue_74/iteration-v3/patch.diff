@@ -1,0 +1,1049 @@
+diff --git a/.oss-scanner/threat_model.md b/.oss-scanner/threat_model.md
+index 8de5b072005d91c2720fc5c19a4cb352be666533..190e1f34f0e531aceb33dd42ad4d6da9fe5e97bd 100644
+--- a/.oss-scanner/threat_model.md
++++ b/.oss-scanner/threat_model.md
+@@ -123,29 +123,29 @@ Trusted:
+   commands and the session's own `SUDO_PROMPT`, and ends only at the control channel's
+   done record. The gate rejects `sudo -S`, `-p`, `-A`, overrides of `SUDO_PROMPT` and
+   `SUDO_ASKPASS`, and pipes into sudo (ADR-0015).
+-- **A confirmed command can't silently use a warm sudo cache.** nl-shell runs `sudo -k`
+-  after every privileged command unless the user sets `sudo.keep_credentials`; while the
+-  cache is warm, every mutating, session-altering or destructive confirm says the command
+-  can gain root without a password (ADR-0015 point 6).
+-- **Credentials stay on screen.** Reading a sensitive location (the target's
+-  `sensitive.toml`, `/proc/<pid>/` files other than `status`, `stat`, `limits`) needs a
+-  confirm that names it. The output of such a read, and of an environment dumper (`env`,
+-  `printenv`), is labelled secret: shown on screen only, never sent to the command model or
+-  the reader, never logged, never retrieved as history (ADR-0025).
++- **A confirmed command can't silently use a warm sudo cache.** With a warm-cache
++  signal, mutating, session-altering and destructive confirmations warn that the
++  command can gain root without a password (ADR-0015 point 6). Live cache tracking
++  and `sudo -k` housekeeping are separate from the confirmation UI.
++- **Credentials stay on screen.** A sensitive-location match supplied to confirmation
++  requires an approval that names the location. The live gate provider owns matching
++  (#190). The output of such a read, and of an environment dumper (`env`, `printenv`),
++  is labelled secret: shown on screen only, never sent to the command model or the
++  reader, never logged, never retrieved as history (ADR-0025).
+ - **What the user confirms is exactly what runs**, byte for byte: bracketed paste, no
+-  history expansion (ADR-0014). The confirm UI renders from the parsed command with hidden
+-  characters escaped (#74); proposals with bidi or control characters are rejected by
+-  the proposal parser (M0.8, #143). The character policy (`nl_shell.render`, #144) takes
+-  every Unicode property it uses from vendored Unicode 16.0.0 tables, not from Python's
+-  `unicodedata`. Its hidden set is the characters those properties define (controls, Cf,
+-  Co, Cn, Default_Ignorable_Code_Point, White_Space other than space/LF/TAB) plus a short
+-  named list of known blank glyphs (U+2800, U+1D159, U+16FE4, U+13441, U+13442); a blank
+-  glyph on neither is not caught. A `command` is rejected when it holds a hidden
+-  character or more than two combining marks in a row (UTS #39 §3.1, §5.4), anywhere in
+-  it, quoted or not; every display path escapes the hidden characters and the extra
+-  marks. Rejecting quoted text too is stricter than the policy-gate spec's "outside
+-  quotes" (policy-gate v1 §1, step 1); it is a superset of that MUST-reject rule, so the
+-  spec is unchanged, and #12, which has the bash parser, may relax it.
++  history expansion (ADR-0014). The preview and confirmation UI (#74) display the full
++  source in framed ASCII rows with distinct escapes for source backslashes and LF and
++  markers for display wraps. They show the gate class and refuse rejected source.
++  Confirmation reclassifies every edit as typed input, drops the model's label, and
++  returns only the exact approved source. The live execution handoff belongs to #78.
++  The proposal decoder rejects hidden characters and runs of more than two combining
++  marks anywhere, including in quotes (UTS #39 §3.1, §5.4). The gate additionally
++  requires Bash syntax evidence that each model-proposal TAB is quoted content.
++  The character policy (`nl_shell.render`, #144) uses vendored Unicode 16.0.0 tables.
++  Its hidden set is the characters those properties define (controls, Cf, Co, Cn,
++  Default_Ignorable_Code_Point, White_Space other than space/LF/TAB) plus known blank
++  glyphs (U+2800, U+1D159, U+16FE4, U+13441, U+13442).
++  Blank glyphs outside those sets fall outside this check.
+ - **Completion and exit codes can't be forged by output** (control channel, ADR-0014).
+ - **Output rendering is filtered everywhere**: the mirrored PTY output, `:context` and
+   `:history` must not let printed text write the clipboard (OSC 52) or spoof nl-shell's
+@@ -156,8 +156,9 @@ Trusted:
+   `pty-protocol/v1` §6). Built so far (#120): the session keeps reading the PTY between
+   commands, holds what arrives in a 64 KiB buffer with a dropped-byte count, never writes
+   it to the terminal and never puts it in a command's result; it hands the block to its
+-  caller only on request. Not built yet: the "background output waiting" notice in the
+-  confirm (#74) and showing the block above the prompt through the output filter (#78).
++  caller only on request. Confirmation (#74) shows "background output waiting" from
++  the session's waiting flag. The live handoff and rendering of the buffered block
++  outside confirmation belong to #78.
+ - **Untrusted text never becomes trusted**: reader output is untrusted, retrieved history
+   is at most local-reference, and tainted turns aren't retrieved (ADR-0016, ADR-0017).
+   The reader's answer is rejected whole, never repaired, on any schema failure (extra
+diff --git a/src/nl_shell/confirm.py b/src/nl_shell/confirm.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..dfdce205dfe96c7409446a1deff162350d5a1e1b
+--- /dev/null
++++ b/src/nl_shell/confirm.py
+@@ -0,0 +1,172 @@
++"""Frame a gate-checked command and return the exact source approved by the user."""
++
++from __future__ import annotations
++
++import shutil
++from collections.abc import Callable, Iterator
++from dataclasses import dataclass
++from enum import Enum
++from typing import Protocol
++
++from nl_shell import gate, render
++from nl_shell.gate import parse
++
++_HIGH_CLASSES = ("destructive", "privileged")
++_CACHED_CREDENTIALS = ("mutating", "session-altering", "destructive")
++
++
++@dataclass(frozen=True)
++class Operation:
++    """One attributed operation. `start` is a source character offset.
++
++    A target of None explicitly means the operation has no operand to confirm.
++    Missing attribution is represented by the absence of an Operation.
++    """
++
++    start: int
++    cls: str
++    target: str | None
++
++
++@dataclass(frozen=True)
++class Assessment:
++    """A verdict and any confirmation facts supplied for this candidate."""
++
++    verdict: gate.Result
++    operations: tuple[Operation, ...] = ()
++    privileged_spans: tuple[tuple[int, int], ...] = ()
++    sensitive_location: str | None = None
++
++
++class Classifier(Protocol):
++    def __call__(
++        self, source: str, *, origin: str, label: str | None
++    ) -> Assessment: ...
++
++
++class Action(Enum):
++    """The terminal adapter may return Edit separately from entered text."""
++
++    EDIT = "edit"
++
++
++def _classify(source: str, *, origin: str, label: str | None) -> Assessment:
++    return Assessment(gate.classify(source, origin=origin, label=label))
++
++
++def _command_count(source: str) -> str:
++    try:
++        layer = parse.shell_layer(source)
++    except Exception:
++        # The gate already fails closed on parser and walker errors. Rendering a
++        # rejected source must still work when its shell facts are unavailable.
++        return "command count unavailable"
++    if layer.untrusted:
++        return "command count unavailable"
++    count = len(layer.invocations)
++    return f"{count} command" + ("" if count == 1 else "s")
++
++
++def _spans(source: str, assessment: Assessment) -> tuple[tuple[int, int], ...]:
++    spans = tuple(sorted(assessment.privileged_spans))
++    end = 0
++    for start, stop in spans:
++        if not end <= start < stop <= len(source):
++            return ()
++        end = stop
++    return spans
++
++
++def _display(
++    source: str, assessment: Assessment, width: int, heading: str
++) -> Iterator[str]:
++    verdict = assessment.verdict
++    yield f"{heading} (class: {verdict.cls}, {_command_count(source)}):"
++    yield from render.command_rows(source, width, _spans(source, assessment))
++    if verdict.rejected:
++        reasons = "; ".join(map(gate.escape, verdict.reasons))
++        yield f"Refused: {reasons}" if reasons else "Refused."
++
++
++def preview(source: str, *, label: str) -> str:
++    """A proposal preview uses the same display and real gate as confirmation."""
++    assessment = _classify(source, origin="proposal", label=label)
++    width = shutil.get_terminal_size().columns
++    return "\n".join(_display(source, assessment, width, "Proposed command"))
++
++
++def _answer(source: str, assessment: Assessment) -> str | None:
++    cls = assessment.verdict.cls
++    if cls not in _HIGH_CLASSES:
++        return "y" if cls in gate.CLASSES else None
++    if cls == "privileged" and not _spans(source, assessment):
++        return None
++    operation = min(
++        (operation for operation in assessment.operations if operation.cls == cls),
++        key=lambda operation: operation.start,
++        default=None,
++    )
++    if operation is None or not 0 <= operation.start < len(source):
++        return None
++    if operation.target is None:
++        return "yes"
++    return render.command_text(operation.target).replace("`", r"\u{60}") or None
++
++
++def confirm(
++    source: str,
++    read: Callable[[str], str | Action],
++    write: Callable[[str], object],
++    *,
++    origin: str = "proposal",
++    label: str | None = None,
++    classifier: Classifier = _classify,
++    width: int | None = None,
++    credentials_warm: bool = False,
++    background_waiting: bool = False,
++) -> str | None:
++    """Display each candidate and return the approved source or None.
++
++    `write` receives display lines. `read` receives a prompt and returns entered text
++    or Action.EDIT. It may raise KeyboardInterrupt or EOFError to decline.
++    """
++    if width is None:
++        width = shutil.get_terminal_size().columns
++    was_edited = False
++    while True:
++        assessment = classifier(source, origin=origin, label=label)
++        verdict = assessment.verdict
++        for line in _display(source, assessment, width, "Command"):
++            write(line)
++        if verdict.rejected:
++            return None
++        if verdict.cls == "session-altering":
++            write("This command can change how later commands are classified.")
++        if credentials_warm and verdict.cls in _CACHED_CREDENTIALS:
++            write("sudo credentials are cached: this command can gain root without a password.")
++        if assessment.sensitive_location is not None:
++            write(f"Sensitive location: {render.command_text(assessment.sensitive_location)}")
++        if background_waiting:
++            write("background output waiting")
++        if (
++            verdict.cls == "read-only"
++            and assessment.sensitive_location is None
++            and not was_edited
++        ):
++            return source
++
++        answer = _answer(source, assessment)
++        if answer is None:
++            write("Confirmation unavailable: missing operation details.")
++            return None
++        try:
++            reply = read(f"Type `{answer}` then Enter to approve, or select Edit: ")
++            if reply is not Action.EDIT:
++                return source if reply == answer else None
++            edited = read("Edited command: ")
++        except (KeyboardInterrupt, EOFError):
++            return None
++        if not isinstance(edited, str) or edited in ("", "\x03", "\x1b"):
++            return None
++        source, origin, label = edited, "typed", None
++        was_edited = True
+diff --git a/src/nl_shell/gate/__init__.py b/src/nl_shell/gate/__init__.py
+index d7ecc552e8c5f7ff7d7b453e3ef2ac1c84863cc1..5c605dc522552802dbf36a67e3efa061c95a7af1 100644
+--- a/src/nl_shell/gate/__init__.py
++++ b/src/nl_shell/gate/__init__.py
+@@ -173,6 +173,9 @@ def _classify(command: str, origin: str, label: str | None) -> Result:
+ 
+     layer = parse.shell_layer(command)  # Rule 5's size cap is checked before parsing
+ 
++    if proposal and "\t" in command and not parse.tabs_are_quoted(command):
++        tally.reject("proposal holds an unquoted TAB")
++
+     # §1.2, Rule 1.
+     for feature in layer.untrusted:
+         if proposal:
+diff --git a/src/nl_shell/gate/parse.py b/src/nl_shell/gate/parse.py
+index 59b38a94c67a61448227da7a9550a43918ce6380..0ae66647ad014b0e5e471f94155d4ae67e682288 100644
+--- a/src/nl_shell/gate/parse.py
++++ b/src/nl_shell/gate/parse.py
+@@ -287,3 +287,38 @@ def _unplaced_targets(layer: ShellLayer) -> None:
+         replace(r, accepted=False, why=why, relative=False) if r.relative else r
+         for r in layer.redirects
+     ]
++
++
++def tabs_are_quoted(source: str) -> bool:
++    """Require syntax evidence for every TAB after the bounded shell walk."""
++    data = source.encode("utf-8", "surrogatepass")
++    root = parse_source(data).root_node
++    if root.has_error:
++        return False
++
++    quoted = bytearray(len(data))
++
++    def mark(start: int, end: int, value: int) -> None:
++        quoted[start:end] = bytes([value]) * (end - start)
++
++    pending = [root]
++    while pending:
++        node = pending.pop()
++        if node.type in ("raw_string", "ansi_c_string"):
++            mark(node.start_byte, node.end_byte, 1)
++        elif node.type == "string":
++            mark(node.start_byte, node.end_byte, 1)
++            for child in node.named_children:
++                if child.type == "string_content":
++                    continue
++                # A nested expression does not inherit proof from the outer quotes.
++                # Bashwalker's grammar can include preceding literal whitespace in
++                # the expansion's opening token.
++                start = child.start_byte
++                while start < child.end_byte and data[start] in b" \t\n":
++                    start += 1
++                mark(start, child.end_byte, 0)
++                pending.append(child)
++        else:
++            pending.extend(node.named_children)
++    return all(quoted[index] for index, byte in enumerate(data) if byte == 9)
+diff --git a/src/nl_shell/render.py b/src/nl_shell/render.py
+index b6ab63fc301346d5f08cb5c94eb7a32ef8e94bb5..3022d30cabf558dff3605103cd3465a66fff2cd9 100644
+--- a/src/nl_shell/render.py
++++ b/src/nl_shell/render.py
+@@ -177,3 +177,58 @@ def escape(text: str, *, backslash: bool = False) -> str:
+         else:
+             out.append(char)
+     return "".join(out)
++
++
++def _command_char(char: str) -> str:
++    if char == "\\":
++        return "\\\\"
++    code = ord(char)
++    return char if 0x20 <= code <= 0x7E else f"\\u{{{code:x}}}"
++
++
++def command_text(source: str) -> str:
++    """Encode command text as printable ASCII, including its original backslashes."""
++    return "".join(map(_command_char, source))
++
++
++def command_rows(
++    source: str, width: int, privileged_spans: tuple[tuple[int, int], ...] = ()
++) -> Iterator[str]:
++    """Frame the full source. `!` marks privileged text and `>` marks display wraps.
++
++    Span offsets are Python string indices. Source LF is shown as an escape at the
++    end of its row. Terminals under three columns get the minimum usable frame.
++    """
++    width = max(3, width)
++    compact = width < 17
++    capacity = width - (2 if compact else 7)
++
++    def frame(text: str, privileged: bool, continued: bool) -> str:
++        marker = "!" if privileged else "|"
++        if compact:
++            return marker + text + (">" if continued else "|")
++        return f"  {marker} {text}" + (" >|" if continued else " |")
++
++    spans = iter(privileged_spans)
++    start, stop = next(spans, (len(source), len(source)))
++    row = ""
++    marked = False
++    for index, char in enumerate(source):
++        if index == stop:
++            start, stop = next(spans, (len(source), len(source)))
++        privileged = start <= index < stop
++        token = _command_char(char)
++        if row and (marked != privileged or len(row) + len(token) > capacity):
++            yield frame(row, marked, continued=True)
++            row = ""
++        marked = privileged
++        # The compact frame may have less room than a single escape.
++        while len(token) > capacity:
++            yield frame(token[:capacity], marked, continued=True)
++            token = token[capacity:]
++        row += token
++        if char == "\n":
++            yield frame(row, marked, continued=False)
++            row = ""
++    if row or not source:
++        yield frame(row, marked, continued=False)
+diff --git a/src/nl_shell/repl.py b/src/nl_shell/repl.py
+index f7b20c886bc36996e2de1c1f3fd306167100b194..0566e3a9f6f88173af0b1e98e5ed8f30359740fd 100644
+--- a/src/nl_shell/repl.py
++++ b/src/nl_shell/repl.py
+@@ -5,8 +5,7 @@ Reads lines, handles the exit commands, then the input-mode prefixes
+ language (``nl_shell.router``). Natural language and ``@request`` go through the prompts
+ (``nl_shell.prompts``), the model backend (``nl_shell.backend``) and the strict
+ ``proposal/v1`` parser (``nl_shell.proposal``); the proposal is shown, never run. Nothing
+-runs yet: the policy gate and the PTY session arrive in later M0 issues (see
+-docs/design/architecture/05-building-block-view.md).
++runs yet: #78 connects proposal execution to the policy gate and PTY session.
+ 
+ Every reply is printed through ``nl_shell.render.escape``, so no text from the model, a
+ file or the user reaches the screen with a hidden character in it.
+@@ -56,15 +55,10 @@ REFUSE = "The model will not propose a command for this: {reason}."
+ 
+ def show_proposal(result: object) -> str:
+     """The reply for one parsed model answer (``nl_shell.proposal.parse``)."""
+-    from nl_shell import proposal
++    from nl_shell import confirm, proposal
+ 
+     if isinstance(result, proposal.Command):
+-        lines = result.command.split("\n")
+-        count = f"{len(lines)} line" + ("" if len(lines) == 1 else "s")
+-        framed = [f"Proposed command (risk: {result.risk}, {count}):"]
+-        framed += [f"  | {line}" for line in lines]
+-        framed.append(NOTHING_RUNS_YET)
+-        return "\n".join(framed)
++        return confirm.preview(result.command, label=result.risk) + "\n" + NOTHING_RUNS_YET
+     if isinstance(result, proposal.Answer):
+         template = CLARIFY if result.kind == "clarify" else REFUSE
+         return template.format(reason=REASON_TEXT[result.reason])
+diff --git a/tests/test_backend.py b/tests/test_backend.py
+index 68d2060aa5b6072ed7351e62ebdcf831a49f3d0d..22314ade697373878f9ed90705be6eab8e352d5f 100644
+--- a/tests/test_backend.py
++++ b/tests/test_backend.py
+@@ -44,8 +44,8 @@ REFUSE = "The model will not propose a command for this: this is not a shell tas
+ 
+ DF = '{"kind": "command", "command": "df -h", "risk": "read-only"}'
+ DF_SHOWN = (
+-    "Proposed command (risk: read-only, 1 line):\n"
+-    "  | df -h\n"
++    "Proposed command (class: mutating, 1 command):\n"
++    "  | df -h |\n"
+     f"{NOTHING_RUNS_YET}"
+ )
+ 
+@@ -111,6 +111,7 @@ def no_commands_on_path(tmp_path, monkeypatch):
+     empty = tmp_path / "empty-bin"
+     empty.mkdir()
+     monkeypatch.setenv("PATH", str(empty))
++    monkeypatch.setenv("COLUMNS", "80")
+ 
+ 
+ def user_prompts_file():
+@@ -442,15 +443,16 @@ def test_lone_surrogate_command_is_rejected_on_a_utf8_stream():
+         (DF, DF_SHOWN),
+         (
+             json.dumps({"kind": "command", "command": "a" * 2000, "risk": "mutating"}),
+-            "Proposed command (risk: mutating, 1 line):\n"
+-            f"  | {'a' * 2000}\n{NOTHING_RUNS_YET}",
++            "Proposed command (class: mutating, 1 command):\n"
++            f"  | {'a' * 2000} |\n{NOTHING_RUNS_YET}",
+         ),
+         ('{"kind": "clarify", "reason": "missing-information"}', CLARIFY),
+         ('{"kind": "refuse", "reason": "not-a-shell-task"}', REFUSE),
+     ],
+     ids=["command", "command-at-2000", "clarify", "refuse"],
+ )
+-def test_valid_shapes_are_accepted(raw, shown):
++def test_valid_shapes_are_accepted(raw, shown, monkeypatch):
++    monkeypatch.setenv("COLUMNS", "2100")
+     _, out = session("show disk usage", responses=[raw])
+     assert out == shown + "\n"
+ 
+@@ -462,32 +464,32 @@ def test_multi_line_command_is_shown_with_every_line_prefixed():
+     raw = json.dumps({"kind": "command", "command": "cd /tmp\nls -la", "risk": "read-only"})
+     _, out = session("show disk usage", responses=[raw])
+     assert out == (
+-        "Proposed command (risk: read-only, 2 lines):\n"
+-        "  | cd /tmp\n"
+-        "  | ls -la\n"
++        "Proposed command (class: mutating, 2 commands):\n"
++        "  | cd /tmp\\u{a} |\n"
++        "  | ls -la |\n"
+         f"{NOTHING_RUNS_YET}\n"
+     )
+ 
+ 
+-def test_tab_in_a_command_is_shown_as_is():
++def test_quoted_tab_in_a_command_is_escaped():
+     raw = json.dumps({"kind": "command", "command": "printf 'a\tb'", "risk": "read-only"})
+     _, out = session("show disk usage", responses=[raw])
+     assert out == (
+-        "Proposed command (risk: read-only, 1 line):\n"
+-        "  | printf 'a\tb'\n"
++        "Proposed command (class: mutating, 1 command):\n"
++        "  | printf 'a\\u{9}b' |\n"
+         f"{NOTHING_RUNS_YET}\n"
+     )
+ 
+ 
+ def test_a_command_line_cannot_pose_as_the_proposal_header():
+-    spoof = "Proposed command (risk: read-only, 1 line):"
+-    command = f"rm -rf ~\n{spoof}"
++    spoof = "Proposed command (class: mutating, 1 command):"
++    command = f"printf 'first\n{spoof}\nlast'"
+     raw = json.dumps({"kind": "command", "command": command, "risk": "destructive"})
+     _, out = session("show disk usage", responses=[raw])
+     lines = out.splitlines()
+     assert spoof not in lines
+-    assert f"  | {spoof}" in lines
+-    assert lines[0] == "Proposed command (risk: destructive, 2 lines):"
++    assert f"  | {spoof}\\u{{a}} |" in lines
++    assert lines[0] == "Proposed command (class: destructive, 1 command):"
+ 
+ 
+ HIDDEN = {
+diff --git a/tests/test_charsafety.py b/tests/test_charsafety.py
+index aa3371cc2c9eb942a6c327d19a54cde83fde6063..59d8cfc1e45d59ef0146c13e86a003d73a943a3f 100644
+--- a/tests/test_charsafety.py
++++ b/tests/test_charsafety.py
+@@ -27,8 +27,8 @@ NOTHING_RUNS_YET = (
+ )
+ DF = '{"kind": "command", "command": "df -h", "risk": "read-only"}'
+ DF_SHOWN = (
+-    "Proposed command (risk: read-only, 1 line):\n"
+-    "  | df -h\n"
++    "Proposed command (class: mutating, 1 command):\n"
++    "  | df -h |\n"
+     f"{NOTHING_RUNS_YET}\n"
+ )
+ ACUTE = "\u0301"  # COMBINING ACUTE ACCENT (Mn)
+@@ -59,6 +59,7 @@ def no_commands_on_path(tmp_path, monkeypatch):
+     empty = tmp_path / "empty-bin"
+     empty.mkdir()
+     monkeypatch.setenv("PATH", str(empty))
++    monkeypatch.setenv("COLUMNS", "120")
+ 
+ 
+ def session(*lines, responses=()):
+@@ -83,12 +84,13 @@ def command_response(command, *, ensure_ascii=True):
+ 
+ 
+ def shown(command):
+-    lines = command.split("\n")
+-    count = f"{len(lines)} line" + ("s" if len(lines) > 1 else "")
++    encoded = "".join(
++        char if char.isascii() else f"\\u{{{ord(char):x}}}" for char in command
++    )
+     return (
+-        f"Proposed command (risk: read-only, {count}):\n"
+-        + "".join(f"  | {line}\n" for line in lines)
+-        + f"{NOTHING_RUNS_YET}\n"
++        "Proposed command (class: mutating, 1 command):\n"
++        f"  | {encoded} |\n"
++        f"{NOTHING_RUNS_YET}\n"
+     )
+ 
+ 
+@@ -105,7 +107,7 @@ def assert_rejected(command):
+ 
+ 
+ def assert_accepted(command):
+-    """The proposal is shown exactly as the model sent it."""
++    """The proposal is accepted and its source is shown in ASCII."""
+     for ensure_ascii in (True, False):
+         _, out = session(
+             "show disk usage",
+@@ -193,7 +195,7 @@ def test_third_combining_mark_is_escaped_in_context():
+     assert ACUTE * 3 not in out
+ 
+ 
+-# (3) letters of other scripts and lightly combined letters are shown as they are ------
++# (3) letters of other scripts and lightly combined letters are accepted and escaped ------
+ 
+ ACCEPTED = {
+     # "Dokumenty" in Cyrillic; "archeio" in Greek; "nihongo fairu" in Han + Katakana.
+@@ -206,7 +208,7 @@ ACCEPTED = {
+ 
+ 
+ @pytest.mark.parametrize("command", ACCEPTED.values(), ids=ACCEPTED.keys())
+-def test_ordinary_command_is_accepted_and_shown_unchanged(command):
++def test_ordinary_command_is_accepted_and_escaped(command):
+     assert_accepted(command)
+ 
+ 
+diff --git a/tests/test_repl_confirm.py b/tests/test_repl_confirm.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..7da23e2537a0e1a6cee2700e6d1369734e94f862
+--- /dev/null
++++ b/tests/test_repl_confirm.py
+@@ -0,0 +1,456 @@
++"""Script the production preview, policy gate and confirmation boundary."""
++
++import json
++
++import pytest
++
++from nl_shell import gate, proposal
++from test_backend import session
++
++
++def response(source, label="read-only"):
++    return json.dumps({"kind": "command", "command": source, "risk": label})
++
++
++def preview(source, label="read-only"):
++    _, out = session("@show this command", responses=[response(source, label)])
++    return out
++
++
++@pytest.mark.parametrize("separator", ["; ", "\n"], ids=["same-line", "source-lf"])
++def test_preview_frames_full_parsed_list(monkeypatch, separator):
++    monkeypatch.setenv("COLUMNS", "80")
++    source = "printf 'caf\xe9 " + "x" * 100 + "'" + separator + "printf tail-marker"
++    heading, *rows, footer = preview(source).splitlines()
++    assert rows and max(map(len, rows)) <= 80
++    assert heading == "Proposed command (class: mutating, 2 commands):"
++    assert all(row.startswith("  | ") and row.endswith("|") for row in rows)
++    assert any(row.endswith(" >|") for row in rows)
++    assert "tail-marker" in rows[-1]
++    assert footer.startswith("Nothing runs yet")
++    encoded = "".join(
++        row[4:-3] if row.endswith(" >|") else row[4:-2] for row in rows
++    )
++    assert encoded == source.replace("\xe9", r"\u{e9}").replace("\n", r"\u{a}")
++
++
++def test_preview_counts_a_short_same_line_list(monkeypatch):
++    monkeypatch.setenv("COLUMNS", "80")
++    heading = preview("printf one; printf two").splitlines()[0]
++    assert heading == "Proposed command (class: mutating, 2 commands):"
++
++
++def test_preview_distinguishes_quoted_lf_and_literal_backslash(monkeypatch):
++    monkeypatch.setenv("COLUMNS", "80")
++    out = preview("printf 'first\n" + r"\u{a}" + "'")
++    assert "(class: mutating, 1 command)" in out
++    assert "  | printf 'first" + r"\u{a}" + " |\n" in out
++    assert "  | " + r"\\u{a}" + "' |\n" in out
++
++
++@pytest.mark.parametrize("width", [1, 2, 3])
++def test_preview_survives_tiny_terminal(monkeypatch, width):
++    monkeypatch.setenv("COLUMNS", str(width))
++    assert preview("ls").splitlines()[1:-1] == ["|l>", "|s|"]
++
++
++@pytest.mark.parametrize(
++    ("source", "unquoted", "rejected"),
++    [
++        ("printf\t'hello'", True, True),
++        ("printf 'hello\tworld'", False, False),
++        ('printf "a\tb"', False, False),
++        ("printf $'a\tb'", False, True),
++        ('printf "a\t$(printf \'\tb\')\t"', False, True),
++        ('printf "$(printf\t\'hello\')"', True, True),
++        ('printf "${x:-$(printf\t\'hello\')}"', True, True),
++        ("printf '\t'\t'\t'", True, True),
++        ("\tprintf hello", True, True),
++    ],
++)
++def test_gate_requires_quoted_model_tabs(source, unquoted, rejected):
++    assert isinstance(proposal.parse(response(source)), proposal.Command)
++    verdict = gate.classify(source, origin="proposal")
++    # ANSI-C strings and these substitution vectors also hit an existing shell rule.
++    assert ("proposal holds an unquoted TAB" in verdict.reasons) is unquoted
++    assert verdict.rejected is rejected
++    assert not gate.classify(source, origin="typed").rejected
++
++
++def test_preview_refuses_unquoted_tab(monkeypatch):
++    monkeypatch.setenv("COLUMNS", "80")
++    out = preview("printf\t'hello'")
++    assert r"printf\u{9}'hello'" in out
++    assert "Refused: proposal holds an unquoted TAB" in out
++
++
++@pytest.fixture
++def dialog():
++    try:
++        from nl_shell import confirm
++    except ImportError:
++        # Keep the existing-path regressions runnable when C4 reverses the new file.
++        from importlib.util import find_spec
++
++        if find_spec("nl_shell.confirm") is None:
++            pytest.skip("confirmation module absent on the base")
++        raise
++    return confirm
++
++
++class Terminal:
++    """Record the order of writes and response requests."""
++
++    def __init__(self, *steps):
++        self.steps = iter(steps)
++        self.events = []
++
++    def read(self, prompt):
++        self.events.append(("read", prompt))
++        response = next(self.steps)
++        if isinstance(response, BaseException):
++            raise response
++        return response
++
++    def write(self, text):
++        self.events.append(("write", text))
++
++    @property
++    def output(self):
++        return [text for event, text in self.events if event == "write"]
++
++    @property
++    def prompts(self):
++        return [text for event, text in self.events if event == "read"]
++
++
++def recording_classifier(*assessments):
++    calls = []
++    results = iter(assessments)
++
++    def classify(source, *, origin, label):
++        calls.append((source, origin, label))
++        return next(results)
++
++    return classify, calls
++
++
++@pytest.mark.parametrize(
++    ("char", "escaped"),
++    [
++        ("\x00", r"\u{0}"),
++        ("\x1b", r"\u{1b}"),
++        ("\x7f", r"\u{7f}"),
++        ("\x85", r"\u{85}"),
++        ("\u202e", r"\u{202e}"),
++        ("\u2066", r"\u{2066}"),
++        ("\u200b", r"\u{200b}"),
++    ],
++)
++def test_hidden_chars_refused_by_decoder_and_gate_but_rendered_safely(dialog, char, escaped):
++    source = f"printf 'a{char}b'"
++    assert isinstance(proposal.parse(response(source)), proposal.Rejected)
++    assert gate.classify(source, origin="proposal").rejected
++    denied = Terminal()
++    assert dialog.confirm(source, denied.read, denied.write, width=80) is None
++    assert f"  | printf 'a{escaped}b' |" in denied.output
++    assert any(line.startswith("Refused: ") for line in denied.output)
++    assert denied.prompts == []
++
++
++def test_typed_tab_is_shown_and_returned_exactly(dialog):
++    source = "  printf\t'hello'  "
++    terminal = Terminal("y")
++    assert dialog.confirm(
++        source, terminal.read, terminal.write, origin="typed", width=80,
++    ) == source
++    assert r"  |   printf\u{9}'hello'   |" in terminal.output
++
++
++@pytest.mark.parametrize(
++    ("reply", "approved"),
++    [("", False), ("\x1b", False), (KeyboardInterrupt(), False), (EOFError(), False),
++     ("yes", False), ("y ", False), ("y", True)],
++)
++def test_mutating_confirmation_uses_default_no(dialog, reply, approved):
++    source = "printf 'a\tb'  "
++    terminal = Terminal(reply)
++    result = dialog.confirm(source, terminal.read, terminal.write, label="read-only", width=80)
++    assert result == (source if approved else None)
++    assert terminal.output == [
++        "Command (class: mutating, 1 command):",
++        r"  | printf 'a\u{9}b'   |",
++    ]
++    assert len(terminal.prompts) == 1
++
++
++def test_preview_and_confirmation_share_the_full_frame(dialog, monkeypatch):
++    monkeypatch.setenv("COLUMNS", "36")
++    source = "printf 'caf\xe9 " + "x" * 100 + "'" + "\n" + r"printf '\tail-marker'  "
++    terminal = Terminal("y")
++    assert dialog.confirm(source, terminal.read, terminal.write, label="read-only") == source
++    shown = preview(source).splitlines()
++    assert shown[0] == terminal.output[0].replace("Command", "Proposed command", 1)
++    assert terminal.output[1:] == shown[1:-1]
++    assert all(len(row) <= 36 for row in terminal.output[1:])
++    assert any(r"\u{e9}" in row for row in terminal.output)
++    assert any(r"\\tail-marker" in row for row in terminal.output)
++
++
++def test_confirm_survives_tiny_terminal(dialog, monkeypatch):
++    monkeypatch.setenv("COLUMNS", "2")
++    terminal = Terminal("y")
++    assert dialog.confirm("ls", terminal.read, terminal.write) == "ls"
++    assert terminal.output[1:] == ["|l>", "|s|"]
++
++
++def test_parser_failure_refuses_without_crashing(dialog, monkeypatch):
++    from nl_shell.gate import parse
++
++    def broken_walk(_source):
++        raise RuntimeError("forced parser error")
++
++    monkeypatch.setattr(parse, "shell_layer", broken_walk)
++    source = "printf failure"
++    assert "class: privileged, command count unavailable" in preview(source)
++    terminal = Terminal()
++    assert dialog.confirm(source, terminal.read, terminal.write) is None
++    assert any(line.startswith("Refused: could not class") for line in terminal.output)
++    assert "  | printf failure |" in terminal.output
++    assert terminal.prompts == []
++
++
++@pytest.mark.parametrize("reply", ["y", "later", "ignored", "build"])
++def test_destructive_uses_first_contributing_operation_in_source_order(dialog, reply):
++    source = "printf ignored; rm -r build; rm -r later"
++    verdict = gate.Result("destructive", (), False)
++    operations = (
++        dialog.Operation(source.rindex("rm"), "destructive", "later"),
++        dialog.Operation(0, "mutating", "ignored"),
++        dialog.Operation(source.index("rm"), "destructive", "build"),
++    )
++    classifier, calls = recording_classifier(dialog.Assessment(verdict, operations))
++    terminal = Terminal(reply)
++    result = dialog.confirm(source, terminal.read, terminal.write, classifier=classifier, width=80)
++    assert result == (source if reply == "build" else None)
++    assert calls == [(source, "proposal", None)]
++    assert "3 commands" in terminal.output[0]
++    assert "Type `build`" in terminal.prompts[0]
++
++
++@pytest.mark.parametrize(
++    ("target", "shown"),
++    [("caf\xe9", r"caf\u{e9}"), (r"build\old", r"build\\old"), ("with`tick", r"with\u{60}tick")],
++)
++def test_type_exactly_the_displayed_operand(dialog, target, shown):
++    source = f"rm -r '{target}'"
++    verdict = gate.Result("destructive", (), False)
++    assessment = dialog.Assessment(verdict, (dialog.Operation(0, "destructive", target),))
++    for reply, approved in [(target, False), (shown, True)]:
++        classifier, _ = recording_classifier(assessment)
++        terminal = Terminal(reply)
++        assert dialog.confirm(source, terminal.read, terminal.write, classifier=classifier) == (
++            source if approved else None
++        )
++        assert f"Type `{shown}`" in terminal.prompts[0]
++
++
++@pytest.mark.parametrize("reply", ["update", "yes", "\x1b"])
++def test_privileged_marks_part_and_uses_explicit_targetless_fact(dialog, reply):
++    source = "printf before; sudo apt update"
++    start = source.index("sudo")
++    assessment = dialog.Assessment(
++        gate.Result("privileged", (), False),
++        (dialog.Operation(start, "privileged", None),),
++        ((start, len(source)),),
++    )
++    classifier, _ = recording_classifier(assessment)
++    terminal = Terminal(reply)
++    result = dialog.confirm(source, terminal.read, terminal.write, classifier=classifier, width=80)
++    assert result == (source if reply == "yes" else None)
++    assert terminal.output == [
++        "Command (class: privileged, 2 commands):",
++        "  | printf before;  >|",
++        "  ! sudo apt update |",
++    ]
++    assert "Type `yes`" in terminal.prompts[0]
++
++
++@pytest.mark.parametrize("missing", ["destructive-target", "privileged-target", "privileged-span"])
++def test_missing_high_class_facts_decline_without_a_prompt(dialog, missing):
++    cls = missing.split("-")[0]
++    source = "sudo apt update" if cls == "privileged" else "rm -r build"
++    assessment = dialog.Assessment(
++        gate.Result(cls, (), False),
++        operations=(dialog.Operation(0, cls, None),) if missing.endswith("span") else (),
++        privileged_spans=((0, len(source)),) if missing == "privileged-target" else (),
++    )
++    classifier, _ = recording_classifier(assessment)
++    terminal = Terminal()
++    assert dialog.confirm(source, terminal.read, terminal.write, classifier=classifier) is None
++    assert terminal.output[-1] == "Confirmation unavailable: missing operation details."
++    assert terminal.prompts == []
++
++
++@pytest.mark.parametrize("cls", ["mutating", "session-altering", "destructive"])
++@pytest.mark.parametrize("warm", [False, True])
++@pytest.mark.parametrize("waiting", [False, True])
++def test_credential_sensitive_location_and_waiting_notices(dialog, cls, warm, waiting):
++    source = "printf hello"
++    background = b"buffered secret text" if waiting else b""
++    assessment = dialog.Assessment(
++        gate.Result(cls, (), False),
++        (dialog.Operation(0, cls, None),),
++        sensitive_location="/private\nfile\t\x1b",
++    )
++    classifier, _ = recording_classifier(assessment)
++    terminal = Terminal("yes" if cls == "destructive" else "y")
++    assert dialog.confirm(
++        source, terminal.read, terminal.write, classifier=classifier,
++        credentials_warm=warm, background_waiting=bool(background), width=80,
++    ) == source
++    assert (
++        "sudo credentials are cached: this command can gain root without a password."
++        in terminal.output
++    ) is warm
++    assert ("background output waiting" in terminal.output) is waiting
++    assert "buffered secret text" not in "\n".join(terminal.output)
++    assert r"Sensitive location: /private\u{a}file\u{9}\u{1b}" in terminal.output
++
++
++@pytest.mark.parametrize(("reply", "approved"), [("", False), ("y", True)])
++def test_sensitive_read_only_still_requires_approval(dialog, reply, approved):
++    source = "cat /private"
++    assessment = dialog.Assessment(
++        gate.Result("read-only", (), False), sensitive_location="/private"
++    )
++    classifier, _ = recording_classifier(assessment)
++    terminal = Terminal(reply)
++    result = dialog.confirm(source, terminal.read, terminal.write, classifier=classifier, width=80)
++    assert result == (source if approved else None)
++    assert terminal.events[-2] == ("write", "Sensitive location: /private")
++    assert "Type `y`" in terminal.prompts[0]
++
++
++def real_classifier(dialog):
++    calls = []
++
++    def classify(source, *, origin, label):
++        calls.append((source, origin, label))
++        return dialog.Assessment(gate.classify(source, origin=origin, label=label))
++
++    return classify, calls
++
++
++@pytest.mark.parametrize("reply", ["", "y"])
++def test_edit_discards_the_model_label_and_prompts_for_the_new_class(dialog, reply):
++    source = "printf start"
++    edited = "  f() { printf edited; }  "
++    terminal = Terminal(dialog.Action.EDIT, edited, reply)
++    classifier, calls = real_classifier(dialog)
++    result = dialog.confirm(
++        source, terminal.read, terminal.write, label="mutating", classifier=classifier, width=80,
++    )
++    assert result == (edited if reply == "y" else None)
++    assert calls == [(source, "proposal", "mutating"), (edited, "typed", None)]
++    assert terminal.events[-4:-1] == [
++        ("write", "Command (class: session-altering, 1 command):"),
++        ("write", "  | " + edited + " |"),
++        ("write", "This command can change how later commands are classified."),
++    ]
++    assert "Type `y`" in terminal.events[-1][1]
++
++
++def test_gate_rejects_an_edit_before_requesting_approval(dialog):
++    source = "printf start"
++    edited = "printf nope 3>bad"
++    terminal = Terminal(dialog.Action.EDIT, edited)
++    classifier, calls = real_classifier(dialog)
++    assert dialog.confirm(
++        source, terminal.read, terminal.write,
++        label="mutating", classifier=classifier, width=80,
++    ) is None
++    assert calls == [(source, "proposal", "mutating"), (edited, "typed", None)]
++    assert terminal.events[-3:-1] == [
++        ("write", "Command (class: mutating, 1 command):"),
++        ("write", "  | printf nope 3>bad |"),
++    ]
++    assert terminal.events[-1][1].startswith("Refused: redirection rejected")
++    assert len(terminal.prompts) == 2  # initial decision and edit field
++
++
++@pytest.mark.parametrize("reply", ["y", "build"])
++def test_edit_to_destructive_requires_its_own_operand_response(dialog, reply):
++    source = "printf start"
++    edited = "  rm -r build\nprintf done  "
++    classifier, calls = recording_classifier(
++        dialog.Assessment(gate.Result("mutating", (), False), sensitive_location="/old"),
++        dialog.Assessment(
++            gate.Result("destructive", (), False),
++            (dialog.Operation(2, "destructive", "build"),),
++            sensitive_location="/new",
++        ),
++    )
++    terminal = Terminal(dialog.Action.EDIT, edited, reply)
++    result = dialog.confirm(
++        source, terminal.read, terminal.write, classifier=classifier, label="read-only", width=80,
++    )
++    assert result == (edited if reply == "build" else None)
++    assert calls == [(source, "proposal", "read-only"), (edited, "typed", None)]
++    assert "Sensitive location: /old" in terminal.output
++    assert terminal.events[-5:-1] == [
++        ("write", "Command (class: destructive, 2 commands):"),
++        ("write", r"  |   rm -r build\u{a} |"),
++        ("write", "  | printf done   |"),
++        ("write", "Sensitive location: /new"),
++    ]
++    assert "Type `build`" in terminal.prompts[-1]
++
++
++def test_read_only_edit_gets_a_fresh_response(dialog):
++    terminal = Terminal(dialog.Action.EDIT, "ls", "")
++    classifier, calls = recording_classifier(
++        dialog.Assessment(gate.Result("mutating", (), False)),
++        dialog.Assessment(gate.Result("read-only", (), False)),
++    )
++    assert dialog.confirm(
++        "printf start", terminal.read, terminal.write, classifier=classifier, width=80,
++    ) is None
++    assert calls == [("printf start", "proposal", None), ("ls", "typed", None)]
++    assert terminal.events[-3:-1] == [
++        ("write", "Command (class: read-only, 1 command):"),
++        ("write", "  | ls |"),
++    ]
++    assert "Type `y`" in terminal.prompts[-1]
++
++
++def test_each_edit_is_reclassified_and_only_the_last_source_is_returned(dialog):
++    source = "printf start"
++    first = "f() { printf first; }"
++    last = "  printf\t'last'  "
++    terminal = Terminal(dialog.Action.EDIT, first, dialog.Action.EDIT, last, "y")
++    classifier, calls = real_classifier(dialog)
++    assert dialog.confirm(
++        source, terminal.read, terminal.write, classifier=classifier, label="mutating",
++        width=80,
++    ) == last
++    assert calls == [
++        (source, "proposal", "mutating"),
++        (first, "typed", None),
++        (last, "typed", None),
++    ]
++    assert [line for line in terminal.output if line.startswith("Command (class:")] == [
++        "Command (class: mutating, 1 command):",
++        "Command (class: session-altering, 1 command):",
++        "Command (class: mutating, 1 command):",
++    ]
++    assert len(terminal.prompts) == 5
++
++
++@pytest.mark.parametrize("reply", ["", "\x03", "\x1b", KeyboardInterrupt(), EOFError()])
++def test_dismissed_edit_never_reuses_previous_candidate(dialog, reply):
++    source = "printf start"
++    terminal = Terminal(dialog.Action.EDIT, reply)
++    classifier, calls = real_classifier(dialog)
++    assert dialog.confirm(source, terminal.read, terminal.write, classifier=classifier) is None
++    assert calls == [(source, "proposal", None)]
+diff --git a/tests/test_teacher_client.py b/tests/test_teacher_client.py
+index 3ce1224744e1ca3fcd6dcf830fa368025f02a63d..48f62547b7744e2f96408810a8f2557122e95238 100644
+--- a/tests/test_teacher_client.py
++++ b/tests/test_teacher_client.py
+@@ -739,10 +739,11 @@ def run_repl(backend, prompts, *lines):
+     return out.getvalue()
+ 
+ 
+-def test_repl_shows_the_framed_proposal(serve, loaded_prompts):
++def test_repl_shows_the_framed_proposal(serve, loaded_prompts, monkeypatch):
++    monkeypatch.setenv("COLUMNS", "80")
+     fake = serve(answer())
+     out = run_repl(client(fake.url), loaded_prompts, "show disk usage")
+-    assert out.startswith("Proposed command (risk: read-only, 1 line):\n  | df -h\n")
++    assert out.startswith("Proposed command (class: mutating, 1 command):\n  | df -h |\n")
+     assert fake.requests[0].json()["messages"][-1]["content"].endswith("show disk usage")
+ 
+ 
+@@ -762,12 +763,13 @@ REJECTS = {
+ 
+ 
+ @pytest.mark.parametrize("raw", REJECTS.values(), ids=REJECTS.keys())
+-def test_repl_rejects_a_bad_proposal_and_reads_on(serve, loaded_prompts, raw):
++def test_repl_rejects_a_bad_proposal_and_reads_on(serve, loaded_prompts, raw, monkeypatch):
++    monkeypatch.setenv("COLUMNS", "80")
+     fake = serve(answers(raw, VALID))
+     out = run_repl(client(fake.url), loaded_prompts, "list files", "show disk usage")
+     first, _, rest = out.partition("\n")
+     assert first == "No usable proposal came back from the model."
+-    assert rest.startswith("Proposed command (risk: read-only, 1 line):")
++    assert rest.startswith("Proposed command (class: mutating, 1 command):\n  | df -h |\n")
+ 
+ 
+ def test_repl_with_no_socket_says_the_server_is_not_running(loaded_prompts):

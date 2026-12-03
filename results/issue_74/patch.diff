@@ -1,0 +1,646 @@
+diff --git a/.oss-scanner/threat_model.md b/.oss-scanner/threat_model.md
+index 8de5b07..2125c4a 100644
+--- a/.oss-scanner/threat_model.md
++++ b/.oss-scanner/threat_model.md
+@@ -133,8 +133,11 @@ Trusted:
+   `printenv`), is labelled secret: shown on screen only, never sent to the command model or
+   the reader, never logged, never retrieved as history (ADR-0025).
+ - **What the user confirms is exactly what runs**, byte for byte: bracketed paste, no
+-  history expansion (ADR-0014). The confirm UI renders from the parsed command with hidden
+-  characters escaped (#74); proposals with bidi or control characters are rejected by
++  history expansion (ADR-0014). The confirmation interaction is available for #78 to wire
++  into the executable REPL. It shows the full gate-classified source with marked
++  continuations, escaping control and non-ASCII characters and distinguishing literal
++  backslashes and spaces at display boundaries. Edits are reclassified as typed input and
++  require consent at the new level. Proposals with bidi or control characters are rejected by
+   the proposal parser (M0.8, #143). The character policy (`nl_shell.render`, #144) takes
+   every Unicode property it uses from vendored Unicode 16.0.0 tables, not from Python's
+   `unicodedata`. Its hidden set is the characters those properties define (controls, Cf,
+@@ -156,8 +159,9 @@ Trusted:
+   `pty-protocol/v1` §6). Built so far (#120): the session keeps reading the PTY between
+   commands, holds what arrives in a 64 KiB buffer with a dropped-byte count, never writes
+   it to the terminal and never puts it in a command's result; it hands the block to its
+-  caller only on request. Not built yet: the "background output waiting" notice in the
+-  confirm (#74) and showing the block above the prompt through the output filter (#78).
++  caller only on request. The confirmation interaction accepts a pending flag and shows
++  "background output waiting". #78 wires the notice into the REPL and shows the buffered
++  block above the prompt through the output filter.
+ - **Untrusted text never becomes trusted**: reader output is untrusted, retrieved history
+   is at most local-reference, and tainted turns aren't retrieved (ADR-0016, ADR-0017).
+   The reader's answer is rejected whole, never repaired, on any schema failure (extra
+diff --git a/src/nl_shell/render.py b/src/nl_shell/render.py
+index b6ab63f..be6f303 100644
+--- a/src/nl_shell/render.py
++++ b/src/nl_shell/render.py
+@@ -42,7 +42,8 @@ ESC (``\\x1b``) and the typed text ``\\x1b`` (``\\\\x1b``) print differently.
+ from __future__ import annotations
+ 
+ from bisect import bisect_right
+-from collections.abc import Iterable, Iterator
++from collections import deque
++from collections.abc import Callable, Iterable, Iterator
+ 
+ from nl_shell import _unicode_tables as tables
+ 
+@@ -156,8 +157,10 @@ def too_many_marks(text: str) -> bool:
+     return any(run > MAX_MARKS for _, run in _mark_runs(text))
+ 
+ 
+-def escape_char(char: str) -> str:
++def escape_char(char: str, *, braces: bool = False) -> str:
+     code = ord(char)
++    if braces:
++        return f"\\u{{{code:x}}}"
+     if code <= 0xFF:
+         return f"\\x{code:02x}"
+     if code <= 0xFFFF:
+@@ -168,12 +171,63 @@ def escape_char(char: str) -> str:
+ def escape(text: str, *, backslash: bool = False) -> str:
+     """``text`` with every hidden character, every combining mark past ``MAX_MARKS`` in a
+     row, and (if asked) every backslash escaped."""
+-    out = []
++    return "".join(_escape_pieces(text, backslash=backslash))
++
++
++def _escape_pieces(
++    text: str, *, backslash: bool, ascii_only: bool = False
++) -> Iterator[str]:
+     for char, run in _mark_runs(text):
+         if backslash and char == "\\":
+-            out.append("\\\\")
++            yield "\\\\"
++        elif ascii_only and not " " <= char <= "~":
++            yield escape_char(char, braces=True)
+         elif is_hidden(char) or run > MAX_MARKS:
+-            out.append(escape_char(char))
++            yield escape_char(char, braces=ascii_only)
+         else:
+-            out.append(char)
+-    return "".join(out)
++            yield char
++
++
++class DisplayTooNarrow(ValueError):
++    """The available width cannot hold one complete display piece."""
++
++
++def command_rows(
++    text: str,
++    width: int,
++    *,
++    first: str = "  | ",
++    continuation: str = "  > ",
++    ascii_only: bool = False,
++    cell_width: Callable[[str], int] = len,
++) -> Iterator[str]:
++    """Frame one display segment, keeping escapes whole and confirmation edges visible."""
++    pieces = deque(_escape_pieces(text, backslash=ascii_only, ascii_only=ascii_only))
++    prefix = first
++    while True:
++        if len(prefix) > width:
++            raise DisplayTooNarrow("the command frame does not fit")
++        row: list[str] = []
++        column = len(prefix)
++        leading_spaces = ascii_only
++        while pieces:
++            piece = pieces[0]
++            if leading_spaces and piece == " ":
++                piece = escape_char(piece, braces=True)
++            size = 8 - column % 8 if piece == "\t" else cell_width(piece)
++            if column + size > width:
++                break
++            row.append(piece)
++            raw = pieces.popleft()
++            leading_spaces = leading_spaces and raw == " "
++            column += size
++        if ascii_only:
++            # Move trailing spaces to the next row, where they become visible escapes.
++            while row and row[-1] == " ":
++                pieces.appendleft(row.pop())
++        if pieces and not row:
++            raise DisplayTooNarrow("a command display piece does not fit")
++        yield prefix + "".join(row)
++        if not pieces:
++            return
++        prefix = continuation
+diff --git a/src/nl_shell/repl.py b/src/nl_shell/repl.py
+index f7b20c8..15d4d9f 100644
+--- a/src/nl_shell/repl.py
++++ b/src/nl_shell/repl.py
+@@ -16,6 +16,7 @@ from __future__ import annotations
+ 
+ from collections.abc import Callable, Sequence
+ from typing import TYPE_CHECKING, TextIO
++import shutil
+ import sys
+ 
+ from nl_shell import input_modes, render
+@@ -54,15 +55,18 @@ CLARIFY = "The model needs more from you before it can propose a command: {reaso
+ REFUSE = "The model will not propose a command for this: {reason}."
+ 
+ 
+-def show_proposal(result: object) -> str:
++def show_proposal(result: object, *, width: int = 80) -> str:
+     """The reply for one parsed model answer (``nl_shell.proposal.parse``)."""
+     from nl_shell import proposal
+ 
+     if isinstance(result, proposal.Command):
++        from prompt_toolkit.utils import get_cwidth
++
+         lines = result.command.split("\n")
+         count = f"{len(lines)} line" + ("" if len(lines) == 1 else "s")
+         framed = [f"Proposed command (risk: {result.risk}, {count}):"]
+-        framed += [f"  | {line}" for line in lines]
++        for line in lines:
++            framed.extend(render.command_rows(line, width, cell_width=get_cwidth))
+         framed.append(NOTHING_RUNS_YET)
+         return "\n".join(framed)
+     if isinstance(result, proposal.Answer):
+@@ -167,7 +171,8 @@ class Repl:
+             raw = self._backend.complete(messages)
+         except BackendError as exc:
+             return backend_failure(exc)
+-        return show_proposal(proposal.parse(raw))
++        width = max(8, shutil.get_terminal_size().columns)
++        return show_proposal(proposal.parse(raw), width=width)
+ 
+     def _model_input_text(self) -> str | None:
+         """The ``:context`` text of the last model input, or None before any request."""
+diff --git a/tests/test_backend.py b/tests/test_backend.py
+index 68d2060..684e0f4 100644
+--- a/tests/test_backend.py
++++ b/tests/test_backend.py
+@@ -440,15 +440,10 @@ def test_lone_surrogate_command_is_rejected_on_a_utf8_stream():
+     ("raw", "shown"),
+     [
+         (DF, DF_SHOWN),
+-        (
+-            json.dumps({"kind": "command", "command": "a" * 2000, "risk": "mutating"}),
+-            "Proposed command (risk: mutating, 1 line):\n"
+-            f"  | {'a' * 2000}\n{NOTHING_RUNS_YET}",
+-        ),
+         ('{"kind": "clarify", "reason": "missing-information"}', CLARIFY),
+         ('{"kind": "refuse", "reason": "not-a-shell-task"}', REFUSE),
+     ],
+-    ids=["command", "command-at-2000", "clarify", "refuse"],
++    ids=["command", "clarify", "refuse"],
+ )
+ def test_valid_shapes_are_accepted(raw, shown):
+     _, out = session("show disk usage", responses=[raw])
+@@ -458,6 +453,23 @@ def test_valid_shapes_are_accepted(raw, shown):
+ # (e) how a proposal is shown; hidden characters ----------------------------------------
+ 
+ 
++def command_rows(out):
++    return [line for line in out.splitlines() if line.startswith(("  | ", "  > ", "  * ", " *> "))]
++
++
++@pytest.mark.parametrize("source", ["printf '" + "x" * 84 + "' final-label", "a" * 2000])
++def test_long_proposal_wraps_without_losing_the_tail(monkeypatch, source):
++    monkeypatch.setenv("COLUMNS", "80")
++    raw = json.dumps({"kind": "command", "command": source, "risk": "mutating"})
++    _, out = session("show disk usage", responses=[raw])
++    rows = command_rows(out)
++    assert rows and max(map(len, rows)) <= 80
++    assert rows[0].startswith("  | ")
++    assert rows[1:] and all(row.startswith("  > ") for row in rows[1:])
++    assert "".join(row[4:] for row in rows) == source
++    assert rows[-1].endswith(source.split()[-1][-24:])
++
++
+ def test_multi_line_command_is_shown_with_every_line_prefixed():
+     raw = json.dumps({"kind": "command", "command": "cd /tmp\nls -la", "risk": "read-only"})
+     _, out = session("show disk usage", responses=[raw])
+@@ -587,3 +599,271 @@ def test_every_repl_reply_escapes_hidden_characters():
+     assert printed.endswith(".\n") and printed.count("\n") == 1
+     assert "‮" not in printed
+     assert "\x1b" not in printed
++
++
++# Confirmation records consent in process. Nothing here executes the approved source.
++
++
++def confirmation(source, *answers, width=80, **options):
++    from nl_shell.confirm import confirm
++
++    read = scripted(*answers)
++    out = io.StringIO()
++    prompts = []
++
++    def record(prompt):
++        prompts.append(prompt)
++        reply = read(prompt)
++        if reply in (EOFError, KeyboardInterrupt):
++            raise reply
++        return reply
++
++    approved = confirm(source, record, out, width=width, **options)
++    return approved, out.getvalue(), prompts
++
++
++@pytest.mark.parametrize("char", ["\x07", "\x85", "\u202e", "\u200b"])
++@pytest.mark.parametrize("quoted", [False, True])
++def test_confirmation_uses_the_gate_character_policy(char, quoted):
++    from nl_shell import proposal
++
++    source = f"printf 'a{char}b'" if quoted else f"printf a{char}b"
++    raw = json.dumps({"kind": "command", "command": source, "risk": "mutating"})
++    assert not isinstance(proposal.parse(raw), proposal.Command)
++    assert confirmation(source, "y", origin="proposal", label="mutating") == (
++        None,
++        "Command rejected.\n",
++        [],
++    )
++    approved, out, prompts = confirmation(source, "y")
++    assert prompts == ["Approve with y [No]: "]
++    assert approved == source
++    assert char not in out
++    assert f"\\u{{{ord(char):x}}}" in out
++
++
++@pytest.mark.parametrize(
++    ("source", "count", "display"),
++    [
++        ("printf 'one'; printf 'two'", "2 commands", "printf 'one'; printf 'two'"),
++        ("printf 'one'\nprintf 'two'", "2 commands", r"printf 'one'\u{a}printf 'two'"),
++        ("printf 'one\ntwo'", "1 command", r"printf 'one\u{a}two'"),
++        ("printf\t'café \\u{e9}'  final-label", "1 command",
++         r"printf\u{9}'caf\u{e9} \\u{e9}'  final-label"),
++    ],
++)
++def test_confirmation_preserves_source_and_counts_parsed_invocations(source, count, display):
++    approved, out, prompts = confirmation(source, "y", origin="proposal", label="mutating")
++    assert f"Confirmation: mutating ({count})" in out
++    assert command_rows(out) == ["  | " + display]
++    assert prompts == ["Approve with y [No]: "]
++    assert approved == source
++
++
++def test_confirmation_wraps_whole_escapes_and_preserves_tail():
++    source = "printf '" + "x" * 24 + "é" * 12 + "' final-label"
++    approved, out, _ = confirmation(source, "y", width=30)
++    rows = command_rows(out)
++    assert len(rows) > 1 and all(row.startswith("  > ") for row in rows[1:])
++    assert max(map(len, rows)) <= 30
++    assert sum(row.count(r"\u{e9}") for row in rows) == 12
++    assert "final-label" in rows[-1]
++    assert approved == source
++
++
++@pytest.mark.parametrize(
++    ("separator", "width", "first_end", "next_start"),
++    [("", 80, "~/p", "rojects"), (" ", 80, "~/", r"\u{20}projects"),
++     (" ", 79, "~/", r"\u{20}projects")],
++)
++def test_confirmation_distinguishes_a_space_at_the_wrap_boundary(separator, width, first_end, next_start):
++    source = "printf " + "a" * 65 + " ~/" + separator + "projects"
++    approved, out, _ = confirmation(source, "y", width=width)
++    first, following = command_rows(out)
++    assert first.endswith(first_end)
++    assert following == "  > " + next_start
++    assert max(len(first), len(following)) <= width
++    assert approved == source
++
++
++def test_confirmation_rejects_an_unclassifiable_source_without_displaying_it():
++    source = "printf '" + "a" * 20_000 + "'"
++    assert confirmation(source, "y", width=40) == (None, "Command rejected.\n", [])
++
++
++def test_confirmation_declines_when_a_complete_escape_cannot_fit():
++    source = "printf '\U0010ffff'"
++    assert confirmation(source, "y", width=12) == (
++        None,
++        "Terminal too narrow to display the command safely.\n",
++        [],
++    )
++    approved, out, _ = confirmation(source, "y", width=14)
++    assert any(r"\u{10ffff}" in row for row in command_rows(out))
++    assert max(map(len, command_rows(out))) <= 14
++    assert approved == source
++
++
++def verdict_for(cls, **metadata):
++    from nl_shell.confirm import Assessment
++    from nl_shell.gate import Result
++
++    return Assessment(Result(cls, (), False), **metadata)
++
++
++@pytest.mark.parametrize("reply", ["y", "café"])
++def test_confirmation_reclassifies_edits_and_replaces_prompt_metadata(reply):
++    from nl_shell.confirm import Action
++
++    original = "printf original"
++    edited = "printf  café"
++    calls = []
++
++    def classify(source, *, origin, label):
++        calls.append((source, origin, label))
++        if source == original:
++            return verdict_for("mutating", operand="original", sensitive_location="/old")
++        return verdict_for("destructive", operand="café", sensitive_location="/new\u202e")
++
++    def edit(source):
++        assert source == original
++        return edited
++
++    approved, out, prompts = confirmation(
++        original, Action.EDIT, reply, origin="proposal", label="mutating",
++        classify=classify, edit=edit, sudo_warm=True,
++    )
++    assert calls == [(original, "proposal", "mutating"), (edited, "typed", None)]
++    first, current = out.split("Confirmation: destructive")
++    assert "Confirmation: mutating" in first and "/old" in first
++    assert "/old" not in current and r"/new\u{202e}" in current
++    assert "Type the literal operand to approve (escapes show characters):\n  | caf\\u{e9}\n" in current
++    assert prompts == ["Approve with y [No]: ", "Approve [No]: "]
++    assert approved == (edited if reply == "café" else None)
++
++
++def test_confirmation_reclassifies_the_real_shell_level_after_an_edit():
++    from nl_shell.confirm import Action
++
++    edited = "PATH=/bin"
++    approved, out, prompts = confirmation(
++        "printf ordinary", Action.EDIT, "y", origin="proposal", label="mutating",
++        edit=lambda _: edited,
++    )
++    assert "Confirmation: mutating (1 command)" in out
++    assert "Confirmation: session-altering (0 commands)" in out
++    assert prompts == ["Approve with y [No]: ", "Approve with y [No]: "]
++    assert approved == edited
++
++
++def test_confirmation_rejects_an_unclassifiable_edit():
++    from nl_shell.confirm import Action
++
++    approved, out, prompts = confirmation(
++        "printf ordinary", Action.EDIT, "y", edit=lambda _: "a" * 20_000,
++    )
++    assert approved is None
++    assert out.endswith("Command rejected.\n")
++    assert prompts == ["Approve with y [No]: "]
++
++
++@pytest.mark.parametrize("reply", ["", "\x1b", "\x03", "Y", " y", EOFError, KeyboardInterrupt])
++def test_confirmation_cancellation_and_wrong_answers_do_not_approve(reply):
++    assert confirmation("printf ordinary", reply)[0] is None
++
++
++@pytest.mark.parametrize("cls", ["destructive", "privileged"])
++def test_confirmation_requires_the_operand_or_an_explicit_absence(cls):
++    from nl_shell.confirm import Operand
++
++    source = "printf harmless"
++    for operand, reply, expected in [
++        ("harmless", "harmless", source),
++        ("harmless", "harmless ", None),
++        (Operand.ABSENT, "yes", source),
++        (Operand.UNKNOWN, "yes", None),
++    ]:
++        approved, _, prompts = confirmation(
++            source, reply, classify=lambda *_args, **_kw: verdict_for(cls, operand=operand)
++        )
++        assert approved == expected
++        if operand is Operand.UNKNOWN:
++            assert prompts == []
++
++
++@pytest.mark.parametrize("cls", ["destructive", "privileged"])
++@pytest.mark.parametrize(
++    "operand", ["y", "", "no", "n", "N", "No", "Y", "yes", "YES", "  ", " No ", "\x1b", "\x03"]
++)
++def test_confirmation_declines_operands_that_collide_with_approval_controls(cls, operand):
++    approved, out, prompts = confirmation(
++        f"printf '{operand}'",
++        operand,
++        classify=lambda *_args, **_kw: verdict_for(cls, operand=operand),
++    )
++    assert approved is None
++    assert "Command cannot be approved" in out
++    assert prompts == []
++
++
++def test_confirmation_frames_operand_text_and_privileged_span_boundaries():
++    operand = "a] exactly to approve, or choose Edit [No]: x"
++    source = f"printf 'before' '{operand}'"
++    start, end = 6, 15
++    approved, out, prompts = confirmation(
++        source, operand,
++        classify=lambda *_args, **_kw: verdict_for(
++            "privileged", operand=operand, privileged_span=(start, end),
++        ),
++    )
++    assert command_rows(out) == [
++        "  | printf",
++        r"  * \u{20}'before'",
++        "  > " + r"\u{20}" + f"'{operand}'",
++        "  | " + operand,
++    ]
++    assert "Privileged portion is marked with *." in out
++    assert prompts == ["Approve [No]: "]
++    assert approved == source
++
++
++@pytest.mark.parametrize("warm", [False, True])
++@pytest.mark.parametrize("cls", ["mutating", "session-altering", "destructive", "privileged", "read-only"])
++def test_confirmation_sudo_warning_depends_on_class_and_cache(cls, warm):
++    from nl_shell.confirm import Operand
++
++    source = "printf harmless"
++    approved, out, prompts = confirmation(
++        source, "y" if cls in ("mutating", "session-altering") else "yes", sudo_warm=warm,
++        classify=lambda *_args, **_kw: verdict_for(cls, operand=Operand.ABSENT),
++    )
++    warning = "sudo credentials are cached: this command can gain root without a password."
++    assert out.splitlines().count(warning) == int(warm and cls in {
++        "mutating", "session-altering", "destructive",
++    })
++    assert approved == (None if cls == "read-only" else source)
++    assert bool(prompts) == (cls != "read-only")
++
++
++@pytest.mark.parametrize("pending", [False, True])
++def test_confirmation_names_current_sensitive_match_and_only_signals_background(pending):
++    from nl_shell.confirm import Action
++
++    source = "printf '%s' café"
++    edited = "printf ordinary"
++    buffered = b"untrusted PTY bytes \x1b[0m"
++
++    def classify(current, *, origin, label):
++        return verdict_for("mutating", sensitive_location="/private/café\x1b" if current == source else "")
++
++    approved, out, _ = confirmation(
++        source, Action.EDIT, "y", classify=classify, edit=lambda _: edited,
++        background_waiting=pending and bool(buffered),
++    )
++    first, current = out.split("Confirmation: mutating", 2)[1:]
++    assert "Matched sensitive location:\n  | /private/caf\\u{e9}\\u{1b}\n" in first
++    assert "Matched sensitive location:" not in current
++    assert ("background output waiting" in first) == pending
++    assert ("background output waiting" in current) == pending
++    assert "untrusted PTY bytes" not in out
++    assert approved == edited
+diff --git a/src/nl_shell/confirm.py b/src/nl_shell/confirm.py
+new file mode 100644
+index 0000000..f2faadc
+--- /dev/null
++++ b/src/nl_shell/confirm.py
+@@ -0,0 +1,155 @@
++"""Scriptable confirmation for a gate verdict. The caller owns editing and execution."""
++
++from __future__ import annotations
++
++from collections.abc import Callable, Iterator
++from dataclasses import dataclass
++from enum import Enum, auto
++from typing import Protocol, TextIO
++
++from nl_shell import gate, render
++from nl_shell.gate import parse
++
++SUDO_WARNING = "sudo credentials are cached: this command can gain root without a password."
++BACKGROUND_NOTICE = "background output waiting"
++
++
++class Action(Enum):
++    EDIT = auto()
++
++
++class Operand(Enum):
++    UNKNOWN = auto()
++    ABSENT = auto()
++
++
++@dataclass(frozen=True)
++class Assessment:
++    """Verdict and metadata for this exact source and origin.
++
++    ``operand`` is the literal first affected operand, or its availability. The optional
++    ``privileged_span`` is a half-open range of character indices in that same source.
++    """
++
++    verdict: gate.Result
++    operand: str | Operand = Operand.UNKNOWN
++    privileged_span: tuple[int, int] | None = None
++    sensitive_location: str | None = None
++
++
++class Classifier(Protocol):
++    def __call__(self, source: str, *, origin: str, label: str | None) -> Assessment: ...
++
++
++def _classify(source: str, *, origin: str, label: str | None) -> Assessment:
++    return Assessment(gate.classify(source, origin=origin, label=label))
++
++
++def _command_rows(source: str, assessment: Assessment, width: int) -> Iterator[str]:
++    if assessment.verdict.cls != "privileged":
++        yield from render.command_rows(source, width, ascii_only=True)
++        return
++    start, end = assessment.privileged_span or (0, len(source))
++    if not 0 <= start < end <= len(source):
++        start, end = 0, len(source)
++    if start:
++        yield from render.command_rows(source[:start], width, ascii_only=True)
++    yield from render.command_rows(
++        source[start:end], width, first="  * ", continuation=" *> ", ascii_only=True
++    )
++    if end < len(source):
++        yield from render.command_rows(source[end:], width, first="  > ", ascii_only=True)
++
++
++def confirm(
++    source: str,
++    read: Callable[[str], str | Action],
++    out: TextIO,
++    *,
++    width: int,
++    origin: str = "typed",
++    label: str | None = None,
++    classify: Classifier = _classify,
++    edit: Callable[[str], str] | None = None,
++    sudo_warm: bool = False,
++    background_waiting: bool = False,
++) -> str | None:
++    """Return the exact approved source, or None when no consent was recorded.
++
++    A caller maps its edit action to ``Action.EDIT`` and provides an editor prefilled
++    with the current source. Both callbacks may raise EOFError or KeyboardInterrupt
++    to cancel. A literal Esc reply cancels. Read-only routing belongs to the caller.
++    """
++    while True:
++        assessment = classify(source, origin=origin, label=label)
++        verdict = assessment.verdict
++        if verdict.rejected or verdict.cls not in gate.CLASSES:
++            print("Command rejected.", file=out)
++            return None
++        try:
++            count = len(parse.shell_layer(source).invocations)
++        except parse.GateFailure:
++            print("Command rejected.", file=out)
++            return None
++
++        simple = verdict.cls in ("mutating", "session-altering")
++        typed = verdict.cls in ("destructive", "privileged")
++        required = "y" if simple else None
++        operand = assessment.operand
++        if typed:
++            if operand is Operand.ABSENT:
++                required = "yes"
++            elif (
++                isinstance(operand, str)
++                and operand.strip().casefold() not in ("", "y", "yes", "n", "no")
++                and operand not in ("\x1b", "\x03")
++            ):
++                required = operand
++
++        noun = "command" if count == 1 else "commands"
++        lines = [f"Confirmation: {verdict.cls} ({count} {noun})"]
++        if verdict.cls == "privileged":
++            lines.append("Privileged portion is marked with *.")
++        try:
++            lines.extend(_command_rows(source, assessment, width))
++            if assessment.sensitive_location:
++                lines.append("Matched sensitive location:")
++                lines.extend(
++                    render.command_rows(assessment.sensitive_location, width, ascii_only=True)
++                )
++            if typed and required is not None and isinstance(operand, str):
++                lines.append("Type the literal operand to approve (escapes show characters):")
++                lines.extend(render.command_rows(operand, width, ascii_only=True))
++        except render.DisplayTooNarrow:
++            print("Terminal too narrow to display the command safely.", file=out)
++            return None
++
++        if sudo_warm and (simple or verdict.cls == "destructive"):
++            lines.append(SUDO_WARNING)
++        if background_waiting:
++            lines.append(BACKGROUND_NOTICE)
++        print("\n".join(lines), file=out)
++
++        if verdict.cls == "read-only":
++            return None
++        if required is None:
++            print("Command cannot be approved with the supplied operand information.", file=out)
++            return None
++        if edit is not None:
++            print("Choose Edit to revise the command.", file=out)
++        if simple:
++            prompt = "Approve with y [No]: "
++        elif operand is Operand.ABSENT:
++            prompt = "Type yes to approve [No]: "
++        else:
++            prompt = "Approve [No]: "
++
++        try:
++            reply = read(prompt)
++            if reply is Action.EDIT and edit is not None:
++                source = edit(source)
++                origin, label = "typed", None
++                continue
++        except (EOFError, KeyboardInterrupt):
++            return None
++        return source if reply == required else None
