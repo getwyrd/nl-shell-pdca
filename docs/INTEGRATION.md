@@ -31,7 +31,12 @@
 - **Plan seeding:** `[[plan.source]] type = "github", role = "tracker",
   repo = "getwyrd/nl-shell"` — the planner reads the full issue thread via `gh`. It
   should also read the milestone's tracker issue and the design docs the issue names
-  (`docs/plan.md`, `docs/design/`).
+  (`docs/plan.md`, `docs/design/`). A second `[[plan.source]] type = "command"` seeds
+  nl-shell's architecture, ADRs and versioned specs into `sources/design/`, exported
+  with `git archive` from `origin/main` (never the working tree; `COMMIT` names the
+  exported revision; a re-plan replaces the snapshot whole), so the planner and plan advisory
+  read the whole requirement for the behavior touched, not only the section the
+  issue quotes (issue_74 missed ADR-0013 §2's session-altering warning this way).
 - **Comment voice / template:** `templates/tracker-comment.md.tpl`
 
 ## 2. Branch-target rules
