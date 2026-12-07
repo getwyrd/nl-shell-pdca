@@ -131,6 +131,23 @@ class PublishSlice(unittest.TestCase):
         self.assertIn("SUMMARY.md", prompt)
         self.assertIn("§10", prompt)
 
+    def test_publish_prompt_self_check_follows_the_publisher_run_mode(self) -> None:
+        # eduralph/pdca-harness#1064: /handoff has no contract for a headless publisher
+        # (handoff.contracts() keeps interactive roles only, --check exits 2), so a
+        # headless leaf must be pointed at contribcheck and not told a human is present.
+        d = _bundle(self.cfg, "77", brief_body=_FIX_BRIEF, accepted=True)
+        self.cfg.publisher = LeafConfig(mode="command", interactive=True)
+        interactive = leaves._publish_prompt(d, self.cfg)
+        self.assertIn(f"/handoff {d.name}", interactive)
+        self.assertIn("with the human", interactive)
+        self.assertNotIn("contribcheck", interactive)
+        self.cfg.publisher = LeafConfig(mode="command", interactive=False)
+        headless = leaves._publish_prompt(d, self.cfg)
+        self.assertIn("./scripts/pdca contribcheck 77", headless)
+        self.assertNotIn(f"/handoff {d.name}", headless)
+        self.assertNotIn("with the human", headless)
+        self.assertIn("do not ask any", headless)
+
     def test_publish_prompt_links_summary_and_keeps_trailer_bare(self) -> None:
         # #266/#233: with [tracker].issue_url_pattern set, the prompt tells the leaf to put the
         # clickable link on the Summary `Reported in [#id](url)` line AND keep the closing
