@@ -1,0 +1,1401 @@
+diff --git a/.oss-scanner/threat_model.md b/.oss-scanner/threat_model.md
+index 2125c4a..fb33acf 100644
+--- a/.oss-scanner/threat_model.md
++++ b/.oss-scanner/threat_model.md
+@@ -133,8 +133,10 @@ Trusted:
+   `printenv`), is labelled secret: shown on screen only, never sent to the command model or
+   the reader, never logged, never retrieved as history (ADR-0025).
+ - **What the user confirms is exactly what runs**, byte for byte: bracketed paste, no
+-  history expansion (ADR-0014). The confirmation interaction is available for #78 to wire
+-  into the executable REPL. It shows the full gate-classified source with marked
++  history expansion (ADR-0014). The turn loop checks the current session snapshot at
++  assessment and again after approval. Only the exact source assessed and approved for
++  that snapshot reaches the session submission boundary. Confirmation shows the full
++  gate-classified source with marked
+   continuations, escaping control and non-ASCII characters and distinguishing literal
+   backslashes and spaces at display boundaries. Edits are reclassified as typed input and
+   require consent at the new level. Proposals with bidi or control characters are rejected by
+@@ -160,8 +162,8 @@ Trusted:
+   commands, holds what arrives in a 64 KiB buffer with a dropped-byte count, never writes
+   it to the terminal and never puts it in a command's result; it hands the block to its
+   caller only on request. The confirmation interaction accepts a pending flag and shows
+-  "background output waiting". #78 wires the notice into the REPL and shows the buffered
+-  block above the prompt through the output filter.
++  "background output waiting" when the REPL reports that flag. This turn slice does not
++  read the buffered bytes for display or model context.
+ - **Untrusted text never becomes trusted**: reader output is untrusted, retrieved history
+   is at most local-reference, and tainted turns aren't retrieved (ADR-0016, ADR-0017).
+   The reader's answer is rejected whole, never repaired, on any schema failure (extra
+@@ -171,7 +173,22 @@ Trusted:
+   command-provider data, unit files), and the real ones come with #14/#17. The only text
+   the reader hands on is built from nl-shell's templates and the kept names
+   (reader-schema/v1).
+-- **Model output is never piped into the shell without going through the gate.**
++- **An assessment is not permission to submit.** All command routes, including forced shell
++  input and staged proposals, cross the same gate and approval boundary. An incomplete
++  assessment can support a preview in clean context, but no approval can make it complete.
++  With tainted or unknown provenance, a candidate whose privileged status cannot be
++  established is withheld from display. A known privileged candidate from a tainted
++  request is discarded before display. A clean-room retry uses only trusted and
++  local-reference items and needs its own assessment and approval if privileged.
++  Independently typed commands do not inherit model-request taint. Only a completion that
++  actually ran contributes trusted exit status to the next model request. Foreground and
++  background output and secret items do not enter that request.
++- **The shipped CLI does not have execution authority.** Its partial gate cannot authorize
++  any submission, even when it reports a non-rejected mutating assessment. The turn
++  tests provide complete authority and a protected terminal capability only as fixtures at
++  a recording boundary. They do not prove live readiness. Live execution requires explicit
++  follow-up wiring and verification of the full gate, live snapshot checks and protected
++  privilege handling.
+ - **The gate assumes nothing is safe until it has proof** (`nl_shell.gate`, #196). Its
+   shell layer parses with the pinned tree-sitter-bash and holds six properties. (1) The
+   tree is trusted only with no `ERROR` or `MISSING` node and none of the features
+diff --git a/docs/design/proposals/README.md b/docs/design/proposals/README.md
+index e5f92c2..999b134 100644
+--- a/docs/design/proposals/README.md
++++ b/docs/design/proposals/README.md
+@@ -17,3 +17,4 @@ or `withdrawn`.
+ | # | Title | Status |
+ |---|-------|--------|
+ | [0001](draft/0001-implementation-arc.md) | The implementation arc — the order nl-shell is built in | draft (acceptance: [#6](https://github.com/getwyrd/nl-shell/issues/6)) |
++| [0002](draft/0002-gate-bound-turn-pipeline.md) | Bind shell turns to the policy gate | draft ([#78](https://github.com/getwyrd/nl-shell/issues/78)) |
+diff --git a/src/nl_shell/cli.py b/src/nl_shell/cli.py
+index d601cd0..dc4fdc9 100644
+--- a/src/nl_shell/cli.py
++++ b/src/nl_shell/cli.py
+@@ -18,7 +18,12 @@ from nl_shell import (
+     teacher_client,
+ )
+ from nl_shell.input_modes import StatusLine
+-from nl_shell.repl import Repl
++from nl_shell.repl import ExecutionAuthority, Repl
++from nl_shell.session import Session, SessionError
++
++# The shipped gate is an assessment, not complete execution evidence. A follow-up
++# must explicitly wire the missing policy and protected terminal capabilities.
++_turn_authority: ExecutionAuthority | None = None
+ 
+ DESCRIPTION = (
+     "Natural-language shell: a small local model proposes commands, bash runs them."
+@@ -95,9 +100,22 @@ def main(
+         f"model backend: {_backend_kind(endpoint)}",
+     )
+     status_lines = tuple(_constant(line) for line in lines)
+-    return Repl.interactive(
+-        status_lines=status_lines, backend=client, prompts=loaded
+-    ).run()
++    try:
++        session = Session.start()
++    except (SessionError, OSError):
++        _error("nl-shell: bash session unavailable; commands will not be submitted.")
++        session = None
++    try:
++        return Repl.interactive(
++            status_lines=status_lines,
++            backend=client,
++            prompts=loaded,
++            session=session,
++            authority=_turn_authority,
++        ).run()
++    finally:
++        if session is not None:
++            session.close()
+ 
+ 
+ def _backend_kind(endpoint: teacher_client.Endpoint) -> str:
+diff --git a/src/nl_shell/confirm.py b/src/nl_shell/confirm.py
+index b9d24b9..73c7092 100644
+--- a/src/nl_shell/confirm.py
++++ b/src/nl_shell/confirm.py
+@@ -74,12 +74,14 @@ def confirm(
+     edit: Callable[[str], str] | None = None,
+     sudo_warm: bool = False,
+     background_waiting: bool = False,
++    review_read_only: bool = False,
+ ) -> str | None:
+     """Return the exact approved source, or None when no consent was recorded.
+ 
+     A caller maps its edit action to ``Action.EDIT`` and provides an editor prefilled
+     with the current source. Both callbacks may raise EOFError or KeyboardInterrupt
+-    to cancel. A literal Esc reply cancels. Read-only routing belongs to the caller.
++    to cancel. A literal Esc reply cancels. The caller can ask for explicit review of a
++    read-only candidate (for example a staged proposal or a command edited during review).
+     """
+     while True:
+         assessment = classify(source, origin=origin, label=label)
+@@ -93,7 +95,8 @@ def confirm(
+             print("Command rejected.", file=out)
+             return None
+ 
+-        simple = verdict.cls in ("mutating", "session-altering")
++        staged_read = review_read_only and verdict.cls == "read-only"
++        simple = staged_read or verdict.cls in ("mutating", "session-altering")
+         typed = verdict.cls in ("destructive", "privileged")
+         required = "y" if simple else None
+         operand = assessment.operand
+@@ -127,13 +130,13 @@ def confirm(
+             print("Terminal too narrow to display the command safely.", file=out)
+             return None
+ 
+-        if sudo_warm and (simple or verdict.cls == "destructive"):
++        if sudo_warm and verdict.cls in ("mutating", "session-altering", "destructive"):
+             lines.append(SUDO_WARNING)
+         if background_waiting:
+             lines.append(BACKGROUND_NOTICE)
+         print("\n".join(lines), file=out)
+ 
+-        if verdict.cls == "read-only":
++        if verdict.cls == "read-only" and not staged_read:
+             return None
+         if required is None:
+             print("Command cannot be approved with the supplied operand information.", file=out)
+diff --git a/src/nl_shell/prompts.py b/src/nl_shell/prompts.py
+index b1509fc..7a135ef 100644
+--- a/src/nl_shell/prompts.py
++++ b/src/nl_shell/prompts.py
+@@ -202,14 +202,16 @@ def volatile(template: str, request: str, state: str = EMPTY_STATE) -> str:
+     return head + state + middle + request
+ 
+ 
+-def build(prompts: Prompts, request: str) -> tuple[Message, ...]:
++def build(
++    prompts: Prompts, request: str, *, state: str = EMPTY_STATE
++) -> tuple[Message, ...]:
+     """The model input for one request, stable part first (ADR-0018 §4)."""
+     messages = [Message("system", prompts.system)]
+     for example in prompts.examples:
+         example_input = volatile(prompts.request_template, example.request)
+         messages.append(Message("user", example_input))
+         messages.append(Message("assistant", example.response))
+-    messages.append(Message("user", volatile(prompts.request_template, request)))
++    messages.append(Message("user", volatile(prompts.request_template, request, state)))
+     return tuple(messages)
+ 
+ 
+diff --git a/src/nl_shell/reader.py b/src/nl_shell/reader.py
+index 2f7f822..bf0dbdf 100644
+--- a/src/nl_shell/reader.py
++++ b/src/nl_shell/reader.py
+@@ -142,6 +142,7 @@ class StateItem:
+ 
+     label: str
+     text: str
++    source: str | None = None
+ 
+ 
+ @dataclass(frozen=True)
+diff --git a/src/nl_shell/repl.py b/src/nl_shell/repl.py
+index 15d4d9f..2847f70 100644
+--- a/src/nl_shell/repl.py
++++ b/src/nl_shell/repl.py
+@@ -1,37 +1,30 @@
+-"""The read-eval loop.
+-
+-Reads lines, handles the exit commands, then the input-mode prefixes
+-(``nl_shell.input_modes``), and routes everything else as a shell command or natural
+-language (``nl_shell.router``). Natural language and ``@request`` go through the prompts
+-(``nl_shell.prompts``), the model backend (``nl_shell.backend``) and the strict
+-``proposal/v1`` parser (``nl_shell.proposal``); the proposal is shown, never run. Nothing
+-runs yet: the policy gate and the PTY session arrive in later M0 issues (see
+-docs/design/architecture/05-building-block-view.md).
+-
+-Every reply is printed through ``nl_shell.render.escape``, so no text from the model, a
+-file or the user reaches the screen with a hidden character in it.
+-"""
++"""Route and review one turn at a time in a single shell session."""
+ 
+ from __future__ import annotations
+ 
+-from collections.abc import Callable, Sequence
+-from typing import TYPE_CHECKING, TextIO
++import json
+ import shutil
+ import sys
++from collections.abc import Callable, Sequence
++from dataclasses import dataclass
++from typing import TYPE_CHECKING, Protocol, TextIO
+ 
+-from nl_shell import input_modes, render
++from nl_shell import confirm, gate, input_modes, render
+ from nl_shell.input_modes import Mode, StatusLine
+ from nl_shell.router import Route, route
+ 
+ if TYPE_CHECKING:
+     from nl_shell.backend import Backend
+     from nl_shell.prompts import Message, Prompts
++    from nl_shell.pty_protocol import Snapshot
++    from nl_shell.reader import StateItem
++    from nl_shell.session import Session
++    from nl_shell.session_terminal import Terminal
+ 
+ PROMPT = "nl> "
+-COMMAND_NOT_YET = (
+-    "That looks like a shell command, but nl-shell can't run anything yet: "
+-    "the bash session arrives in M0.2."
+-)
++AUTHORITY_UNAVAILABLE = "Command not submitted: execution authority unavailable."
++COMMAND_REJECTED = "Command rejected."
++CLEAN_LABELS = frozenset({"trusted", "local-reference"})
+ NO_BACKEND = (
+     "No model backend is configured, so nl-shell can't answer this yet: "
+     "the model client arrives with #77."
+@@ -42,9 +35,6 @@ NO_USABLE_PROPOSAL = "No usable proposal came back from the model."
+ # and the tests that pin them (tests/test_teacher_client.py).
+ SERVER_NOT_RUNNING = "The model server isn't running ({detail})."
+ SERVER_UNUSABLE = "The model server could not be used: {reason}."
+-NOTHING_RUNS_YET = (
+-    "Nothing runs yet: running a proposal arrives with the policy gate (#12, #78)."
+-)
+ REASON_TEXT = {
+     "unclear-request": "the request is unclear",
+     "not-a-shell-task": "this is not a shell task",
+@@ -64,10 +54,9 @@ def show_proposal(result: object, *, width: int = 80) -> str:
+ 
+         lines = result.command.split("\n")
+         count = f"{len(lines)} line" + ("" if len(lines) == 1 else "s")
+-        framed = [f"Proposed command (risk: {result.risk}, {count}):"]
++        framed = [f"Proposed command (model risk: {result.risk}, {count}):"]
+         for line in lines:
+             framed.extend(render.command_rows(line, width, cell_width=get_cwidth))
+-        framed.append(NOTHING_RUNS_YET)
+         return "\n".join(framed)
+     if isinstance(result, proposal.Answer):
+         template = CLARIFY if result.kind == "clarify" else REFUSE
+@@ -75,6 +64,10 @@ def show_proposal(result: object, *, width: int = 80) -> str:
+     return NO_USABLE_PROPOSAL
+ 
+ 
++def _display_source(source: str) -> str:
++    return render.escape(source, backslash=True).replace("\n", "\\n").replace("\t", "\\t")
++
++
+ def backend_failure(exc: Exception) -> str:
+     """The reply when the backend could not get an answer (``BackendError``)."""
+     from nl_shell.teacher_client import ServerNotRunning
+@@ -84,6 +77,32 @@ def backend_failure(exc: Exception) -> str:
+     return SERVER_UNUSABLE.format(reason=exc)
+ 
+ 
++@dataclass(frozen=True)
++class Execution:
++    """Complete evidence for the source, origin and snapshot passed to the authority.
++
++    Only a collaborator that supplies all applicable policy checks may return this.
++    For a privileged verdict it must also provide the protected terminal path.
++    """
++
++    assessment: confirm.Assessment
++    protected_terminal: Terminal | None = None
++
++
++class ExecutionAuthority(Protocol):
++    def __call__(
++        self, source: str, *, origin: str, label: str | None, snapshot: Snapshot
++    ) -> Execution | None: ...
++
++
++@dataclass(frozen=True)
++class _Candidate:
++    source: str
++    snapshot: Snapshot | None
++    assessment: confirm.Assessment
++    execution: Execution | None
++
++
+ class Repl:
+     """One REPL session. ``read`` returns the next line or raises EOFError."""
+ 
+@@ -95,6 +114,11 @@ class Repl:
+         *,
+         backend: Backend | None = None,
+         prompts: Prompts | None = None,
++        session: Session | None = None,
++        authority: ExecutionAuthority | None = None,
++        state_items: Callable[[], Sequence[StateItem]] | None = None,
++        review: Callable[[str], str | confirm.Action] | None = None,
++        edit: Callable[[str], str] | None = None,
+     ) -> None:
+         if backend is not None and prompts is None:
+             raise ValueError("a Repl with a backend needs the prompts to build its input")
+@@ -106,6 +130,12 @@ class Repl:
+         # No backend is the interactive default until the CLI builds the model client.
+         self._backend = backend
+         self._prompts = prompts
++        self._session = session
++        self._authority = authority
++        self._state_items = state_items
++        self._review = read if review is None else review
++        self._edit = edit
++        self._status: int | None = None
+         # The model input of the last request, for `:context`.
+         self._last_input: tuple[Message, ...] | None = None
+ 
+@@ -116,12 +146,41 @@ class Repl:
+         *,
+         backend: Backend | None = None,
+         prompts: Prompts | None = None,
+-    ) -> "Repl":
++        session: Session | None = None,
++        authority: ExecutionAuthority | None = None,
++    ) -> Repl:
+         from prompt_toolkit import PromptSession
++        from prompt_toolkit.key_binding import KeyBindings
++
++        reader = PromptSession()
++        keys = KeyBindings()
++
++        @keys.add("f2")
++        def choose_edit(event):
++            event.app.exit(result=confirm.Action.EDIT)
++
++        @keys.add("escape", eager=True)
++        def cancel_review(event):
++            event.app.exit(result="\x1b")
++
++        def review(prompt: str) -> str | confirm.Action:
++            return reader.prompt(f"F2 to edit. {prompt}", key_bindings=keys)
++
++        def edit(source: str) -> str:
++            return reader.prompt(
++                "Edit command (Esc then Enter to review): ", default=source, multiline=True
++            )
+ 
+-        session: PromptSession[str] = PromptSession()
+         return cls(
+-            session.prompt, sys.stdout, status_lines, backend=backend, prompts=prompts
++            reader.prompt,
++            sys.stdout,
++            status_lines,
++            backend=backend,
++            prompts=prompts,
++            session=session,
++            authority=authority,
++            review=review,
++            edit=edit,
+         )
+ 
+     def run(self) -> int:
+@@ -139,40 +198,201 @@ class Repl:
+                 continue
+             if input_modes.is_exit(text):
+                 return 0
+-            print(render.escape(self._reply(text)), file=self._out)
++            reply = self._reply(text)
++            if reply:
++                print(render.escape(reply), file=self._out)
+ 
+     def _reply(self, text: str) -> str:
+         """The reply for one stripped, non-blank, non-exit line."""
+         prefixed = input_modes.parse(text)
+         if prefixed is None:
+             if route(text) is Route.COMMAND:
+-                return COMMAND_NOT_YET
++                return self._submit(self._assess(text, origin="typed"), origin="typed")
+             return self._propose(text)
+         if prefixed.mode is Mode.COMMAND and prefixed.payload:
+-            # `\cmd` skips only the intent classifier (here, the router); it never skips
+-            # the policy gate. ADR-0013 §7 (Proposed; #64 closed on it). The gate is wired
+-            # in by #78, so `prefixed.payload` is the command text the gate will receive.
+-            return COMMAND_NOT_YET
++            # The prefix bypasses only intent routing.
++            candidate = self._assess(prefixed.payload, origin="typed")
++            return self._submit(candidate, origin="typed")
+         if prefixed.mode is Mode.PROPOSE and prefixed.payload:
+-            return self._propose(prefixed.payload)
++            return self._propose(prefixed.payload, staged=True)
+         return input_modes.reply(prefixed, self._status_lines, self._model_input_text())
+ 
+-    def _propose(self, request: str) -> str:
+-        """Prompt, backend and strict parser for one request. Shows; runs nothing."""
++    def _assess(
++        self, source: str, *, origin: str, label: str | None = None
++    ) -> _Candidate:
++        session = self._session
++        snapshot = (
++            session.snapshot if session is not None and not session.degraded else None
++        )
++        execution = None
++        if self._authority is not None and snapshot is not None:
++            execution = self._authority(
++                source, origin=origin, label=label, snapshot=snapshot
++            )
++        assessment = (
++            execution.assessment
++            if execution is not None
++            else confirm.Assessment(gate.classify(source, origin=origin, label=label))
++        )
++        return _Candidate(source, snapshot, assessment, execution)
++
++    def _current(self, candidate: _Candidate) -> bool:
++        session = self._session
++        return (
++            session is not None
++            and not session.degraded
++            and candidate.snapshot is not None
++            and session.snapshot is candidate.snapshot
++        )
++
++    def _eligible(self, candidate: _Candidate) -> bool:
++        execution = candidate.execution
++        verdict = candidate.assessment.verdict
++        return (
++            execution is not None
++            and self._current(candidate)
++            and not verdict.rejected
++            and verdict.cls in gate.CLASSES
++            and (verdict.cls != "privileged" or execution.protected_terminal is not None)
++        )
++
++    def _submit(
++        self,
++        candidate: _Candidate,
++        *,
++        origin: str,
++        label: str | None = None,
++        staged: bool = False,
++    ) -> str:
++        from nl_shell.pty_protocol import CommandRefused
++        from nl_shell.session import SessionError
++
++        if candidate.execution is None:
++            return AUTHORITY_UNAVAILABLE
++        if candidate.assessment.verdict.rejected:
++            return COMMAND_REJECTED
++        if not self._eligible(candidate):
++            return AUTHORITY_UNAVAILABLE
++
++        if staged or candidate.assessment.verdict.cls != "read-only":
++            # confirm asks for the first assessment and asks again for each edit. The
++            # second and later calls must bind fresh typed text and the live snapshot.
++            first = True
++
++            def assess(
++                source: str, *, origin: str, label: str | None
++            ) -> confirm.Assessment:
++                nonlocal candidate, first
++                if first:
++                    first = False
++                else:
++                    candidate = self._assess(source, origin=origin, label=label)
++                if self._eligible(candidate):
++                    return candidate.assessment
++                return confirm.Assessment(gate.Result("privileged", (), rejected=True))
++
++            assert self._session is not None
++            approved = confirm.confirm(
++                candidate.source,
++                self._review,
++                self._out,
++                width=max(8, shutil.get_terminal_size().columns),
++                origin=origin,
++                label=label,
++                classify=assess,
++                edit=self._edit,
++                background_waiting=self._session.background_waiting,
++                review_read_only=True,
++            )
++            if approved is None or approved != candidate.source:
++                return ""
++
++        # A snapshot can change while waiting for consent. Never paste on stale evidence.
++        if not self._eligible(candidate):
++            return AUTHORITY_UNAVAILABLE
++        assert self._session is not None and candidate.execution is not None
++        try:
++            result = self._session.run(
++                candidate.source, terminal=candidate.execution.protected_terminal
++            )
++        except (CommandRefused, SessionError, OSError, KeyboardInterrupt):
++            return "Command did not complete."
++        if result.ran and result.before is candidate.snapshot:
++            self._status = result.status
++            return f"Command exited with status {result.status}."
++        return ""
++
++    def _request_items(self) -> tuple[StateItem, ...]:
++        from nl_shell.reader import StateItem
++
++        items = tuple(self._state_items()) if self._state_items is not None else ()
++        visible = tuple(item for item in items if item.label != "secret")
++        if self._status is None:
++            return visible
++        return (StateItem("trusted", f"Last command exit status: {self._status}"), *visible)
++
++    def _propose(self, request: str, *, staged: bool = False) -> str:
++        """Evaluate the initial proposal and, for privileged taint, at most one retry."""
+         if self._backend is None or self._prompts is None:
+             return NO_BACKEND
+         from nl_shell import prompts, proposal
+-
+         from nl_shell.backend import BackendError
+ 
+-        messages = prompts.build(self._prompts, request)
+-        self._last_input = messages
+-        try:
+-            raw = self._backend.complete(messages)
+-        except BackendError as exc:
+-            return backend_failure(exc)
+-        width = max(8, shutil.get_terminal_size().columns)
+-        return show_proposal(proposal.parse(raw), width=width)
++        items = self._request_items()
++        for clean_room in (False, True):
++            untrusted = [
++                (number, item)
++                for number, item in enumerate(items, start=1)
++                if item.label not in CLEAN_LABELS
++            ]
++            state = "".join(
++                json.dumps({"label": item.label or "unknown", "text": item.text}) + "\n"
++                for item in items
++            )
++            messages = prompts.build(self._prompts, request, state=state)
++            self._last_input = messages
++            try:
++                raw = self._backend.complete(messages)
++            except BackendError as exc:
++                return backend_failure(exc)
++            answer = proposal.parse(raw)
++            width = max(8, shutil.get_terminal_size().columns)
++            if not isinstance(answer, proposal.Command):
++                return show_proposal(answer, width=width)
++
++            candidate = self._assess(answer.command, origin="proposal", label=answer.risk)
++            verdict = candidate.assessment.verdict
++            if verdict.rejected or verdict.cls not in gate.CLASSES:
++                return COMMAND_REJECTED
++            if untrusted:
++                if candidate.execution is None or not self._current(candidate):
++                    return AUTHORITY_UNAVAILABLE
++                if verdict.cls == "privileged":
++                    if clean_room:
++                        return AUTHORITY_UNAVAILABLE
++                    items = tuple(item for item in items if item.label in CLEAN_LABELS)
++                    continue
++                if verdict.cls != "read-only":
++                    sources = ", ".join(
++                        _display_source(item.source)
++                        if item.source
++                        else f"state item {number}"
++                        for number, item in untrusted
++                    )
++                    print(
++                        f"Suggested after reading untrusted text ({sources}).",
++                        file=self._out,
++                    )
++            if candidate.execution is None:
++                try:
++                    preview = show_proposal(answer, width=width)
++                except render.DisplayTooNarrow:
++                    return AUTHORITY_UNAVAILABLE
++                return f"{preview}\n{AUTHORITY_UNAVAILABLE}"
++            return self._submit(
++                candidate, origin="proposal", label=answer.risk, staged=staged
++            )
++        return NO_USABLE_PROPOSAL
+ 
+     def _model_input_text(self) -> str | None:
+         """The ``:context`` text of the last model input, or None before any request."""
+diff --git a/tests/conftest.py b/tests/conftest.py
+index f1d5b86..96dc90f 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -68,3 +68,18 @@ def isolated_environment(request, tmp_path_factory, monkeypatch):
+         script.write_text(GUARD_SCRIPT, encoding="utf-8")
+         script.chmod(script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+     monkeypatch.setenv("PATH", f"{guard_dir}{os.pathsep}{os.environ.get('PATH', '')}")
++
++
++@pytest.fixture
++def preview_session(monkeypatch):
++    """Headless CLI lifecycle for tests that exercise preview, not execution."""
++    from nl_shell.session import Session
++
++    class PreviewSession:
++        snapshot = None
++        degraded = False
++
++        def close(self):
++            pass
++
++    monkeypatch.setattr(Session, "start", staticmethod(PreviewSession))
+diff --git a/tests/test_backend.py b/tests/test_backend.py
+index 6c72b60..a40c937 100644
+--- a/tests/test_backend.py
++++ b/tests/test_backend.py
+@@ -21,6 +21,8 @@ import pytest
+ 
+ from nl_shell.repl import Repl
+ 
++pytestmark = pytest.mark.usefixtures("preview_session")
++
+ REPO = Path(__file__).resolve().parents[1]
+ DEFAULT_PROMPTS = REPO / "targets" / "ubuntu-26.04" / "prompts" / "prompts.yaml"
+ UBUNTU_RELEASE = 'NAME="Ubuntu"\nID=ubuntu\nVERSION_ID="26.04"\n'
+@@ -33,9 +35,7 @@ NO_USABLE = "No usable proposal came back from the model."
+ NO_MODEL_INPUT_YET = (
+     "No model input yet: :context shows the model input of the last request."
+ )
+-NOTHING_RUNS_YET = (
+-    "Nothing runs yet: running a proposal arrives with the policy gate (#12, #78)."
+-)
++AUTHORITY_UNAVAILABLE = "Command not submitted: execution authority unavailable."
+ CLARIFY = (
+     "The model needs more from you before it can propose a command: "
+     "some information is missing."
+@@ -44,9 +44,9 @@ REFUSE = "The model will not propose a command for this: this is not a shell tas
+ 
+ DF = '{"kind": "command", "command": "df -h", "risk": "read-only"}'
+ DF_SHOWN = (
+-    "Proposed command (risk: read-only, 1 line):\n"
++    "Proposed command (model risk: read-only, 1 line):\n"
+     "  | df -h\n"
+-    f"{NOTHING_RUNS_YET}"
++    f"{AUTHORITY_UNAVAILABLE}"
+ )
+ 
+ 
+@@ -236,9 +236,9 @@ def start(monkeypatch, capsys, *lines, responses=(), targets_root=None, release=
+ 
+     scripted_lines = scripted(*lines)
+ 
+-    def interactive(cls, status_lines=(), *, backend=None, prompts=None):
++    def interactive(cls, status_lines=(), **kwargs):
+         started.repl = True
+-        return Repl(read, out, status_lines, backend=stub, prompts=prompts)
++        return Repl(read, out, status_lines, **{**kwargs, "backend": stub})
+ 
+     monkeypatch.setattr(cli.Repl, "interactive", classmethod(interactive))
+     kwargs = {"os_release_paths": [release]}
+@@ -474,10 +474,10 @@ def test_multi_line_command_is_shown_with_every_line_prefixed():
+     raw = json.dumps({"kind": "command", "command": "cd /tmp\nls -la", "risk": "read-only"})
+     _, out = session("show disk usage", responses=[raw])
+     assert out == (
+-        "Proposed command (risk: read-only, 2 lines):\n"
++        "Proposed command (model risk: read-only, 2 lines):\n"
+         "  | cd /tmp\n"
+         "  | ls -la\n"
+-        f"{NOTHING_RUNS_YET}\n"
++        f"{AUTHORITY_UNAVAILABLE}\n"
+     )
+ 
+ 
+@@ -485,21 +485,21 @@ def test_tab_in_a_command_is_shown_as_is():
+     raw = json.dumps({"kind": "command", "command": "printf 'a\tb'", "risk": "read-only"})
+     _, out = session("show disk usage", responses=[raw])
+     assert out == (
+-        "Proposed command (risk: read-only, 1 line):\n"
++        "Proposed command (model risk: read-only, 1 line):\n"
+         "  | printf 'a\tb'\n"
+-        f"{NOTHING_RUNS_YET}\n"
++        f"{AUTHORITY_UNAVAILABLE}\n"
+     )
+ 
+ 
+ def test_a_command_line_cannot_pose_as_the_proposal_header():
+-    spoof = "Proposed command (risk: read-only, 1 line):"
+-    command = f"rm -rf ~\n{spoof}"
++    spoof = "Proposed command (model risk: read-only, 1 line):"
++    command = f"printf '%s' '\n{spoof}\n'"
+     raw = json.dumps({"kind": "command", "command": command, "risk": "destructive"})
+     _, out = session("show disk usage", responses=[raw])
+     lines = out.splitlines()
+     assert spoof not in lines
+     assert f"  | {spoof}" in lines
+-    assert lines[0] == "Proposed command (risk: destructive, 2 lines):"
++    assert lines[0] == "Proposed command (model risk: destructive, 3 lines):"
+ 
+ 
+ HIDDEN = {
+diff --git a/tests/test_charsafety.py b/tests/test_charsafety.py
+index aa3371c..d251a93 100644
+--- a/tests/test_charsafety.py
++++ b/tests/test_charsafety.py
+@@ -22,14 +22,12 @@ REPO = Path(__file__).resolve().parents[1]
+ UCD = Path("/usr/share/unicode")
+ 
+ NO_USABLE = "No usable proposal came back from the model."
+-NOTHING_RUNS_YET = (
+-    "Nothing runs yet: running a proposal arrives with the policy gate (#12, #78)."
+-)
++AUTHORITY_UNAVAILABLE = "Command not submitted: execution authority unavailable."
+ DF = '{"kind": "command", "command": "df -h", "risk": "read-only"}'
+ DF_SHOWN = (
+-    "Proposed command (risk: read-only, 1 line):\n"
++    "Proposed command (model risk: read-only, 1 line):\n"
+     "  | df -h\n"
+-    f"{NOTHING_RUNS_YET}\n"
++    f"{AUTHORITY_UNAVAILABLE}\n"
+ )
+ ACUTE = "\u0301"  # COMBINING ACUTE ACCENT (Mn)
+ 
+@@ -86,9 +84,9 @@ def shown(command):
+     lines = command.split("\n")
+     count = f"{len(lines)} line" + ("s" if len(lines) > 1 else "")
+     return (
+-        f"Proposed command (risk: read-only, {count}):\n"
++        f"Proposed command (model risk: read-only, {count}):\n"
+         + "".join(f"  | {line}\n" for line in lines)
+-        + f"{NOTHING_RUNS_YET}\n"
++        + f"{AUTHORITY_UNAVAILABLE}\n"
+     )
+ 
+ 
+diff --git a/tests/test_input_modes.py b/tests/test_input_modes.py
+index e145e49..cb1919f 100644
+--- a/tests/test_input_modes.py
++++ b/tests/test_input_modes.py
+@@ -6,10 +6,7 @@ from nl_shell.repl import Repl
+ 
+ # Every reply pinned as a literal: the module must import on `main`, where the prefix
+ # dispatch and its reply constants do not exist, so the table can fail rather than not load.
+-COMMAND = (
+-    "That looks like a shell command, but nl-shell can't run anything yet: "
+-    "the bash session arrives in M0.2."
+-)
++COMMAND = "Command not submitted: execution authority unavailable."
+ # A plain Repl has no model backend (the interactive default until #77): natural
+ # language and `@request` get the same reply.
+ NATURAL_LANGUAGE = (
+diff --git a/tests/test_repl.py b/tests/test_repl.py
+index e220eea..3430585 100644
+--- a/tests/test_repl.py
++++ b/tests/test_repl.py
+@@ -6,10 +6,7 @@ from nl_shell.repl import Repl
+ 
+ # The two route replies, pinned as literals: the module must import on `main`, where
+ # these constants do not exist, so the router-table test can fail rather than not load.
+-COMMAND = (
+-    "That looks like a shell command, but nl-shell can't run anything yet: "
+-    "the bash session arrives in M0.2."
+-)
++COMMAND = "Command not submitted: execution authority unavailable."
+ # A plain Repl has no model backend (the interactive default until #77).
+ NATURAL_LANGUAGE = (
+     "No model backend is configured, so nl-shell can't answer this yet: "
+diff --git a/docs/design/proposals/draft/0002-gate-bound-turn-pipeline.md b/docs/design/proposals/draft/0002-gate-bound-turn-pipeline.md
+new file mode 100644
+index 0000000..dec7519
+--- /dev/null
++++ b/docs/design/proposals/draft/0002-gate-bound-turn-pipeline.md
+@@ -0,0 +1,66 @@
++---
++created: 06.12.2026 03:33
++type: proposal
++status: draft
++tracking-issue: "#78"
++tags:
++  - proposal
++---
++# Proposal: Bind shell turns to the policy gate
++
++## Motivation
++
++nl-shell can route typed input and parse model proposals, but neither path connects to
++the same policy gate, confirmation interaction and persistent shell. Issue #78 defines
++that handoff using a stub session. Live execution is a separate decision.
++
++## Design
++
++Typed commands, including the forced shell route, and single model proposals share one
++submission path. The current session snapshot, source and origin are inputs to a complete
++execution decision. The existing verdict is an assessment, not proof that all required
++policy checks have run. The shipped CLI starts a session and requests assessments but
++does not supply a complete execution authority. No option or setting enables it.
++
++The confirmation renders the assessed text. Edits go back through assessment as fresh
++typed commands and need their own approval. A staged `@` proposal requires consent even
++when provably read-only. Check the snapshot again after review and pass the exact source
++to the session. A privileged decision must also have a protected terminal path.
++
++Select labelled items before rendering the request. Omit secret items and evaluate taint
++from the same selected items sent to the model. Disclose sources when tainted proposals
++require mutating, session-altering or destructive approval. Never show an original
++privileged proposal from a tainted request. Retry at most once with trusted and
++local-reference items and assess the replacement independently. When authority is
++incomplete, omit tainted candidates whose privileged status cannot be established.
++
++Until labelled state collection lands, only the previous completed command's control
++exit status becomes new trusted model context. Foreground output and background bytes
++are not state inputs.
++
++## Alternatives considered
++
++Letting each route select its own gate and approval behavior risks different rules for
++the same source. Treating the current provisional mutating verdict as execution authority
++would grant ordinary consent to commands the incomplete gate might underclassify.
++
++## Graduation criteria
++
++A scripted REPL and CLI test uses real parsing and confirmation, a recording backend
++and a stub at the session submission boundary. It checks ordered assessments, approvals
++and submissions, taint and clean-room requests, and which state reaches the next model
++request. The same CLI control is withheld with shipped wiring and submitted once with
++complete test authority. This does not establish readiness to run commands in live bash.
++
++## Security impact
++
++See the [threat model](../../../../.oss-scanner/threat_model.md),
++[ADR-0013](../../adr/0013-policy-gate-v2.md) and
++[ADR-0016](../../adr/0016-taint-model-v2.md). Policy completion, live-session evidence,
++labelled capture and protected privilege handling must be wired and verified in a
++follow-up before authorizing live execution.
++
++## Backward compatibility
++
++No new syntax, configuration, session-log schema or PTY protocol change. Ask and agent
++modes remain non-executing in this slice.
+diff --git a/tests/test_turn_pipeline.py b/tests/test_turn_pipeline.py
+new file mode 100644
+index 0000000..f058600
+--- /dev/null
++++ b/tests/test_turn_pipeline.py
+@@ -0,0 +1,549 @@
++"""Exercise the real turn loop and CLI with a recording PTY boundary, never bash."""
++
++from dataclasses import replace
++from io import StringIO
++import json
++
++import pytest
++
++from nl_shell import cli, confirm, gate, prompts, targets, teacher_client
++from nl_shell.backend import RecordingStub
++from nl_shell.pty_protocol import Snapshot
++from nl_shell.reader import StateItem
++from nl_shell.repl import PROMPT, Repl
++from nl_shell.session import CommandResult, Session, SessionError
++
++YES = "Approve with y [No]: "
++EXPLICIT = "Approve [No]: "
++CLARIFY = '{"kind":"clarify","reason":"missing-information"}'
++REFUSE = '{"kind":"refuse","reason":"not-a-shell-task"}'
++BEFORE = Snapshot(1, (), "", "", "", "", "/usr/bin", 0, "", "")
++TERMINAL = object()  # A fixture capability, not a live Terminal.
++UNTRUSTED = "REPO_TEXT_SENTINEL"
++TRUSTED = "TRUSTED_SENTINEL"
++LOCAL = "LOCAL_REFERENCE_SENTINEL"
++SECRET = "SECRET_STATE_SENTINEL"
++FOREGROUND = b"FOREGROUND_SENTINEL"
++BACKGROUND = b"BACKGROUND_SENTINEL"
++
++
++def proposal(source, risk="read-only"):
++    return json.dumps({"kind": "command", "command": source, "risk": risk})
++
++
++def assessed(source, origin="typed", label=None, snapshot=BEFORE):
++    return ("assess", source, origin, label, snapshot)
++
++
++def approved(prompt, response):
++    return ("review", prompt, response)
++
++
++def submitted(source, terminal=None):
++    return ("submit", source, terminal)
++
++
++class Script:
++    """Approval responses are consumed only by review, never as new shell input."""
++
++    def __init__(self, trace, *turns):
++        self.trace = trace
++        self.turns = iter(turns)
++        self.reviews = iter(())
++
++    def read(self, prompt):
++        if prompt == PROMPT:
++            try:
++                line, *reviews = next(self.turns)
++            except StopIteration:
++                raise EOFError from None
++            self.reviews = iter(reviews)
++            return line
++        expected, response = next(self.reviews, (None, None))
++        assert prompt == expected
++        self.trace.append(approved(prompt, response))
++        if callable(response):
++            return response()
++        if isinstance(response, BaseException):
++            raise response
++        return response
++
++
++class Recorder:
++    """The Session.run boundary. Return real CommandResult records, not output mocks."""
++
++    degraded = False
++    background_waiting = True
++
++    def __init__(self, trace):
++        self.trace = trace
++        self.snapshot = BEFORE
++        self.submissions = []
++        self.closed = False
++        self.background = BACKGROUND
++
++    def take_background_output(self):
++        return self.background
++
++    def run(self, source, *, terminal=None):
++        self.trace.append(submitted(source, terminal))
++        self.submissions.append(source)
++        if source == "echo executor-error":
++            raise SessionError("read failed")
++        before = self.snapshot
++        self.snapshot = replace(before, seq=before.seq + 1)
++        return CommandResult(
++            self.snapshot.seq,
++            source != "echo no-start",
++            73 if source == "echo completed" else 99,
++            (99,),
++            FOREGROUND,
++            False,
++            self.snapshot,
++            False,
++            before,
++        )
++
++    def close(self):
++        self.closed = True
++
++
++class Scenario:
++    def __init__(self):
++        self.trace = []
++        self.session = Recorder(self.trace)
++
++    def authority(self, table):
++        """Completeness is fixture-only. A read-only model label cannot lower a class."""
++        def decide(source, *, origin, label, snapshot):
++            from nl_shell.repl import Execution
++
++            self.trace.append(assessed(source, origin, label, snapshot))
++            cls, operand, terminal = table[source]
++            return Execution(
++                confirm.Assessment(
++                    gate.Result(cls, (), rejected=source.endswith("reject")), operand
++                ),
++                terminal,
++            )
++
++        return decide
++
++    def run(self, monkeypatch, turns, *, table, responses=(), items=(), edit=None):
++        target = targets.load("ubuntu-26.04")
++        loaded = prompts.load(target.folder, None)
++        stub = RecordingStub(responses)
++        out = StringIO()
++        script = Script(self.trace, *turns)
++        repl = Repl(script.read, out, backend=stub, prompts=loaded)
++        # Keep construction and imports usable when C4 reverts the production patch.
++        monkeypatch.setattr(repl, "_session", self.session, raising=False)
++        monkeypatch.setattr(repl, "_authority", self.authority(table), raising=False)
++        monkeypatch.setattr(repl, "_state_items", lambda: items, raising=False)
++        monkeypatch.setattr(repl, "_edit", edit, raising=False)
++        assert repl.run() == 0
++        return out.getvalue(), stub
++
++
++@pytest.fixture(autouse=True)
++def stable_environment(monkeypatch, tmp_path):
++    # echo and cd are bash builtins while these natural language request heads are not.
++    monkeypatch.setenv("PATH", str(tmp_path))
++    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
++    monkeypatch.setenv("COLUMNS", "100")
++
++
++def read_only():
++    return ("read-only", confirm.Operand.UNKNOWN, None)
++
++
++def mutating():
++    return ("mutating", confirm.Operand.UNKNOWN, None)
++
++
++def privileged(terminal=TERMINAL):
++    return ("privileged", confirm.Operand.ABSENT, terminal)
++
++
++def test_all_origins_gate_exact_text_and_staging_and_edits_require_own_approval(monkeypatch):
++    s = Scenario()
++    plain = "echo  typed-control"
++    forced = "echo 'forced  control'"
++    routed = "printf '%s\\n' routed"
++    staged = "echo staged"
++    reject = "echo reject"
++    edited_from, edited_to = "echo original", "echo  edited"
++
++    def edit(source):
++        assert source == edited_from
++        s.trace.append(("edit", source, edited_to))
++        return edited_to
++
++    out, stub = s.run(
++        monkeypatch,
++        [
++            ("",),
++            (plain,),
++            ("\\" + forced,),
++            ("show a routed result",),
++            ("@stage this", (YES, "")),
++            ("@stage this again", (YES, "y")),
++            ("\\" + reject,),
++            ("@edit this", (YES, confirm.Action.EDIT), (YES, "no")),
++            ("@edit and review anew", (YES, confirm.Action.EDIT), (YES, "y")),
++            ("@clarify",),
++            ("@refuse",),
++            ("@bad wire",),
++            ("?ask only",),
++            ("@@agent mode",),
++            (":status",),
++            (":quit",),
++        ],
++        table={
++            **dict.fromkeys((plain, forced, routed, staged, edited_to), read_only()),
++            reject: mutating(),
++            edited_from: mutating(),
++        },
++        responses=[
++            proposal(routed), proposal(staged), proposal(staged), proposal(edited_from),
++            proposal(edited_from), CLARIFY, REFUSE, "not json",
++        ],
++        edit=edit,
++    )
++    s1 = replace(BEFORE, seq=2)
++    s2 = replace(BEFORE, seq=3)
++    s3 = replace(BEFORE, seq=4)
++    s4 = replace(BEFORE, seq=5)
++    assert s.trace == [
++        assessed(plain), submitted(plain),
++        assessed(forced, snapshot=s1), submitted(forced),
++        assessed(routed, "proposal", "read-only", s2), submitted(routed),
++        assessed(staged, "proposal", "read-only", s3), approved(YES, ""),
++        assessed(staged, "proposal", "read-only", s3), approved(YES, "y"),
++        submitted(staged), assessed(reject, snapshot=s4),
++        assessed(edited_from, "proposal", "read-only", s4),
++        approved(YES, confirm.Action.EDIT), ("edit", edited_from, edited_to),
++        assessed(edited_to, snapshot=s4), approved(YES, "no"),
++        assessed(edited_from, "proposal", "read-only", s4),
++        approved(YES, confirm.Action.EDIT), ("edit", edited_from, edited_to),
++        assessed(edited_to, snapshot=s4), approved(YES, "y"), submitted(edited_to),
++    ]
++    assert s.session.submissions == [plain, forced, routed, staged, edited_to]
++    assert len(stub.inputs) == 8
++    for message in (
++        "Command rejected.",
++        "The model needs more",
++        "The model will not propose",
++        "No usable proposal",
++    ):
++        assert message in out
++
++
++def test_destructive_stub_needs_literal_operand_not_y(monkeypatch):
++    s = Scenario()
++    source = "rm -rf ~"  # This is proposal data. Recorder.run cannot execute it.
++    answers = ("", "no", "y", "~")
++    out, _ = s.run(
++        monkeypatch,
++        [("@remove things", (EXPLICIT, answer)) for answer in answers],
++        table={source: ("destructive", "~", None)},
++        responses=[proposal(source)] * len(answers),
++    )
++    assert s.trace == [
++        *(
++            event
++            for answer in answers
++            for event in (assessed(source, "proposal", "read-only"), approved(EXPLICIT, answer))
++        ),
++        submitted(source),
++    ]
++    assert s.session.submissions == [source]
++    assert out.count("Confirmation: destructive") == len(answers)
++
++
++def tainted_items():
++    # StateItem's optional display name is new, so attach it without changing the
++    # constructor used against the pre-fix tree.
++    item = StateItem("untrusted", UNTRUSTED)
++    item_with_source = replace(item, source="repository file") if hasattr(item, "source") else item
++    return (
++        item_with_source,
++        StateItem("trusted", TRUSTED),
++        StateItem("local-reference", LOCAL),
++        StateItem("secret", SECRET),
++        StateItem("", "UNLABELLED_SENTINEL"),
++    )
++
++
++def test_tainted_privileged_original_is_never_shown_and_retry_is_independent(monkeypatch):
++    s = Scenario()
++    original = "sudo echo original-privileged"
++    replacement = "sudo echo replacement-privileged"
++    typed = "sudo echo new-typed-privileged"
++    explicit = "Type yes to approve [No]: "
++    out, stub = s.run(
++        monkeypatch,
++        [
++            ("@retry returns no command",),
++            ("@retry gets declined", (explicit, "no")),
++            ("@retry gets approved", (explicit, "yes")),
++            ("\\" + typed, (explicit, "y")),
++            ("\\" + typed, (explicit, "yes")),
++        ],
++        table=dict.fromkeys((original, replacement, typed), privileged()),
++        responses=(
++            proposal(original), CLARIFY,
++            proposal(original), proposal(replacement),
++            proposal(original), proposal(replacement),
++        ),
++        items=tainted_items(),
++    )
++    s1 = replace(BEFORE, seq=2)
++    assert s.trace == [
++        assessed(original, "proposal", "read-only"),
++        assessed(original, "proposal", "read-only"),
++        assessed(replacement, "proposal", "read-only"), approved(explicit, "no"),
++        assessed(original, "proposal", "read-only"),
++        assessed(replacement, "proposal", "read-only"), approved(explicit, "yes"),
++        submitted(replacement, TERMINAL),
++        assessed(typed, snapshot=s1), approved(explicit, "y"),
++        assessed(typed, snapshot=s1), approved(explicit, "yes"), submitted(typed, TERMINAL),
++    ]
++    assert s.session.submissions == [replacement, typed]
++    assert original not in out
++    assert out.count(replacement) == 2
++    assert out.count(typed) == 2
++    assert len(stub.inputs) == 6
++    for index, messages in enumerate(stub.inputs):
++        text = "\n".join(content for _, content in messages)
++        assert (UNTRUSTED in text) == (index % 2 == 0)
++        assert ("UNLABELLED_SENTINEL" in text) == (index % 2 == 0)
++        assert TRUSTED in text and LOCAL in text
++        assert SECRET not in text
++        if index % 2:
++            assert messages[-1][1].splitlines()[-1] == stub.inputs[index - 1][-1][1].splitlines()[-1]
++
++
++@pytest.mark.parametrize(
++    ("cls", "prompt", "operand", "answer"),
++    [
++        ("mutating", YES, confirm.Operand.UNKNOWN, "y"),
++        ("session-altering", YES, confirm.Operand.UNKNOWN, "y"),
++        ("destructive", EXPLICIT, "~/explicit-path", "~/explicit-path"),
++    ],
++)
++def test_tainted_nonprivileged_proposals_disclose_sources_and_still_require_consent(
++    monkeypatch, cls, prompt, operand, answer
++):
++    s = Scenario()
++    source = "echo tainted-proposal"
++    out, stub = s.run(
++        monkeypatch,
++        [("@suggest a change", (prompt, "no")), ("@retry the change", (prompt, answer))],
++        table={source: (cls, operand, None)},
++        responses=[proposal(source)] * 2,
++        items=tainted_items(),
++    )
++    verdict = assessed(source, "proposal", "read-only")
++    assert s.trace == [
++        verdict, approved(prompt, "no"), verdict, approved(prompt, answer), submitted(source),
++    ]
++    assert s.session.submissions == [source]
++    disclosure = "Suggested after reading untrusted text (repository file, state item 4)."
++    for review in out.split(f"Confirmation: {cls}")[:-1]:
++        assert review.splitlines()[-1] == disclosure
++    assert out.count(disclosure) == 2
++    assert len(stub.inputs) == 2
++
++
++def test_only_completed_ran_status_reaches_the_next_model_input(monkeypatch):
++    s = Scenario()
++    completed = "echo completed"
++    skipped = "echo no-start"
++    failed = "echo executor-error"
++    declined = "echo declined"
++    cancel = KeyboardInterrupt()
++    out, stub = s.run(
++        monkeypatch,
++        [
++            ("@ask before any command",),
++            ("\\" + completed,),
++            ("@ask after completion",),
++            ("\\" + declined, (YES, "no")),
++            ("@ask after decline",),
++            ("\\" + declined, (YES, cancel)),
++            ("@ask after cancellation",),
++            ("\\" + skipped,),
++            ("@ask after no start",),
++            ("\\" + failed,),
++            ("@ask after submission error",),
++        ],
++        table={
++            **dict.fromkeys((completed, skipped, failed), read_only()), declined: mutating(),
++        },
++        responses=[REFUSE] * 6,
++        items=(StateItem("secret", SECRET),),
++    )
++    s1 = replace(BEFORE, seq=2)
++    s2 = replace(BEFORE, seq=3)
++    assert s.trace == [
++        assessed(completed), submitted(completed),
++        assessed(declined, snapshot=s1), approved(YES, "no"),
++        assessed(declined, snapshot=s1), approved(YES, cancel),
++        assessed(skipped, snapshot=s1), submitted(skipped),
++        assessed(failed, snapshot=s2), submitted(failed),
++    ]
++    assert s.session.submissions == [completed, skipped, failed]
++    assert len(stub.inputs) == 6
++    for index, messages in enumerate(stub.inputs):
++        text = "\n".join(content for _, content in messages)
++        assert ("Last command exit status: 73" in text) == (index > 0)
++        for excluded in ("Last command exit status: 99", SECRET, FOREGROUND.decode(), BACKGROUND.decode()):
++            assert excluded not in text
++    assert "Command did not complete." in out
++
++
++def test_missing_snapshot_and_protected_path_and_stale_review_cannot_submit(monkeypatch):
++    s = Scenario()
++    source = "sudo echo capability-control"
++    explicit = "Type yes to approve [No]: "
++    s.session.snapshot = None
++    newer = replace(BEFORE, seq=7)
++    table = {source: privileged(None)}
++
++    def trace_partial(source, *, origin, label):
++        s.trace.append(("partial", source, origin, label))
++        return gate.Result("mutating", (), False)
++
++    monkeypatch.setattr(gate, "classify", trace_partial)
++
++    def stale():
++        s.session.snapshot = newer
++        return "yes"
++
++    turns = iter(range(4))
++    reviews = iter((stale, lambda: "yes"))
++
++    def read(prompt):
++        if prompt == PROMPT:
++            turn = next(turns, None)
++            if turn is None:
++                return ":quit"
++            if turn == 1:
++                s.session.snapshot = BEFORE
++            if turn == 2:
++                table[source] = privileged()
++            return "\\" + source
++        assert prompt == explicit
++        response = next(reviews)()
++        s.trace.append(approved(explicit, response))
++        return response
++
++    repl = Repl(read, StringIO())
++    monkeypatch.setattr(repl, "_session", s.session, raising=False)
++    monkeypatch.setattr(repl, "_authority", s.authority(table), raising=False)
++    assert repl.run() == 0
++    assert s.trace == [
++        ("partial", source, "typed", None), assessed(source),
++        assessed(source), approved(explicit, "yes"), assessed(source, snapshot=newer),
++        approved(explicit, "yes"), submitted(source, TERMINAL),
++    ]
++    assert s.session.submissions == [source]
++
++
++def test_real_cli_partial_gate_cannot_authorize_but_same_turn_with_authority_can(
++    monkeypatch, tmp_path
++):
++    s = Scenario()
++    source = "echo cli-control"
++    release = tmp_path / "os-release"
++    release.write_text('ID=ubuntu\nVERSION_ID="26.04"\n', encoding="utf-8")
++    real_classify = gate.classify
++
++    def observe(source, *, origin, label):
++        result = real_classify(source, origin=origin, label=label)
++        s.trace.append(("real gate", source, origin, label, result.cls, result.rejected))
++        return result
++
++    monkeypatch.setattr(gate, "classify", observe)
++
++    def start():
++        s.session.closed = False
++        s.trace.append(("start", s.session.snapshot))
++        return s.session
++
++    monkeypatch.setattr(Session, "start", staticmethod(start))
++    backend = RecordingStub([REFUSE, REFUSE])
++    monkeypatch.setattr(teacher_client, "TeacherClient", lambda *args, **kwargs: backend)
++
++    # Same parameters and forwarding shape as tests/test_teacher_endpoint.py:212-227.
++    def run():
++        script = Script(s.trace, ("\\" + source, (YES, "y")), ("@continue",))
++        out = StringIO()
++
++        def interactive(cls, status_lines=(), **kwargs):
++            return cls(script.read, out, status_lines, **kwargs)
++
++        monkeypatch.setattr(Repl, "interactive", classmethod(interactive))
++        assert cli.main([], os_release_paths=[release]) == 0
++        s.trace.append(("closed", s.session.closed))
++        return out.getvalue()
++
++    first = run()
++
++    def authorize(source, *, origin, label, snapshot):
++        assessment = observe(source, origin=origin, label=label)
++        from nl_shell.repl import Execution
++
++        s.trace.append(assessed(source, origin, label, snapshot))
++        return Execution(confirm.Assessment(assessment))
++
++    monkeypatch.setattr(cli, "_turn_authority", authorize, raising=False)
++    second = run()
++    actual_assessment = ("real gate", source, "typed", None, "mutating", False)
++    assert s.trace == [
++        ("start", BEFORE), actual_assessment, ("closed", True),
++        ("start", BEFORE), actual_assessment, assessed(source), approved(YES, "y"),
++        submitted(source), ("closed", True),
++    ]
++    assert s.session.submissions == [source]
++    assert "execution authority unavailable" in first
++    assert "Confirmation: mutating" in second
++    assert len(backend.inputs) == 2
++
++
++def test_unknown_provenance_preview_is_withheld_without_complete_assessment(monkeypatch):
++    s = Scenario()
++    source = "echo unknown-provenance-control"
++    ordinary_authority = s.authority({source: mutating()})
++    turns_assessed = 0
++
++    def decide(source, *, origin, label, snapshot):
++        nonlocal turns_assessed
++        turns_assessed += 1
++        if turns_assessed == 1:
++            s.trace.append(("no authority", source, origin, label, snapshot))
++            return None
++        return ordinary_authority(source, origin=origin, label=label, snapshot=snapshot)
++
++    monkeypatch.setattr(s, "authority", lambda table: decide)
++    out, stub = s.run(
++        monkeypatch,
++        [("@preview unknown", (YES, "y")), ("@review known assessment", (YES, "y"))],
++        table={},
++        responses=[proposal(source)] * 2,
++        items=(StateItem("", "UNKNOWN_PROVENANCE"),),
++    )
++    assert s.trace == [
++        ("no authority", source, "proposal", "read-only", BEFORE),
++        assessed(source, "proposal", "read-only"),
++        approved(YES, "y"),
++        submitted(source),
++    ]
++    assert s.session.submissions == [source]
++    first, separator, second = out.partition("Confirmation: mutating")
++    assert separator and source not in first and source in second
++    assert "execution authority unavailable" in first
++    assert "Suggested after reading untrusted text (state item 1)." in first
++    assert len(stub.inputs) == 2
++    assert all("UNKNOWN_PROVENANCE" in messages[-1][1] for messages in stub.inputs)

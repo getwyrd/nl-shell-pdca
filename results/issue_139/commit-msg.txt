@@ -1,0 +1,32 @@
+Add reviewed Ubuntu 26.04 read-only allowlist data
+
+The ubuntu-26.04 target had no read-only allowlist, so there was nothing
+for the future gate consumer (#12/#198) to review or load. This adds
+targets/ubuntu-26.04/allowlist.toml as candidate data only: 21 narrow
+command entries in the policy-gate/v1 section 6.2 format, each with its
+Ubuntu 26.04 manual or Bash reference and the reason for any narrowing.
+
+Nothing new runs without a confirm. The shipped classifier and live
+resolution still class every command as mutating, and this change does
+not touch them.
+
+The data errs closed. It leaves out every form that can open a network
+connection (including name lookups), run another program or pager, write
+a file, change state, or be steered by environment variables the gate does
+not check. It also leaves out forms the section 6.2 grammar cannot pin
+exactly. Each deferral is recorded in the file. Because of this, several
+policy-gate/v1 conformance rows that expect read-only (such as ls -la and
+systemctl status ssh) cannot pass yet. The file lists them row by row for
+a versioned spec and vector update in #12/#198.
+
+The file and the threat model's Trusted list also record the trust
+decision for later live use. Policy may be trusted only from the system
+package's installed targets/ root, located from the installed application.
+The whole selected target folder must be root-owned and protected against
+non-root writes. A development checkout never qualifies, and verification
+failure grants no read-only eligibility.
+
+tests/test_target_allowlist.py pins the exact reviewed entries and the
+forbidden shapes as independent literals and parses the shipped file.
+
+Fixes #139

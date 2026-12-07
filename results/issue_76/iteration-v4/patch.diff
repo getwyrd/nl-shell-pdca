@@ -1,0 +1,970 @@
+diff --git a/.oss-scanner/threat_model.md b/.oss-scanner/threat_model.md
+index 85d8c48..50620b5 100644
+--- a/.oss-scanner/threat_model.md
++++ b/.oss-scanner/threat_model.md
+@@ -127,6 +127,12 @@ Trusted:
+   after every privileged command unless the user sets `sudo.keep_credentials`; while the
+   cache is warm, every mutating, session-altering or destructive confirm says the command
+   can gain root without a password (ADR-0015 point 6).
++  In the [draft agent loop](../docs/design/specs/agent-loop/v1.md), recorder tests
++  verify the request to invalidate the original session's credentials after each
++  witnessed privileged step and again at loop exit. With trusted opt-out, they
++  verify the cached-credentials warning on subsequent applicable reviews instead.
++  This tests orchestration only. The shipped assessment-only CLI admits no agent
++  loop and has no live protected invalidation adapter.
+ - **Credentials stay on screen.** Reading a sensitive location (the target's
+   `sensitive.toml`, `/proc/<pid>/` files other than `status`, `stat`, `limits`) needs a
+   confirm that names it. The output of such a read, and of an environment dumper (`env`,
+diff --git a/docs/design/specs/README.md b/docs/design/specs/README.md
+index b545d01..fb367d2 100644
+--- a/docs/design/specs/README.md
++++ b/docs/design/specs/README.md
+@@ -13,6 +13,7 @@ Normative, versioned contracts (see `../README.md`).
+ | [Policy gate](policy-gate/v1.md) | v1 | draft | ADR-0013 |
+ | [PTY session protocol](pty-protocol/v1.md) | v1 | draft | ADR-0014 |
+ | [Command proposal](proposal/v1.md) | v1 | draft | ADR-0018 |
++| [Agent loop](agent-loop/v1.md) | v1 | draft | ADR-0004, ADR-0015 |
+ | [Quarantined reader output](reader-schema/v1.md) | v1 | draft | ADR-0017, ADR-0018 |
+ | [Session log](session-log/v1.md) | v1 | draft | ADR-0014, ADR-0016, ADR-0020 |
+ 
+diff --git a/docs/design/specs/agent-loop/v1.md b/docs/design/specs/agent-loop/v1.md
+new file mode 100644
+index 0000000..da6d41b
+--- /dev/null
++++ b/docs/design/specs/agent-loop/v1.md
+@@ -0,0 +1,85 @@
++---
++created: 07.12.2026 12:00
++type: spec
++status: draft
++version: v1
++stability: unstable
++tracking-issue: 76
++supersedes:
++tags:
++  - spec
++---
++# Spec: Confirmed agent loop -- v1
++
++> Normative specification. **Status: DRAFT (unstable -- will change).** This
++> document uses [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119) keywords.
++
++## Motivation
++
++A single goal can take several commands. Delegating the next proposal to the
++model MUST NOT delegate execution authority or reuse a previous approval.
++
++## Scope
++
++This defines the `@@` orchestration and its agent-only model response contract.
++[Command proposal v1](../proposal/v1.md) and one-shot modes are unchanged.
++The Proposed [ADR-0004](../../adr/0004-human-confirms-anything-mutating.md) and
++[ADR-0015](../../adr/0015-sudo-handling-v2.md) describe consent and credential
++lifecycle. Live policy and sudo integration, settings loading, and capture
++disclosure are outside this version's implementation.
++
++## Conventions
++
++A witnessed run means the original session reports that a command ran and returns
++its control-channel exit status. Model responses, including stops, are untrusted.
++A protected cleanup request takes no command text, credentials, or arguments.
++
++## Requirements
++
++1. A bare `@@` MUST display usage without routing. A goal MUST be admitted only
++   with a live, nondegraded session, a current snapshot, execution authority,
++   a model backend and prompts, and trusted cleanup bound to that same session.
++   Otherwise it MUST report agent execution unavailable without consulting the
++   model or requesting cleanup. The shipped assessment-only CLI MUST NOT start a
++   session or consult the model for an agent goal.
++2. An admitted goal MUST make at most five step evaluations, with one model
++   request per evaluation. The agent response schema extends proposal/v1's
++   kind enum with `stop`. The only accepted stop object is `{"kind":"stop"}`
++   with no other fields or duplicate keys. Stop can only end the loop. Invalid
++   output, clarification, refusal, and backend failure MUST end the loop.
++3. Each command MUST go through the existing exact-source gate and fresh staged
++   review. Read-only requires an affirmative staged reply and other classes
++   retain their own confirmation rules. Edits MUST be assessed anew and MUST NOT
++   inherit consent, including edits that reclassify as read-only. Rejection,
++   stale or lost authority, decline, EOF, interruption, or submission failure
++   MUST prevent any further step.
++4. Only a witnessed run with exit status zero permits another evaluation. The
++   first request has no previous-turn status and later requests carry only the
++   immediately preceding loop step's trusted status as state. No raw PTY or
++   background output is sent. The step limit resets on each admitted goal.
++5. The loop MUST request protected invalidation on the original session after
++   the done record of every witnessed privileged step, before another model
++   request or submission, and once again at loop exit. A trusted
++   `sudo.keep_credentials = true` opt-out skips both requests but MUST show the
++   cached-credentials warning on subsequent mutating, session-altering, or
++   destructive reviews after a privileged run in that loop. The default is off.
++   Cleanup failure MUST be visible alongside the turn outcome and terminate
++   the REPL without further submissions or a generic shell fallback. The fixed
++   exit request remains due even if a per-step request failed. A future adapter
++   MUST make its fixed `sudo -k` housekeeping operation visible and logged.
++
++## Versioning and compatibility
++
++This draft uses the per-request `agent_step_v1` schema. The separate proposal/v1
++schema and contract for ordinary model calls are unchanged.
++
++## Conformance
++
++`tests/test_agent_loop.py` drives the real REPL and CLI entry points with a
++recording model backend and a protected-session stand-in. It verifies request,
++review, submission and cleanup ordering, not real sudo cache behavior.
++
++## Open questions
++
++A live protected invalidation adapter is not yet wired. Its implementation and
++verification are separate from this contract.
+diff --git a/src/nl_shell/agent.py b/src/nl_shell/agent.py
+new file mode 100644
+index 0000000..2c6d5cf
+--- /dev/null
++++ b/src/nl_shell/agent.py
+@@ -0,0 +1,42 @@
++"""The agent-only response contract. A stop can never carry a command."""
++
++from __future__ import annotations
++
++import json
++from enum import Enum
++
++from nl_shell import proposal
++from nl_shell.backend import ResponseSchema
++
++STEP_LIMIT = 5
++INSTRUCTION = (
++    "For this agent goal, return one proposal for the next step, or "
++    '{"kind":"stop"} alone to end the loop. Each command requires fresh user approval.'
++)
++RESPONSE_SCHEMA = ResponseSchema(
++    "agent_step_v1",
++    {
++        **proposal.SCHEMA,
++        "properties": {
++            **proposal.SCHEMA["properties"],
++            "kind": {"enum": [*proposal.KINDS, "stop"]},
++        },
++    },
++)
++
++
++class Stop(Enum):
++    END = "stop"
++
++
++def parse(raw: str) -> proposal.Proposal | proposal.Rejected | Stop:
++    result = proposal.parse(raw)
++    if isinstance(result, proposal.Rejected) and isinstance(raw, str):
++        try:
++            # A tuple of pairs preserves duplicate keys and distinguishes an object
++            # from an array. Accept only the exact, fieldless stop shape.
++            if json.loads(raw, object_pairs_hook=tuple) == (("kind", "stop"),):
++                return Stop.END
++        except (ValueError, RecursionError):
++            pass
++    return result
+diff --git a/src/nl_shell/input_modes.py b/src/nl_shell/input_modes.py
+index 805eb93..09d9a92 100644
+--- a/src/nl_shell/input_modes.py
++++ b/src/nl_shell/input_modes.py
+@@ -7,7 +7,7 @@ when the line is also valid bash (``?x`` is a glob, ``\\ls`` is valid bash):
+     \\cmd     shell command            the command route (the router is skipped)
+     ?q       ask mode                 placeholder reply (M0.8)
+     @req     one-command proposal     the model's proposal, shown (nl_shell.repl)
+-    @@goal   agent loop               reserved reply; #76 owns the grammar (M0.6b)
++    @@goal   bounded agent loop       each command requires separate approval
+     :name    meta-command             :status and :context work; :history (#17)
+ 
+ This stays a unit of its own, apart from ``nl_shell.router``: the router is the
+@@ -97,7 +97,7 @@ ASK_NOT_YET = (
+     "That is an ask-mode question (?), but nl-shell can't answer it yet: "
+     "ask mode arrives in M0.8."
+ )
+-AGENT_RESERVED = "@@ is reserved for the agent loop, which arrives with M0.6b (#76)."
++AGENT_UNAVAILABLE = "Agent execution unavailable."
+ NO_MODEL_INPUT_YET = (
+     "No model input yet: :context shows the model input of the last request."
+ )
+@@ -130,13 +130,12 @@ USAGE = {
+     "whatever the router would say.",
+     Mode.ASK: "Usage: ?<question> asks a question in ask mode.",
+     Mode.PROPOSE: "Usage: @<request> asks for one proposed shell command.",
+-    Mode.AGENT: "Usage: @@<goal> hands a goal to the agent loop "
+-    "(arrives with M0.6b, #76).",
++    Mode.AGENT: "Usage: @@<goal> hands a goal to the agent loop.",
+ }
+ 
+ REPLIES = {
+     Mode.ASK: ASK_NOT_YET,
+-    Mode.AGENT: AGENT_RESERVED,
++    Mode.AGENT: AGENT_UNAVAILABLE,
+ }
+ 
+ 
+@@ -145,10 +144,9 @@ def reply(
+     status_lines: Sequence[StatusLine] = (),
+     model_input: str | None = None,
+ ) -> str:
+-    """The reply for a prefixed line in any mode but a non-empty ``\\`` or ``@`` line.
++    """The reply for a prefixed line not dispatched by the REPL.
+ 
+-    A ``\\`` command or an ``@`` request with a payload belongs to the REPL, which owns the
+-    command route and the model backend. ``status_lines`` are the session's own
++    The REPL owns the command route and the model backend. ``status_lines`` are the session's own
+     ``:status`` lines, after the version line; ``model_input`` is the ``:context`` text of
+     the session's last model input, or None before any request.
+     """
+diff --git a/src/nl_shell/repl.py b/src/nl_shell/repl.py
+index a97fe59..4ea81be 100644
+--- a/src/nl_shell/repl.py
++++ b/src/nl_shell/repl.py
+@@ -9,7 +9,7 @@ from collections.abc import Callable, Sequence
+ from dataclasses import dataclass, replace
+ from typing import TYPE_CHECKING, Protocol, TextIO
+ 
+-from nl_shell import confirm, gate, input_modes, proposal, render
++from nl_shell import agent, confirm, gate, input_modes, proposal, render
+ from nl_shell.gate.parse import RANK
+ from nl_shell.input_modes import Mode, StatusLine
+ from nl_shell.reader import StateItem
+@@ -95,6 +95,26 @@ class Authority(Protocol):
+     ) -> Authorization | None: ...
+ 
+ 
++class AgentCleanup(Protocol):
++    """Trusted, session-bound request for fixed protected credential cleanup."""
++
++    @property
++    def session(self) -> Session: ...
++
++    def invalidate(self) -> None: ...
++
++
++class _AgentCleanupFailed(Exception):
++    """Carries the final turn reply so a cleanup failure cannot hide it."""
++
++
++@dataclass(frozen=True)
++class _Review:
++    message: str
++    status: int | None = None  # Only a witnessed run supplies status.
++    privileged: bool = False  # The final decision, including any edit.
++
++
+ @dataclass(frozen=True)
+ class Decision:
+     source: str
+@@ -140,6 +160,8 @@ class Repl:
+         session: Session | None = None,
+         authority: Authority | None = None,
+         edit: Callable[[str], str] | None = None,
++        agent_cleanup: AgentCleanup | None = None,
++        keep_credentials: bool = False,
+     ) -> None:
+         if backend is not None and prompts is None:
+             raise ValueError("a Repl with a backend needs the prompts to build its input")
+@@ -154,6 +176,8 @@ class Repl:
+         self._session = session
+         self._authority = authority
+         self._edit = edit
++        self._agent_cleanup = agent_cleanup
++        self._keep_credentials = keep_credentials
+         self._status: int | None = None
+         # The model input of the last request, for `:context`.
+         self._last_input: tuple[Message, ...] | None = None
+@@ -197,7 +221,12 @@ class Repl:
+                 continue
+             if input_modes.is_exit(text):
+                 return 0
+-            self._say(self._reply(text))
++            try:
++                self._say(self._reply(text))
++            except _AgentCleanupFailed as exc:
++                self._say(str(exc))
++                self._say("Agent credential cleanup failed.")
++                return 1
+ 
+     def _say(self, text: str) -> None:
+         print(render.escape(text), file=self._out)
+@@ -207,12 +236,14 @@ class Repl:
+         prefixed = input_modes.parse(text)
+         if prefixed is None:
+             if route(text) is Route.COMMAND:
+-                return self._review(self._assess(text, origin="typed"))
++                return self._review(self._assess(text, origin="typed")).message
+             return self._propose(text)
+         if prefixed.mode is Mode.COMMAND and prefixed.payload:
+-            return self._review(self._assess(prefixed.payload, origin="typed"))
++            return self._review(self._assess(prefixed.payload, origin="typed")).message
+         if prefixed.mode is Mode.PROPOSE and prefixed.payload:
+             return self._propose(prefixed.payload, staged=True)
++        if prefixed.mode is Mode.AGENT and prefixed.payload:
++            return self._agent(prefixed.payload)
+         return input_modes.reply(prefixed, self._status_lines, self._model_input_text())
+ 
+     def _assess(self, source: str, *, origin: str, label: str | None = None) -> Decision:
+@@ -246,9 +277,13 @@ class Repl:
+         candidate: proposal.Command | None = None,
+         staged: bool = False,
+         untrusted: tuple[int, ...] = (),
+-    ) -> str:
++        still_current: Callable[[], bool] | None = None,
++        sudo_warm: bool = False,
++    ) -> _Review:
++        if still_current is not None and not still_current():
++            return _Review(AUTHORITY_UNAVAILABLE)
+         if decision.rejected:
+-            return REJECTED
++            return _Review(REJECTED)
+         width = shutil.get_terminal_size().columns
+         if not decision.eligible or decision.session is None:
+             if candidate is not None and not untrusted:
+@@ -256,7 +291,7 @@ class Repl:
+                     self._say(show_proposal(candidate, width=width))
+                 except render.DisplayTooNarrow:
+                     self._say(TOO_NARROW)
+-            return AUTHORITY_UNAVAILABLE
++            return _Review(AUTHORITY_UNAVAILABLE)
+ 
+         cls = decision.assessment.verdict.cls
+         if cls == "read-only":
+@@ -265,13 +300,13 @@ class Repl:
+                 try:
+                     rows = list(render.command_rows(decision.source, width, ascii_only=True))
+                 except render.DisplayTooNarrow:
+-                    return TOO_NARROW
++                    return _Review(TOO_NARROW)
+                 self._say("\n".join(("Staged proposal (read-only)", *rows)))
+                 try:
+                     if self._read(STAGE_PROMPT) != "y":
+-                        return DECLINED
++                        return _Review(DECLINED)
+                 except (EOFError, KeyboardInterrupt):
+-                    return DECLINED
++                    return _Review(DECLINED)
+         else:
+             if untrusted:
+                 self._say("Suggested after reading untrusted text from:")
+@@ -283,10 +318,16 @@ class Repl:
+ 
+             def classify(source: str, *, origin: str, label: str | None) -> confirm.Assessment:
+                 nonlocal current, first_review
++                if still_current is not None and not still_current():
++                    return confirm.Assessment(gate.Result("privileged", (), True))
+                 if not first_review:
+                     current = self._assess(source, origin=origin, label=label)
+                 first_review = False
+-                if not current.eligible or current.source != source:
++                if (
++                    not current.eligible
++                    or current.source != source
++                    or (still_current is not None and not still_current())
++                ):
+                     return confirm.Assessment(gate.Result("privileged", (), True))
+                 return current.assessment
+ 
+@@ -304,22 +345,32 @@ class Repl:
+                 origin=initial_origin,
+                 classify=classify,
+                 edit=self._edit or (lambda _source: self._read(EDIT_PROMPT)),
++                sudo_warm=sudo_warm,
+                 background_waiting=decision.session.background_waiting,
+             )
+             decision = current
+         if approved is None or approved != decision.source:
+-            return DECLINED
++            return _Review(DECLINED)
+         session = decision.session
+-        if session is None or session is not self._session or not decision.eligible:
+-            return AUTHORITY_UNAVAILABLE
++        if (
++            session is None
++            or session is not self._session
++            or not decision.eligible
++            or (still_current is not None and not still_current())
++        ):
++            return _Review(AUTHORITY_UNAVAILABLE)
+         try:
+             result = session.run(approved, terminal=decision.terminal)
+         except (CommandRefused, SessionError, OSError, KeyboardInterrupt):
+-            return "Command submission did not complete."
++            return _Review("Command submission did not complete.")
+         if not result.ran:
+-            return "No command ran."
++            return _Review("No command ran.")
+         self._status = result.status
+-        return f"Command exited with status {result.status}."
++        return _Review(
++            f"Command exited with status {result.status}.",
++            result.status,
++            decision.assessment.verdict.cls == "privileged",
++        )
+ 
+     def _state_items(self) -> Sequence[StateItem]:
+         """Prelabelled items for the current request, before prompt selection."""
+@@ -358,7 +409,113 @@ class Repl:
+                     # The next request cannot enter this branch: no untrusted items remain.
+                     items = tuple(item for item in items if item.label in CLEAN_LABELS)
+                     continue
+-            return self._review(decision, candidate=candidate, staged=staged, untrusted=untrusted)
++            return self._review(
++                decision, candidate=candidate, staged=staged, untrusted=untrusted
++            ).message
++
++    def _agent(self, goal: str) -> str:
++        from nl_shell import prompts
++        from nl_shell.backend import BackendError
++
++        session, authority = self._session, self._authority
++        cleanup, keep = self._agent_cleanup, self._keep_credentials
++        backend, loaded = self._backend, self._prompts
++        if (
++            session is None
++            or authority is None
++            or cleanup is None
++            or backend is None
++            or loaded is None
++        ):
++            return input_modes.AGENT_UNAVAILABLE
++
++        def live() -> bool:
++            return (
++                self._session is session
++                and self._authority is authority
++                and session.pid is not None
++                and not session.degraded
++            )
++
++        try:
++            # Check trusted composition before probing a session or requesting a model turn.
++            if cleanup.session is not session or not live() or session.snapshot is None:
++                return input_modes.AGENT_UNAVAILABLE
++        except (Exception, KeyboardInterrupt):
++            return input_modes.AGENT_UNAVAILABLE
++
++        cleanup_failed = False
++
++        def invalidate() -> bool:
++            nonlocal cleanup_failed
++            try:
++                cleanup.invalidate()
++            except (Exception, KeyboardInterrupt):
++                cleanup_failed = True
++                return False
++            return True
++
++        def steps() -> str:
++            status = None
++            sudo_warm = False
++            agent_prompts = replace(loaded, system=f"{loaded.system}\n{agent.INSTRUCTION}")
++            for _ in range(agent.STEP_LIMIT):
++                snapshot = session.snapshot
++
++                def current() -> bool:
++                    return live() and snapshot is not None and session.snapshot is snapshot
++
++                if not current():
++                    return AUTHORITY_UNAVAILABLE
++                state = ""
++                if status is not None:
++                    state = json.dumps(
++                        [{"label": "trusted", "text": f"Last command exit status: {status}"}]
++                    )
++                messages = prompts.build(agent_prompts, goal, state=state)
++                self._last_input = messages
++                try:
++                    raw = backend.complete(messages, schema=agent.RESPONSE_SCHEMA)
++                except BackendError as exc:
++                    return backend_failure(exc)
++                if not current():
++                    return AUTHORITY_UNAVAILABLE
++                candidate = agent.parse(raw)
++                if candidate is agent.Stop.END:
++                    return "Agent loop stopped."
++                if not isinstance(candidate, proposal.Command):
++                    return show_proposal(candidate)
++
++                review = self._review(
++                    self._assess(candidate.command, origin="proposal", label=candidate.risk),
++                    candidate=candidate,
++                    staged=True,
++                    still_current=current,
++                    sudo_warm=sudo_warm,
++                )
++                if review.status is None:
++                    return review.message
++                if review.privileged:
++                    if keep:
++                        sudo_warm = True
++                    elif not invalidate():
++                        return review.message
++                if review.status != 0:
++                    return review.message
++                self._say(review.message)
++                status = review.status
++            return "Agent step limit reached."
++
++        try:
++            reply = steps()
++        except (Exception, KeyboardInterrupt):
++            reply = "Agent loop did not complete."
++        finally:
++            if not keep:
++                invalidate()
++        if cleanup_failed:
++            raise _AgentCleanupFailed(reply)
++        return reply
+ 
+     def _model_input_text(self) -> str | None:
+         """The ``:context`` text of the last model input, or None before any request."""
+diff --git a/tests/test_agent_loop.py b/tests/test_agent_loop.py
+new file mode 100644
+index 0000000..10a863f
+--- /dev/null
++++ b/tests/test_agent_loop.py
+@@ -0,0 +1,399 @@
++"""Recorder proof for issue #76. No shell, sudo, VM or model endpoint."""
++
++import io
++from dataclasses import replace
++from types import SimpleNamespace
++
++import pytest
++
++from nl_shell import cli, confirm, prompts, targets
++from nl_shell.backend import BackendError, RecordingStub
++from nl_shell.repl import Repl
++from nl_shell.session import CommandRefused, Session
++from test_turn_pipeline import (
++    BACKGROUND,
++    EDIT,
++    EXPLICIT,
++    FOREGROUND,
++    SIMPLE,
++    SNAPSHOT,
++    STAGE,
++    TERMINAL,
++    Recorder,
++    answer,
++    assessed,
++    assessment,
++    command,
++    reviewed,
++    submitted,
++)
++
++GOAL = "@@finish the fixture"
++UNAVAILABLE = "Agent execution unavailable."
++CLEANUP_FAILED = "Agent credential cleanup failed."
++STOP = '{"kind":"stop"}'
++FIRST = "echo first"
++SECOND = "echo second"
++STOPPED = "Agent loop stopped."
++STATUS = '[{"label": "trusted", "text": "Last command exit status: 0"}]'
++MODEL = ("model",)
++CLEANUP = ("cleanup", SNAPSHOT)
++
++
++class SessionRecorder(Recorder):
++    pid = 123
++
++    def run(self, source, *, terminal=None):
++        outcome = self.outcomes.get(source)
++        if isinstance(outcome, BaseException) and not isinstance(outcome, Exception):
++            self.trace.append(submitted(source, terminal))
++            self.submissions.append(source)
++            raise outcome
++        return super().run(source, terminal=terminal)
++
++
++class BackendRecorder(RecordingStub):
++    def __init__(self, trace, responses):
++        super().__init__(responses)
++        self.trace = trace
++
++    def complete(self, messages, *, schema=None):
++        self.trace.append(MODEL)
++        response = super().complete(messages, schema=schema)
++        if isinstance(response, BaseException):
++            raise response
++        return response
++
++
++class Fixture:
++    def __init__(self, responses=(), decisions=None, *, run_outcomes=None, fail_cleanup=()):
++        self.recorder = SessionRecorder()
++        self.trace = self.recorder.trace
++        self.backend = BackendRecorder(self.trace, responses)
++        self.recorder.outcomes = {} if run_outcomes is None else run_outcomes
++        self.decisions = {} if decisions is None else decisions
++        self.fail_cleanup = fail_cleanup
++        self.cleanup_count = 0
++        self.cleanup = SimpleNamespace(session=self.recorder, invalidate=self.invalidate)
++        self.mismatches = []
++        self.out = io.StringIO()
++
++    def invalidate(self):
++        # Record against the bound session, not a mutable REPL session pointer.
++        self.trace.append(("cleanup", self.cleanup.session.snapshot))
++        self.cleanup_count += 1
++        if self.cleanup_count in self.fail_cleanup:
++            raise OSError("protected housekeeping failed")
++
++    def decide(self, source, *, origin, session, snapshot):
++        self.trace.append(assessed(source, origin, snapshot))
++        if session is not self.recorder or snapshot is not self.recorder.snapshot:
++            self.mismatches.append(("authority binding", session, snapshot))
++            return None
++        return self.decisions[source]
++
++    def read(self, turns):
++        turns = iter(turns)
++        pending = iter(())
++
++        def read(prompt):
++            nonlocal pending
++            if prompt == "nl> ":
++                turn = next(turns, None)
++                if turn is None:
++                    raise EOFError
++                source, *replies = (turn,) if isinstance(turn, str) else turn
++                pending = iter(replies)
++                return source
++            expected, reply = next(pending, (None, None))
++            self.trace.append(reviewed(prompt, reply))
++            if prompt != expected:
++                # The production loop catches exceptions. Assert the mismatch outside it.
++                self.mismatches.append((prompt, expected))
++                return "n"
++            if callable(reply):
++                return reply()
++            if isinstance(reply, BaseException):
++                raise reply
++            return reply
++
++        return read
++
++    def prepare(self, monkeypatch, *turns, keep=False, constructor=False):
++        kwargs = dict(
++            backend=self.backend,
++            prompts=prompts.Prompts("fixture", (), "State={state}\nRequest={request}", ()),
++            session=self.recorder,
++            authority=self.decide,
++        )
++        if constructor:
++            kwargs.update(agent_cleanup=self.cleanup, keep_credentials=keep)
++        repl = Repl(self.read(turns), self.out, **kwargs)
++        if not constructor:
++            # Exercise the existing entry point with or without the production patch.
++            monkeypatch.setattr(repl, "_agent_cleanup", self.cleanup, raising=False)
++            monkeypatch.setattr(repl, "_keep_credentials", keep, raising=False)
++        return repl
++
++    def verify(self, repl, status=0):
++        assert repl.run() == status
++        assert self.mismatches == []
++        return self.out.getvalue()
++
++
++def test_five_fresh_staged_steps_observe_only_this_loops_last_status(monkeypatch):
++    commands = [f"echo step-{index}" for index in range(6)]
++    ordinary = "echo ordinary"
++    f = Fixture(
++        [*(command(source) for source in commands), STOP],
++        dict.fromkeys([ordinary, *commands], assessment("read-only")),
++        run_outcomes={ordinary: (True, 37), **dict.fromkeys(commands, (True, 0))},
++    )
++    repl = f.prepare(
++        monkeypatch, "\\" + ordinary, (GOAL, *((STAGE, "y"),) * 5), (GOAL, (STAGE, "y"))
++    )
++    out = f.verify(repl)
++    assert f.recorder.submissions == [ordinary, *commands]
++    assert out.count("Agent step limit reached.") == 1
++    assert STOPPED in out
++    assert f.trace == [
++        assessed(ordinary), submitted(ordinary),
++        *(
++            event
++            for source in commands[:5]
++            for event in (MODEL, assessed(source, "proposal"), reviewed(STAGE, "y"), submitted(source))
++        ),
++        CLEANUP, MODEL, assessed(commands[5], "proposal"), reviewed(STAGE, "y"),
++        submitted(commands[5]), MODEL, CLEANUP,
++    ]
++    blocks = [messages[-1].content for messages in f.backend.inputs]
++    request = GOAL[2:]
++    assert blocks == [
++        f"State=\nRequest={request}",
++        *[f"State={STATUS}\nRequest={request}"] * 4,
++        f"State=\nRequest={request}",
++        f"State={STATUS}\nRequest={request}",
++    ]
++    assert all(FOREGROUND.decode() not in block and BACKGROUND.decode() not in block for block in blocks)
++    assert {schema.name for schema in f.backend.schemas} == {"agent_step_v1"}
++    schema = f.backend.schemas[0].schema
++    assert set(schema) == {"type", "additionalProperties", "required", "properties"}
++    assert schema["properties"]["kind"]["enum"] == ["command", "clarify", "refuse", "stop"]
++
++
++@pytest.mark.parametrize(
++    ("response", "message"),
++    [
++        (STOP, STOPPED),
++        ('{"kind":"stop","command":"echo not-approved","risk":"read-only"}', "No usable proposal"),
++        ('{"kind":"stop","risk":"read-only"}', "No usable proposal"),
++        ('{"kind":"stop","reason":"missing-information"}', "No usable proposal"),
++        ('{"kind":"stop","kind":"stop"}', "No usable proposal"),
++        ('[["kind","stop"]]', "No usable proposal"),
++        ("not JSON", "No usable proposal"),
++        (answer("clarify"), "The model needs more"),
++        (answer("refuse"), "The model will not propose"),
++        (BackendError("fixture"), "The model server could not be used"),
++        (EOFError(), "Agent loop did not complete."),
++        (KeyboardInterrupt(), "Agent loop did not complete."),
++    ],
++)
++def test_non_candidate_ends_loop_without_assessing_or_submitting(monkeypatch, response, message):
++    f = Fixture([response, command(SECOND)])
++    assert message in f.verify(f.prepare(monkeypatch, GOAL))
++    assert f.trace == [MODEL, CLEANUP]
++
++
++@pytest.mark.parametrize(
++    ("verdict", "reply", "outcome", "message", "submit"),
++    [
++        ("read-only", "n", None, "approval not recorded", False),
++        ("read-only", EOFError(), None, "approval not recorded", False),
++        ("read-only", KeyboardInterrupt(), None, "approval not recorded", False),
++        ("mutating", "n", None, "approval not recorded", False),
++        ("mutating", EOFError(), None, "approval not recorded", False),
++        ("mutating", KeyboardInterrupt(), None, "approval not recorded", False),
++        ("read-only", "y", (False, 0), "No command ran.", True),
++        ("read-only", "y", (True, 7), "status 7", True),
++        ("read-only", "y", CommandRefused("refused"), "submission did not complete", True),
++        ("mutating", "y", KeyboardInterrupt(), "submission did not complete", True),
++        ("mutating", "y", RuntimeError("session failed"), "Agent loop did not complete.", True),
++    ],
++)
++def test_failed_step_prevents_further_steps_and_cleans_original_session(
++    monkeypatch, verdict, reply, outcome, message, submit
++):
++    prompt = STAGE if verdict == "read-only" else SIMPLE
++    f = Fixture(
++        [command(FIRST), command(SECOND)], {FIRST: assessment(verdict)},
++        run_outcomes={FIRST: outcome},
++    )
++    out = f.verify(f.prepare(monkeypatch, (GOAL, (prompt, reply))))
++    assert message in out
++    expected = [MODEL, assessed(FIRST, "proposal"), reviewed(prompt, reply)]
++    if submit:
++        expected.append(submitted(FIRST))
++    assert f.trace == [*expected, CLEANUP]
++
++
++def test_gate_rejection_does_not_review_or_submit(monkeypatch):
++    f = Fixture([command(FIRST), command(SECOND)], {FIRST: assessment("mutating", rejected=True)})
++    assert "Command rejected." in f.verify(f.prepare(monkeypatch, GOAL))
++    assert f.trace == [MODEL, assessed(FIRST, "proposal"), CLEANUP]
++
++
++@pytest.mark.parametrize("change", ["snapshot", "session", "authority", "pid", "degraded"])
++def test_approval_is_discarded_when_authority_is_no_longer_current(monkeypatch, change):
++    f = Fixture([command(FIRST), command(SECOND)], {FIRST: assessment("read-only")})
++    next_snapshot = replace(SNAPSHOT, seq=1)
++
++    def approve():
++        if change == "snapshot":
++            f.recorder.snapshot = next_snapshot
++        elif change == "session":
++            repl._session = SessionRecorder()
++        elif change == "authority":
++            repl._authority = None
++        elif change == "pid":
++            f.recorder.pid = None
++        else:
++            f.recorder.degraded = True
++        return "y"
++
++    repl = f.prepare(monkeypatch, (GOAL, (STAGE, approve)))
++    assert "execution authority unavailable" in f.verify(repl)
++    assert f.trace == [
++        MODEL, assessed(FIRST, "proposal"), reviewed(STAGE, approve),
++        ("cleanup", next_snapshot) if change == "snapshot" else CLEANUP,
++    ]
++
++
++@pytest.mark.parametrize("edited_class", ["read-only", "destructive"])
++def test_edit_requires_new_exact_source_decision_and_its_own_approval(monkeypatch, edited_class):
++    f = Fixture(
++        [command(FIRST), STOP],
++        {FIRST: assessment("mutating"), SECOND: assessment(edited_class, "second")},
++        run_outcomes={SECOND: (True, 0)},
++    )
++    out = f.verify(f.prepare(monkeypatch, (GOAL, (SIMPLE, "edit"), (EDIT, SECOND), (EXPLICIT, "second"))))
++    expected = [
++        MODEL, assessed(FIRST, "proposal"), reviewed(SIMPLE, "edit"), reviewed(EDIT, SECOND),
++        assessed(SECOND),
++    ]
++    if edited_class == "destructive":
++        assert STOPPED in out
++        expected.extend([reviewed(EXPLICIT, "second"), submitted(SECOND), MODEL])
++    else:
++        assert "approval not recorded" in out
++    assert f.trace == [*expected, CLEANUP]
++
++
++@pytest.mark.parametrize("keep", [False, True])
++def test_privileged_then_mutating_clears_or_warns_before_later_approval(monkeypatch, keep):
++    f = Fixture(
++        [command(FIRST), command(SECOND), STOP],
++        {FIRST: assessment("privileged", "first", terminal=TERMINAL), SECOND: assessment("mutating")},
++        run_outcomes={FIRST: (True, 0), SECOND: (True, 0)},
++    )
++
++    def approve_second():
++        f.trace.append(("warned before approval", confirm.SUDO_WARNING in f.out.getvalue()))
++        return "y"
++
++    turn = (GOAL, (EXPLICIT, "first"), (SIMPLE, approve_second))
++    assert STOPPED in f.verify(f.prepare(monkeypatch, turn, keep=keep))
++    expected = [
++        MODEL, assessed(FIRST, "proposal"), reviewed(EXPLICIT, "first"), submitted(FIRST, TERMINAL),
++        *([] if keep else [CLEANUP]),
++        MODEL, assessed(SECOND, "proposal"), reviewed(SIMPLE, approve_second),
++        ("warned before approval", keep), submitted(SECOND), MODEL,
++        *([] if keep else [CLEANUP]),
++    ]
++    assert f.trace == expected
++
++    # Check the composition interface after the existing entry point proved the behavior.
++    direct = Fixture([STOP])
++    assert STOPPED in direct.verify(direct.prepare(monkeypatch, GOAL, keep=keep, constructor=True))
++    assert direct.trace == [MODEL, *([] if keep else [CLEANUP])]
++
++
++@pytest.mark.parametrize("witnessed", [False, True])
++def test_privileged_step_that_cannot_advance_still_cleans_after_witnessed_run(monkeypatch, witnessed):
++    f = Fixture(
++        [command(FIRST), command(SECOND)],
++        {FIRST: assessment("privileged", "first", terminal=TERMINAL)},
++        run_outcomes={FIRST: (witnessed, 7)},
++    )
++    assert ("status 7" if witnessed else "No command ran.") in f.verify(
++        f.prepare(monkeypatch, (GOAL, (EXPLICIT, "first")))
++    )
++    assert f.trace == [
++        MODEL, assessed(FIRST, "proposal"), reviewed(EXPLICIT, "first"),
++        submitted(FIRST, TERMINAL), *([CLEANUP] if witnessed else []), CLEANUP,
++    ]
++
++
++@pytest.mark.parametrize("failure", ["step", "exit"])
++def test_cleanup_failure_keeps_final_reply_and_prevents_further_submissions(monkeypatch, failure):
++    step = failure == "step"
++    f = Fixture(
++        [command(FIRST), STOP] if step else [STOP],
++        {FIRST: assessment("privileged", "first", terminal=TERMINAL)},
++        run_outcomes={FIRST: (True, 0)}, fail_cleanup=(1,),
++    )
++    first_turn = (GOAL, (EXPLICIT, "first")) if step else GOAL
++    repl = f.prepare(monkeypatch, first_turn, "\\" + FIRST, GOAL)
++    out = f.verify(repl, status=1)
++    final_reply = "Command exited with status 0." if step else STOPPED
++    assert out.endswith(f"{final_reply}\n{CLEANUP_FAILED}\n")
++    expected = [MODEL]
++    if step:
++        expected += [assessed(FIRST, "proposal"), reviewed(EXPLICIT, "first"), submitted(FIRST, TERMINAL), CLEANUP]
++    assert f.trace == [*expected, CLEANUP]
++
++
++@pytest.mark.parametrize("missing", ["cleanup", "binding", "pid", "snapshot", "authority", "backend", "degraded"])
++def test_incomplete_preflight_does_not_start_even_with_opt_out(monkeypatch, missing):
++    f = Fixture([command(FIRST)])
++    repl = f.prepare(monkeypatch, "@@", GOAL, keep=True)
++    if missing == "cleanup":
++        repl._agent_cleanup = None
++        repl._session = Recorder()  # No pid, as in the older turn-pipeline fixture.
++    elif missing == "binding":
++        f.cleanup.session = SessionRecorder()
++    elif missing == "pid":
++        f.recorder.pid = None
++    elif missing == "snapshot":
++        f.recorder.snapshot = None
++    elif missing == "authority":
++        repl._authority = None
++    elif missing == "backend":
++        repl._backend = None
++    else:
++        f.recorder.degraded = True
++    assert f.verify(repl).splitlines() == [
++        "Usage: @@<goal> hands a goal to the agent loop.", UNAVAILABLE,
++    ]
++    assert f.trace == []
++
++
++def test_shipped_cli_agent_goal_neither_starts_a_session_nor_calls_backend(monkeypatch, tmp_path):
++    release = tmp_path / "os-release"
++    release.write_text('ID=ubuntu\nVERSION_ID="26.04"\n')
++    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
++    f = Fixture([command(FIRST)])
++    starts = []
++
++    def start(**kwargs):
++        starts.append(kwargs)
++        return f.recorder
++
++    def interactive(cls, status_lines=(), **kwargs):
++        return cls(f.read([GOAL]), f.out, status_lines, **kwargs)
++
++    monkeypatch.setattr(Session, "start", start)
++    monkeypatch.setattr(cli.teacher_client, "TeacherClient", lambda *args, **kwargs: f.backend)
++    monkeypatch.setattr(Repl, "interactive", classmethod(interactive))
++    assert cli.main([], targets_root=targets.TARGETS_ROOT, os_release_paths=[release]) == 0
++    assert f.out.getvalue() == UNAVAILABLE + "\n"
++    assert starts == f.trace == f.backend.inputs == []
+diff --git a/tests/test_input_modes.py b/tests/test_input_modes.py
+index 6e9019b..23ff76e 100644
+--- a/tests/test_input_modes.py
++++ b/tests/test_input_modes.py
+@@ -17,7 +17,7 @@ ASK = (
+     "ask mode arrives in M0.8."
+ )
+ PROPOSE = NATURAL_LANGUAGE
+-AGENT = "@@ is reserved for the agent loop, which arrives with M0.6b (#76)."
++AGENT = "Agent execution unavailable."
+ CONTEXT = "No model input yet: :context shows the model input of the last request."
+ HISTORY = ":history is not available yet: it arrives with M0.9 (#17)."
+ # `:status` prints a block whose FIRST line is `nl-shell <version>`. A session adds its own
+@@ -34,7 +34,7 @@ USAGE_COMMAND = (
+ )
+ USAGE_ASK = "Usage: ?<question> asks a question in ask mode."
+ USAGE_PROPOSE = "Usage: @<request> asks for one proposed shell command."
+-USAGE_AGENT = "Usage: @@<goal> hands a goal to the agent loop (arrives with M0.6b, #76)."
++USAGE_AGENT = "Usage: @@<goal> hands a goal to the agent loop."
+ USAGE_META = (
+     "Usage: :<name> runs a meta-command. "
+     "Known: :context, :history, :status, :quit, :exit."
+@@ -44,7 +44,7 @@ REPLY_NAMES = {
+     COMMAND: "command",
+     NATURAL_LANGUAGE: "natural-language",
+     ASK: "ask",
+-    AGENT: "agent-reserved",
++    AGENT: "agent-unavailable",
+     CONTEXT: "context",
+     HISTORY: "history",
+     STATUS: "status",
+diff --git a/tests/test_turn_pipeline.py b/tests/test_turn_pipeline.py
+index 0d21c1d..d6a3121 100644
+--- a/tests/test_turn_pipeline.py
++++ b/tests/test_turn_pipeline.py
+@@ -176,6 +176,7 @@ def test_origins_gate_exact_text_and_edits_do_not_inherit_approval(monkeypatch):
+     ]
+     assert recorder.submissions == [plain, forced, routed, staged]
+     assert len(stub.inputs) == 7
++    assert "Agent execution unavailable." in out
+     assert out.count("Staged proposal (read-only)\n  | echo staged") == 2
+     assert "Command rejected." in out and "Confirmation: destructive" in out
+ 

@@ -1,0 +1,33 @@
+# Build notes — issue 191
+
+## Change and target anchors
+
+The patch is against `getwyrd/nl-shell@main` at `da545f6`, the harness worktree's base. The brief's `262c116` still has the same gate stub and parser boundary. The walker pin is `pyproject.toml:20`. The character-test and threat-model line anchors below use current target lines and give the brief's older lines where they moved.
+
+| Patch change | Target-branch anchor and rationale |
+| --- | --- |
+| `src/nl_shell/gate/words.py:1-61` | `src/nl_shell/gate/words.py:1-13` is the stub. `src/nl_shell/gate/parse.py:199-229` passes through the walker’s whole-layer words, assignment and redirect facts, and `src/nl_shell/gate/parse.py:159-184` gives access to a redirect’s target and readability. Use those decoded literal words once across the whole layer, including positions outside invocation argv. Compare within dot/slash components only. A single common script or one permitted East Asian group must explain every informative code point in the component. |
+| `src/nl_shell/gate/__init__.py:7-16,194-214` | `src/nl_shell/gate/__init__.py:147-202` defines proposal origin, preserves untrusted-parse rejection and formerly called the stub per invocation. Run the new check only for proposals. Use the existing monotonic rejection and rendered reasons in `src/nl_shell/gate/__init__.py:116-140`, and leave the sensitive check per invocation. No changes to parser budgets or reasons for existing refusals. |
+| `scripts/gen_unicode_tables.py:12-14,35-49,135-195` and `src/nl_shell/_unicode_tables.py:1-9,1178-2136` | `scripts/gen_unicode_tables.py:33-34,59-79,127-164` pins and checks UCD inputs and emits the tables. The new generated ranges resolve explicit Script_Extensions over Script fallback at build time. `Scripts.txt` uses long names and `ScriptExtensions.txt` uses short aliases, so generation also reads and version-checks `PropertyValueAliases.txt` from the same `unicode-data` package. Only informative script sets are stored. Runtime follows the committed-table import at `src/nl_shell/render.py:48` and the pin at `src/nl_shell/_unicode_tables.py:3-9`. |
+| `tests/test_charsafety.py:220-230,256-286` and new `tests/test_gate_words.py:1-85` | `tests/test_charsafety.py:220-225,251-275` (brief base `tests/test_charsafety.py:222-227,253-277`) is extended to guard the word module and check completeness of pinned inputs before reproducibility. The new test drives the existing public classifier at `src/nl_shell/gate/__init__.py:147-156`. It checks both the rejection flag and the reason, plus typed parity, compatibility, the opaque expansion, the existing continuation refusal and a stricter function-definition verdict. |
+| `docs/design/specs/policy-gate/v1.md:136-142` and `.oss-scanner/threat_model.md:246-251` | `docs/design/specs/policy-gate/v1.md:127-138,239-244` is the rejected-rule list and human-review boundary. `.oss-scanner/threat_model.md:246-252` (brief base `.oss-scanner/threat_model.md:231-237`) stated the broader gap. Narrow it to cases not covered here, including nonliteral evidence, cross-component mixes and whole-script confusables. |
+
+Raw-source splitting and expansion evaluation were ruled out on correctness, not on size. Splitting source would lose the Bash word across quotes and escapes, and evaluating expansions would depend on shell state. `docs/design/adr/0029-bashwalker-for-the-gates-walk.md:31-49` assigns word lexing and refusal to the walker. I also rejected a blanket non-ASCII check or a single union of permitted East Asian scripts. The public allowance tests require ordinary single-script and permitted mixed-script names, and the negative combination test shows that Japanese and Korean characters do not automatically belong to one allowed combination (`tests/test_gate_words.py:36-63`).
+
+## Verification and forced refutation
+
+- **(a) Genuine red — yes.** The configured C4 runner tested both changed test files, reversed the production hunks in the worktree and kept the tests in place. All 110 passed with the patch. Reverting production caused 12 assertion failures and 98 passes, with no collection or setup errors. All nine required proposal cases went red at `tests/test_gate_words.py:13-33` with `(rejected, mixed_script) == (False, False)`. The other three failures cover two incompatible Script_Extensions/group fixtures and the stronger existing verdict case (`tests/test_gate_words.py:60-63,81-85`).
+- **(b) Production path — yes.** Both legs call the real `gate.classify` (`src/nl_shell/gate/__init__.py:147-156`). On green it follows the actual walker and proposal check (`src/nl_shell/gate/parse.py:212-229`, `src/nl_shell/gate/__init__.py:206-209` in the patch). No commands are executed, no backend or parser is replaced, and the tests do not import new policy symbols.
+- **(c) Fixture contains the fault — yes.** The classifier gets the Cyrillic/Latin spellings themselves, including the zero-length quote join, the backslash join, a redirect target and an assignment value (`tests/test_gate_words.py:16-24`). The deferred parse fixture contains the actual newline after the backslash (`tests/test_gate_words.py:74-78`). The expanded and allowance fixtures keep their original verdicts (`tests/test_gate_words.py:36-71`).
+- Regenerated with `python3 scripts/gen_unicode_tables.py` from the installed Unicode 16.0.0 files. The reproducibility test ran and passed, with no skips across the two C4 files (`tests/test_charsafety.py:256-286`).
+- `git diff --cached --check` and the actual target `git hook run pre-commit` passed using an index and new objects in the harness worktree. The target config lists the machine-local-file guard and two secret scans, with no formatter hook configured (`.pre-commit-config.yaml:14-38`). Both scans passed and the machine-local-file hook had no matching paths. No commit, push or PR was made.
+- T3 did not go green in this sandbox. The bounded full run did not finish. A stop-at-first-failure T3 run reached 934 passes and one skip before `tests/test_reader.py:291` failed creating the loopback HTTP server. The same test, selected through the T3 runner with the production hunks reverted, failed with the identical `PermissionError: [Errno 1] Operation not permitted`. No T3 pass is claimed.
+
+NEEDS-HUMAN external dependency: loopback-tcp — the complete T3 suite needs permission to open a TCP listener on 127.0.0.1, which this sandbox denies even with the fix reverted
+```toml
+[[doctor.checks]]
+id    = "loopback-tcp"
+cmd   = "python3 -c 'import socket; s = socket.socket(); s.bind((\"127.0.0.1\", 0)); s.listen()'"
+hint  = "Run the suite in an environment that permits loopback TCP listeners."
+level = "MISSING"
+```

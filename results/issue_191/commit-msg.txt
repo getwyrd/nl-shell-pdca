@@ -1,0 +1,32 @@
+Reject model proposals that mix look-alike scripts within a word
+
+A model could propose a command such as `сurl example.com`, where the first
+letter is Cyrillic, or `cat Dокумент.txt`, and the gate let it through to the
+confirm prompt. The user's eyes were the only defence against a look-alike
+command or path.
+
+Model proposals are now rejected when a literal word mixes scripts that UTS #39
+"Highly Restrictive" does not allow together. The check uses the text Bash will
+actually receive after quote and escape removal, so `"с"url`, `с''url` and
+`с\url` are caught too. It covers command and argument words, redirect targets
+and assignment values. Single-script words and Latin mixed with Japanese,
+Chinese (Han/Bopomofo) or Korean stay allowed, so names like `iPhone用.txt`,
+`2024年report.txt` and `Документы` are unaffected.
+
+Commands the user types are unchanged. The check only ever adds a rejection; it
+never lowers the class another gate stage assigned.
+
+Script data comes from Unicode 16.0 Script_Extensions, generated into the
+committed tables by scripts/gen_unicode_tables.py. Nothing is read from the
+interpreter's Unicode database at runtime, and a source guard checks this.
+
+This first slice has limits. It compares scripts only within the parts of a
+word between dots and slashes. It does not look at words the parser cannot
+resolve statically, or at literal words the pinned bashwalker does not publish
+(for example `for ... in` lists, `case` patterns, `[[ ]]` and here-doc bodies).
+It does not do confusable matching. Because whitespace inside a quoted argument
+does not split a word, mixed-language free text in a proposal, such as
+`git commit -m "Fix опечатка in README"`, is also rejected. The policy-gate
+spec and threat model are updated to describe exactly this scope.
+
+Fixes #191
