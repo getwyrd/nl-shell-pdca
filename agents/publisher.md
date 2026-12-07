@@ -87,6 +87,7 @@ is the deterministic `nl-shell-pdca publish` step; marking it ready/merge is the
 
 ## Ending the session
 
-Once `commit-msg.txt` and `pr-description.md` are written and `/handoff` passes,
+Once `commit-msg.txt` and `pr-description.md` are written and `./scripts/pdca contribcheck <id>`
+passes (not `/handoff` — a headless leaf has no handoff contract),
 confirm in one line that both are ready and that ending the session hands back to
 `nl-shell-pdca publish` (which validates them against T4, then opens the draft PR). Then stop.

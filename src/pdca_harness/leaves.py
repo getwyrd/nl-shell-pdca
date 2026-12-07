@@ -4651,9 +4651,32 @@ def _publish_prompt(d: Path, cfg: Config) -> str:
         "bare id after the keyword, so a linked trailer silently fails to close the issue."
         if issue_url else ""
     )
+    # A headless publisher (`interactive = false`) has no human in the session and no
+    # /handoff contract (handoff.contracts() keeps interactive roles only, so --check
+    # exits 2). Its self-check is the same lint run directly: `contribcheck`, through the
+    # instance-neutral wrapper the T4 gate row uses (eduralph/pdca-harness#1064).
+    if cfg.publisher.interactive:
+        together = "; with the human, write"
+        self_check = (
+            f"When both are written, verify with `/handoff {d.name}` — it checks both "
+            "artifacts against the instance's deterministic contribution lint. That is your "
+            "self-check; when the session ends, the driver reports anything still unmet to "
+            "the human."
+        )
+    else:
+        together = ". You run unattended — nobody will answer questions, so do not ask any; "\
+                   "decide from the bundle's files. Write"
+        self_check = (
+            f"When both are written, run `./scripts/pdca contribcheck {issue_id}` from the "
+            "project root — it checks both artifacts against the instance's deterministic "
+            "contribution lint (exit 0 = pass; on failure fix what it lists and run it "
+            "again). Do not use `/handoff`: this leaf runs headless and has no handoff "
+            "contract. `publish` re-runs the same lint before it pushes, and the human "
+            "reviews the draft PR before it is marked ready."
+        )
     return (
         "You are the Publish leaf — the closing work of Check. The fix for issue "
-        f"{issue_id} is ACCEPTED; with the human, write TWO contribution artifacts in "
+        f"{issue_id} is ACCEPTED{together} TWO contribution artifacts in "
         f"{d}, following the project's contributor rules (docs/INTEGRATION.md §4). "
         f"Target: {target}. Read {d}/brief.md + {d}/build-notes.md + {d}/patch.diff for "
         "content; cite the target source with `git -C <checkout>` (never `cd <checkout> "
@@ -4670,10 +4693,7 @@ def _publish_prompt(d: Path, cfg: Config) -> str:
         f"the target branch; no internal jargon (see {pr_tpl}).{link_clause}\n"
         "Write ONLY those two files. Do NOT push, branch, or open a PR — the driver's "
         "`pdca publish` does the branch/apply/commit/push/draft-PR after you finish. "
-        f"When both are written, verify with `/handoff {d.name}` — it checks both "
-        "artifacts against the instance's deterministic contribution lint. That is your "
-        "self-check; when the session ends, the driver reports anything still unmet to "
-        "the human."
+        + self_check
     )
 
 
