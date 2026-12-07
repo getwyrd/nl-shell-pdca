@@ -1,0 +1,512 @@
+diff --git a/.oss-scanner/threat_model.md b/.oss-scanner/threat_model.md
+index 27944f7..59408c1 100644
+--- a/.oss-scanner/threat_model.md
++++ b/.oss-scanner/threat_model.md
+@@ -193,9 +193,11 @@ Trusted:
+ - **Only completed runs update turn-result context.** The turn loop contributes the
+   control-channel status of the most recent result with `ran=True`. Rejections,
+   cancellations, submission errors and completions without a run leave it unchanged.
+-  Foreground and background bytes are not sent. The prompt seam accepts only the
+-  canonical trusted, local-reference and untrusted labels, so secret and unknown
+-  labels are omitted before rendering.
++  Foreground and background bytes are not sent. Screen-only sources are excluded
++  absolutely (ADR-0025). The prompt seam omits noncanonical labels and applies bounded
++  whole-item character and structure admission (ADR-0030) even to trusted and
++  local-reference text. The model and latest `:context` replay share the admitted
++  representation. Privileged clean-room retry additionally removes untrusted items.
+ - **Model output is never piped into the shell without going through the gate.**
+ - **The gate assumes nothing is safe until it has proof** (`nl_shell.gate`, #196). Its
+   shell layer parses with the pinned tree-sitter-bash and holds six properties. (1) The
+@@ -389,8 +391,13 @@ password stays private.
+   - the command model or reader gets network access in the default config.
+ - **Medium:**
+   - the agent loop exceeds its step limit or skips a per-step confirm;
+-  - secrets from the environment or command output reach the state block, the session
+-    log or `:context` despite the filter;
++  - secrets from captured output reach the state block or `:context` despite bounded
++    admission. Ordinary diagnostics can still reveal local paths or unmarked secrets.
++    The pure `LANG`/`TERM` policy is not wired into capture. Foreground capture, reader
++    ingress and log context must apply the disclosure contract when implemented
++    (#11, #18). An intentional model request or raw user-authored log field can still
++    contain credentials, and raw log fields and derivatives are not training-safe
++    by default (#30);
+   - a destructive command is classed as merely mutating;
+   - a read-only content reader runs unconfirmed on a device, FIFO, socket or missing path;
+   - the session doesn't enter degraded mode when its hooks were changed.
+diff --git a/docs/design/adr/0016-taint-model-v2.md b/docs/design/adr/0016-taint-model-v2.md
+index ddf7adb..167df58 100644
+--- a/docs/design/adr/0016-taint-model-v2.md
++++ b/docs/design/adr/0016-taint-model-v2.md
+@@ -43,7 +43,7 @@ user's own screen and in the local model's context.
+ | man pages under `/usr/share/man` owned by a dpkg package; `--help` of dpkg-owned binaries (harvested in the reference VM, #23); the vendored tldr snapshot (#80) | local-reference |
+ | retrieved history examples (only turns recorded as untainted, point 4) | local-reference |
+ | stdout, stderr, file contents, file names, `ls` output, anything from the network | untrusted |
+-| environment variables, except a fixed list nl-shell itself sets or the shell defines (`HOME`, `USER`, `SHELL`, `LANG`, `TERM`, `PWD`) | untrusted |
++| environment settings admitted by ADR-0030 (exact `LANG` and `TERM` names and allowed values only); all other entries are omitted | untrusted |
+ | quarantined-reader output (ADR-0017) | untrusted |
+ | answers of `?` (ask mode) that read untrusted text | untrusted |
+ | output of a command that read a sensitive location, and of the environment dumpers, as listed in the target's `sensitive.toml` (ADR-0025) | secret: shown on screen only; never sent to the command model or the reader, never logged, never retrieved |
+diff --git a/docs/design/adr/0030-secret-filtering.md b/docs/design/adr/0030-secret-filtering.md
+new file mode 100644
+index 0000000..4b10d76
+--- /dev/null
++++ b/docs/design/adr/0030-secret-filtering.md
+@@ -0,0 +1,113 @@
++---
++created: 07.12.2026 00:00
++type: adr
++status: Proposed
++tags:
++  - adr
++---
++# 0030. Admit only bounded diagnostic context and two environment settings
++
++## Context
++
++Provenance describes who could have written an item, not whether it can be
++disclosed. ADR-0025 already excludes output from sensitive sources absolutely.
++An otherwise eligible command result can still contain secrets or controls. The
++REPL currently produces only completed-run status itself, but its prompt seam
++can receive prelabelled text. This decision covers that seam and gives future
++capture producers and consumers a contract. It does not change terminal display,
++consent, or user-authored requests, commands, edits, or history.
++
++## Decision
++
++### Precedence and representation
++
++1. Apply ADR-0025 first. Screen-only output never becomes a model, reader, replay,
++   log, or retrieved copy. The REPL accepts only the canonical provenance labels
++   `trusted`, `local-reference`, and `untrusted`; absent and unknown labels are
++   ineligible.
++2. Apply character and structure admission to each whole eligible captured item,
++   regardless of label. Cap the original item at 65,536 Unicode code points.
++   Omit over-limit or disallowed items in full, with no clipping, excerpts,
++   redaction, raw fallback, or replay copy.
++3. Preserve the order and provenance of admitted items. Build the prompt from
++   their admitted representation. ADR-0016's privileged clean-room retry
++   starts with that representation and removes untrusted items. The existing
++   escaped `:context` renderer replays only the latest backend messages, so after
++   a retry it does not display the initial request's state.
++
++### Captured text
++
++Admit printable Unicode, LF and HT. Reject formatting and control characters,
++including printable invisible characters such as variation selectors and
++invisible fillers. The sole escape exception is a complete 7-bit SGR
++(`ESC [`, decimal parameters, then `m`) with no private or intermediate bytes.
++Parameters can be empty (default) or separated by semicolons. Numeric colon
++subparameters can omit interior slots but must start and end with digits.
++Strip SGR before checking structure, including syntax across former colour
++boundaries. Unsupported or incomplete escape sequences cause omission, not
++another chance after stripping those controls.
++
++Admit ordinary printable prose and paths, reserving assignment delimiters
++(`=`), armor-style fences (five consecutive hyphens), and standalone Basic or
++Bearer scheme markers followed by a value. None is admitted in captured text.
++This applies inside other prose, quotes, brackets, on later lines, and after
++slashes. Field names are not used to distinguish secrets from other values.
++
++Admit colons only in these diagnostic forms at the start of a line, allowing
++horizontal indentation:
++
++- Completed-run status `Last command exit status: <integer>`.
++- Python's `Traceback (most recent call last):` frame and exception prefixes
++  such as `ValueError:`. Ordinary traceback frame and source lines are still
++  checked as prose.
++- Severity prefixes such as `error:`, `warning:`, Git's `fatal:`, and
++  `hint:`. A tool can precede the severity as a separate prefix
++  (`clang: warning:`) or as a spaced tool/severity label (`Compiler note:`).
++- A path token with a slash or dot followed by numeric line and optional column
++  and a colon. An admitted diagnostic prefix may follow the location.
++- A non-ASCII alphabetic diagnostic tag followed by a two-word prose lead whose
++  second word marks a diagnostic, error, warning or note, as in
++  `café: harmless diagnostic`.
++
++No prefix admits additional colons in its body. Unparsed colons, including
++header- and quoted-field shapes, are withheld. The structure must also be
++admitted under Unicode compatibility decomposition and recomposition, so
++fullwidth punctuation cannot hide a reserved delimiter. This second check does
++not normalize the disclosed text. When diagnostic and structured forms are
++ambiguous and no admitted form accounts for them, omit rather than guess.
++
++### Environment and downstream use
++
++Amend ADR-0016's environment provenance exception. Admit only exact-case
++`LANG` and `TERM`, with the complete original value of 1–64 ASCII characters.
++The first character must be alphanumeric. The remaining characters may be
++alphanumerics, `.`, `_`, `+`, `-`, and for `LANG` only, `@`. Do not trim,
++clip, case-fold, or normalize. Withhold `HOME`, `USER`, `SHELL`, `PWD`, and
++every other name. Leave the separate cwd rule unchanged. Label admitted
++settings untrusted because a session or repository can influence them.
++They help interpret diagnostics but do not survive a privileged retry.
++
++Issue #11 must enforce source exclusions and whole-item admission at the
++foreground capture producer before sending output to the command model or
++reader. It must preserve the admitted representation in replay and prove
++admission, omission and provenance at the wired sinks in its fixture. Use
++the exact environment name/value policy for the typed setting, not a raw
++environment dump or a captured assignment masquerading as a setting.
++
++For #18, session-log v1 context may contain only the admitted, scrubbed
++representation sent to the model, not captured bytes or rejected items. The
++permissions answer to #70 is already in ADR-0020 and session-log v1: directory
++`0700` and files `0600`. #18 implements those modes. #30 must not infer that
++raw user-authored log fields or derivatives are safe training input.
++
++## Consequences
++
++The implemented enforcement is limited to prelabelled REPL state at the
++model-input and replay boundary, plus a pure environment policy. Environment
++and PTY capture, reader ingress, logging and training ingestion do not get
++enforcement from this change. Whole-item omission can hide a useful diagnostic
++that shares an item with unsupported syntax. Natural language can still contain
++unmarked secrets, and ordinary diagnostic paths can disclose local details.
++An intentional model request or raw user-authored log field can still contain a
++credential. Neither provenance nor this bounded policy certifies such content
++as safe.
+diff --git a/docs/design/adr/README.md b/docs/design/adr/README.md
+index 9ef880b..2a2fdb5 100644
+--- a/docs/design/adr/README.md
++++ b/docs/design/adr/README.md
+@@ -89,3 +89,4 @@ frontmatter, and both sides of every supersession agree. Run
+ | [0027](0027-proposal-and-spec-process.md) | Proposal and specification process, lifecycle, and immutability | Proposed |
+ | [0028](0028-supersession.md) | How a frozen document is superseded | Proposed |
+ | [0029](0029-bashwalker-for-the-gates-walk.md) | The policy gate's bash walk comes from the bashwalker package, pinned exactly | Proposed |
++| [0030](0030-secret-filtering.md) | Admit only bounded diagnostic context and two environment settings | Proposed |
+diff --git a/src/nl_shell/repl.py b/src/nl_shell/repl.py
+index a97fe59..92df0b4 100644
+--- a/src/nl_shell/repl.py
++++ b/src/nl_shell/repl.py
+@@ -14,6 +14,7 @@ from nl_shell.gate.parse import RANK
+ from nl_shell.input_modes import Mode, StatusLine
+ from nl_shell.reader import StateItem
+ from nl_shell.router import Route, route
++from nl_shell.secret_filter import admit_captured
+ from nl_shell.session import CommandRefused, SessionError
+ 
+ if TYPE_CHECKING:
+@@ -333,9 +334,13 @@ class Repl:
+         from nl_shell import prompts
+         from nl_shell.backend import BackendError
+ 
+-        # Allow only canonical displayable labels. This also drops unknown, unlabelled
+-        # and noncanonical secret labels before either model input is rendered.
+-        items = tuple(item for item in self._state_items() if item.label in PROMPT_LABELS)
++        # Source exclusions come first. Eligible labels do not imply permission
++        # to disclose the text. Retry and replay use only this admitted representation.
++        items = tuple(
++            replace(item, text=text)
++            for item in self._state_items()
++            if item.label in PROMPT_LABELS and (text := admit_captured(item.text)) is not None
++        )
+         while True:
+             untrusted = tuple(i for i, item in enumerate(items, 1) if item.label == "untrusted")
+             state = json.dumps([{"label": item.label, "text": item.text} for item in items])
+diff --git a/src/nl_shell/secret_filter.py b/src/nl_shell/secret_filter.py
+new file mode 100644
+index 0000000..e42e810
+--- /dev/null
++++ b/src/nl_shell/secret_filter.py
+@@ -0,0 +1,101 @@
++"""Whole-item disclosure admission for captured diagnostics and environment settings."""
++
++from __future__ import annotations
++
++import re
++import unicodedata
++from dataclasses import dataclass
++from typing import Literal
++
++MAX_CAPTURED_CODE_POINTS = 64 * 1024
++
++# Only 7-bit CSI with decimal SGR parameters, no private or intermediate bytes.
++# Semicolons separate parameters (empty means default); colon subparameters
++# may omit interior slots, as in 38:2::255:0:0.
++_SGR_PARAMETER = r"(?:[0-9]+(?::[0-9]*)*:[0-9]+|[0-9]*)"
++_SGR = re.compile(rf"\x1b\[{_SGR_PARAMETER}(?:;{_SGR_PARAMETER})*m")
++# Printable default-ignorable characters that could obscure structure without
++# tripping str.isprintable() (e.g. variation selectors or invisible fillers).
++_INVISIBLE = re.compile(
++    r"[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180d\u180f\u3164\uffa0"
++    r"\ufe00-\ufe0f\U000e0100-\U000e01ef]"
++)
++
++# Reserve authentication scheme and fence shapes, regardless of field or key name.
++_RESERVED = re.compile(r"=|-{5}|(?<!\w)(?:basic|bearer)\s+\S", re.IGNORECASE)
++_STATUS = re.compile(r"Last command exit status: -?[0-9]+")
++_SEVERITY_WORD = r"(?:fatal error|fatal|error|warning|warn|hint|note|info|debug)"
++_SEVERITY = re.compile(rf"{_SEVERITY_WORD}:[ \t]*", re.IGNORECASE)
++_TOOL_SEVERITY = re.compile(rf"[\w.+/-]+:[ \t]+{_SEVERITY_WORD}:[ \t]*", re.IGNORECASE)
++_TOOL_NOTE = re.compile(r"[\w.+/-]+ (?:note|warning|error):[ \t]+", re.IGNORECASE)
++_PATH_TOKEN = re.compile(r"[^\s:\"'\[\]<>]+")
++_LOCATION_SUFFIX = re.compile(r"[0-9]+(?::[0-9]+)?:[ \t]*")
++_PYTHON_EXCEPTION = re.compile(
++    r"(?:[A-Za-z_]\w*\.)*(?:[A-Z]\w*(?:Error|Exception)|Exception|KeyboardInterrupt|StopIteration):[ \t]*"
++)
++_PROSE_DIAGNOSTIC = re.compile(r"\w+[ \t]+(?:diagnostic|error|warning|note)\b", re.IGNORECASE)
++
++_ENV_VALUE = {
++    "LANG": re.compile(r"[A-Za-z0-9][A-Za-z0-9._+@-]{0,63}"),
++    "TERM": re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,63}"),
++}
++
++
++@dataclass(frozen=True)
++class EnvironmentItem:
++    """An admitted setting, not raw diagnostic text or an environment dump."""
++
++    name: str
++    value: str
++    label: Literal["untrusted"] = "untrusted"
++
++
++def admit_environment(name: str, value: str) -> EnvironmentItem | None:
++    """Return only exact allowed environment pairs, without normalization."""
++    pattern = _ENV_VALUE.get(name)
++    if pattern is None or pattern.fullmatch(value) is None:
++        return None
++    return EnvironmentItem(name, value)
++
++
++def _line_admitted(line: str) -> bool:
++    # Each colon must be accounted for by a positive form at the start of
++    # the line. Prefixes never exempt the remaining body from screening.
++    if ":" not in line:
++        return True
++    line = line.lstrip(" \t")
++    if _STATUS.fullmatch(line) or line == "Traceback (most recent call last):":
++        return True
++    path, _, rest = line.partition(":")
++    if ("/" in path or "." in path) and _PATH_TOKEN.fullmatch(path):
++        location = _LOCATION_SUFFIX.match(rest)
++        if location:
++            line = rest[location.end():]
++    for prefix in (_TOOL_SEVERITY, _TOOL_NOTE, _SEVERITY, _PYTHON_EXCEPTION):
++        match = prefix.match(line)
++        if match:
++            return ":" not in line[match.end():]
++    tag, sep, body = line.partition(":")
++    if sep and tag.isalpha() and not tag.isascii() and _PROSE_DIAGNOSTIC.match(body.lstrip(" \t")):
++        return ":" not in body
++    return not sep
++
++
++def _structure_admitted(text: str) -> bool:
++    return _RESERVED.search(text) is None and all(_line_admitted(line) for line in text.split("\n"))
++
++
++def admit_captured(text: str) -> str | None:
++    """Return the disclosed representation, or omit the complete item."""
++    if len(text) > MAX_CAPTURED_CODE_POINTS:
++        return None
++    stripped = _SGR.sub("", text)
++    if any(char not in "\n\t" and not char.isprintable() for char in stripped):
++        return None
++    if _INVISIBLE.search(stripped) or not _structure_admitted(stripped):
++        return None
++    # Reject compatibility spellings of reserved structure without rewriting
++    # any admitted Unicode text (for example fullwidth assignment punctuation).
++    if not _structure_admitted(unicodedata.normalize("NFKC", stripped)):
++        return None
++    return stripped
+diff --git a/tests/test_secret_filter.py b/tests/test_secret_filter.py
+new file mode 100644
+index 0000000..e7f700f
+--- /dev/null
++++ b/tests/test_secret_filter.py
+@@ -0,0 +1,171 @@
++"""Disclosure at the REPL boundary and the separate environment producer policy."""
++
++import json
++
++import pytest
++
++from nl_shell import prompts
++from nl_shell.reader import StateItem
++from test_turn_pipeline import Recorder, answer, assessment, command, session
++
++
++def decoded_state(messages):
++    state, _, _ = messages[-1].content.partition("\n")
++    return json.loads(state.removeprefix("State="))
++
++
++def assert_replay(out, messages):
++    assert out.count("--- user ---") == 1
++    assert prompts.render_input(messages) in out
++
++
++def test_repl_admits_diagnostics_in_order_without_changing_provenance(monkeypatch):
++    git = "fatal: not a git repository"
++    traceback = (
++        'Traceback (most recent call last):\n  File "/tmp/check.py", line 3, in <module>\n'
++        "    run()\nValueError: bad input"
++    )
++    retained = [
++        StateItem("trusted", "Last command exit status: 37"),
++        StateItem("untrusted", "café: harmless diagnostic"),
++        StateItem("local-reference", "/tmp/build/main.c:12:3: error: expected expression"),
++        StateItem("untrusted", traceback),
++        StateItem("trusted", git),
++        StateItem("untrusted", git),
++        StateItem("untrusted", "clang: warning: header not found"),
++        StateItem("untrusted", "build.c:7: note: result ignored"),
++        StateItem("local-reference", "See /tmp/build/output for details"),
++        StateItem("untrusted", "Diagnostic\tfrom cafe\u0301"),
++        StateItem("untrusted", "é" * 65_536),
++    ]
++    assert len(retained[-1].text) == 65_536
++    state = retained.copy()
++    state[5] = StateItem("untrusted", "\x1b[31mfatal\x1b[0m: not a git repository")
++    state[6] = StateItem("untrusted", "\x1b[38:2::255:0:0mclang: warning:\x1b[m header not found")
++    stub, out = session(
++        monkeypatch, Recorder(), ["@explain the last run", ":context"],
++        decisions={}, responses=[answer("refuse")], state=state,
++    )
++    assert len(stub.inputs) == 1
++    assert decoded_state(stub.inputs[0]) == [
++        {"label": item.label, "text": item.text} for item in retained
++    ]
++    assert "harmless diagnostic" in out and "expected expression" in out
++    assert "ValueError: bad input" in out and "fatal: not a git repository" in out
++    assert "\\u001b" not in out
++    assert_replay(out, stub.inputs[0])
++
++
++def armor_fence(edge, kind):
++    fence = "-" * 5
++    return f"{fence}{edge} {kind} KEY{fence}"
++
++
++NEGATIVE_TEXT = [
++    ("Compiler note: FOO=CANARY-ASSIGN", "CANARY-ASSIGN"),
++    ('error: saw "x":"CANARY-QUOTE"', "CANARY-QUOTE"),
++    ("/tmp/KEY=CANARY-SLASH", "CANARY-SLASH"),
++    ("--token=CANARY-OPTION", "CANARY-OPTION"),
++    ("metadata[0]=CANARY-INDEX", "CANARY-INDEX"),
++    ("Diagnostic follows\nX-Trace: CANARY-HEADER", "CANARY-HEADER"),
++    ("Authorization: Basic CANARY-AUTH", "CANARY-AUTH"),
++    ("Bearer CANARY-BEARER", "CANARY-BEARER"),
++    (
++        f"{armor_fence('BEGIN', 'PRIVATE')}\nCANARY-ARMOUR\n{armor_fence('END', 'PRIVATE')}",
++        "CANARY-ARMOUR",
++    ),
++    (f"{armor_fence('BEGIN', 'PRIVATE')}\nCANARY-TRUNC", "CANARY-TRUNC"),
++    (f"{armor_fence('BEGIN', 'FIXTURE')}\nCANARY-UNKNOWN-ARMOUR", "CANARY-UNKNOWN-ARMOUR"),
++    ("TOK\x1b[31mEN\x1b[0m=CANARY-SGR-SPLIT", "CANARY-SGR-SPLIT"),
++    ("Diagnostic \u202eCANARY-BIDI", "CANARY-BIDI"),
++    ("Diagnostic \x1b(BCANARY-ESC", "CANARY-ESC"),
++    ("Diagnostic CANARY-INCOMPLETE-SGR \x1b[31", "CANARY-INCOMPLETE-SGR"),
++    ("warning: changed [shade = CANARY-RENAMED-FIELD]", "CANARY-RENAMED-FIELD"),
++    ("warning: changed [Build-Color: CANARY-RENAMED-HEADER]", "CANARY-RENAMED-HEADER"),
++    ("Diagnostic \x1b[31?mCANARY-MALFORMED-SGR", "CANARY-MALFORMED-SGR"),
++    ("Diagnostic \x1b[31:mCANARY-MALFORMED-SUBPARAM", "CANARY-MALFORMED-SUBPARAM"),
++    ("Diagnostic \x9b31mCANARY-C1", "CANARY-C1"),
++    ("Diagnostic field＝CANARY-COMPATIBILITY", "CANARY-COMPATIBILITY"),
++    ("Bea\u034frer CANARY-INVISIBLE", "CANARY-INVISIBLE"),
++]
++
++
++@pytest.mark.parametrize(
++    ("rejected", "canary"),
++    [
++        *(
++            pytest.param(StateItem("untrusted", text), canary, id=canary)
++            for text, canary in NEGATIVE_TEXT
++        ),
++        pytest.param(
++            StateItem("untrusted", "CANARY-OVER-LIMIT".ljust(65_537, "é")),
++            "CANARY-OVER-LIMIT", id="over-limit",
++        ),
++        pytest.param(
++            StateItem("untrusted", "\x1b[0m" + "CANARY-BEFORE-STRIP".ljust(65_536, "é")),
++            "CANARY-BEFORE-STRIP", id="over-limit-before-sgr-strip",
++        ),
++        pytest.param(StateItem("secret", "CANARY-SECRET"), "CANARY-SECRET", id="secret"),
++        pytest.param(StateItem("unknown", "CANARY-UNKNOWN"), "CANARY-UNKNOWN", id="unknown"),
++        pytest.param(StateItem("", "CANARY-UNLABELLED"), "CANARY-UNLABELLED", id="unlabelled"),
++    ],
++)
++def test_repl_omits_whole_rejected_item_from_request_and_replay(monkeypatch, rejected, canary):
++    sibling = "Sibling diagnostic stayed"
++    stub, out = session(
++        monkeypatch, Recorder(), ["@explain the last run", ":context"],
++        decisions={}, responses=[answer("refuse")],
++        state=(rejected, StateItem("local-reference", sibling)),
++    )
++    assert len(stub.inputs) == 1
++    observed = decoded_state(stub.inputs[0]), canary in out
++    assert observed == ([{"label": "local-reference", "text": sibling}], False)
++    assert sibling in out
++    assert_replay(out, stub.inputs[0])
++
++
++def test_repl_privileged_retry_uses_only_admitted_clean_text_and_replays_retry(monkeypatch):
++    original = "sudo echo original-only"
++    stub, out = session(
++        monkeypatch, Recorder(), ["@try the original", ":context"],
++        decisions={original: assessment("privileged", "original-only")},
++        responses=[command(original), answer("refuse")],
++        state=(
++            StateItem("trusted", "trusted-stays"),
++            StateItem("trusted", "TOKEN=CANARY-RETRY"),
++            StateItem("untrusted", "untrusted-first-only"),
++        ),
++    )
++    clean = {"label": "trusted", "text": "trusted-stays"}
++    assert len(stub.inputs) == 2
++    assert (decoded_state(stub.inputs[0]), decoded_state(stub.inputs[1]), "CANARY-RETRY" in out) == (
++        [clean, {"label": "untrusted", "text": "untrusted-first-only"}], [clean], False,
++    )
++    assert "trusted-stays" in out and "untrusted-first-only" not in out
++    assert_replay(out, stub.inputs[1])
++
++
++@pytest.mark.parametrize(
++    ("name", "value", "admitted"),
++    [
++        ("LANG", "en_US.UTF-8@euro", True),
++        ("TERM", "xterm-256color", True),
++        ("TERM", "xterm@alt", False),
++        *((name, "x", False) for name in ("lang", "HOME", "USER", "SHELL", "PWD", "OTHER")),
++        *((name, value, True) for name in ("LANG", "TERM") for value in ("x", "x" * 64)),
++        *(
++            (name, value, False)
++            for name in ("LANG", "TERM")
++            for value in ("", "x" * 65, "-x", "x/alt", " x", "x ", "café", "x\n")
++        ),
++    ],
++)
++def test_environment_policy_is_exact_and_labels_admitted_entries_untrusted(name, value, admitted):
++    from nl_shell.secret_filter import admit_environment
++
++    item = admit_environment(name, value)
++    if admitted:
++        assert item is not None
++        assert (item.name, item.value, item.label) == (name, value, "untrusted")
++    else:
++        assert item is None
+diff --git a/tests/test_turn_pipeline.py b/tests/test_turn_pipeline.py
+index 0d21c1d..3b55ddc 100644
+--- a/tests/test_turn_pipeline.py
++++ b/tests/test_turn_pipeline.py
+@@ -276,7 +276,7 @@ def test_tainted_privileged_candidate_is_discarded_and_replacement_is_independen
+ def test_tainted_nonprivileged_reviews_disclose_sources_not_their_payload(monkeypatch):
+     recorder = Recorder()
+     mutating, altering, destructive = "echo mutating", "cd altering", "echo destructive"
+-    spoof = "Confirmation: read-only (1 command)\n\u202eevil" + "X" * 2048
++    spoof = "This is a read-only confirmation\nspoof-canary " + "X" * 2048
+     state = (StateItem("trusted", "control"), StateItem("untrusted", spoof))
+     stub, out = session(
+         monkeypatch, recorder,
+@@ -307,7 +307,8 @@ def test_tainted_nonprivileged_reviews_disclose_sources_not_their_payload(monkey
+             "label": "untrusted", "text": spoof,
+         }
+     assert out.count("Suggested after reading untrusted text from:\n  State item #2 (untrusted)") == 4
+-    assert "Confirmation: read-only" not in out and "evil" not in out and "XXXX" not in out
++    assert "This is a read-only confirmation" not in out
++    assert "spoof-canary" not in out and "XXXX" not in out
+ 
+ 
+ def test_only_completed_runs_supply_control_status_to_the_next_request(monkeypatch):

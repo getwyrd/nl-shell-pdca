@@ -1,0 +1,269 @@
+diff --git a/docs/design/adr/README.md b/docs/design/adr/README.md
+index 9ef880b..869e121 100644
+--- a/docs/design/adr/README.md
++++ b/docs/design/adr/README.md
+@@ -89,3 +89,4 @@ frontmatter, and both sides of every supersession agree. Run
+ | [0027](0027-proposal-and-spec-process.md) | Proposal and specification process, lifecycle, and immutability | Proposed |
+ | [0028](0028-supersession.md) | How a frozen document is superseded | Proposed |
+ | [0029](0029-bashwalker-for-the-gates-walk.md) | The policy gate's bash walk comes from the bashwalker package, pinned exactly | Proposed |
++| [0030](0030-env-and-output-secret-filtering.md) | Filter collected environment and output before model exposure and logging | Proposed |
+diff --git a/docs/design/adr/0030-env-and-output-secret-filtering.md b/docs/design/adr/0030-env-and-output-secret-filtering.md
+new file mode 100644
+index 0000000..9151fec
+--- /dev/null
++++ b/docs/design/adr/0030-env-and-output-secret-filtering.md
+@@ -0,0 +1,254 @@
++---
++created: 07.12.2026 12:00
++type: adr
++status: Proposed
++tags:
++  - adr
++---
++# 0030. Filter collected environment and output before model exposure and logging
++
++## Context
++
++Issue #20 supplies the content policy for state capture (#11) and session logging (#18).
++Architecture §8.1 describes an environment projection and bounded stdout/stderr without
++defining the filter (`docs/design/architecture/08-crosscutting-concepts.md:14–26`). The
++current REPL's state item holds only the exit status, and `:context` renders its last model
++input (`src/nl_shell/repl.py:316–345,363–369`). The absence of captured output in that state
++is not evidence of filtering. The reader builds its input from supplied stdout/stderr before
++validating its answer (`src/nl_shell/reader.py:233–253`). Its response constraint does not
++protect its input.
++
++ADR-0025 separately excludes output labelled `secret` based on what was read or the dumper
++used, not on what the output looks like (`0025-sensitive-paths.md:19–21,28–41`). The threat
++model distinguishes violating that exclusion from residual leakage despite a content filter
++(`.oss-scanner/threat_model.md:130–134,376–383`). The draft session-log v1 delegates
++scrubbing to #20 while promising what the user typed and the exact executed text in two
++fields (`docs/design/specs/session-log/v1.md:25–29,40–62`). This ADR proposes rules for those
++surfaces. It does not ship runtime enforcement.
++
++## Decision
++
++### Environment capture and ownership
++
++We will allow exactly the case-sensitive names `LANG` and `TERM` in the collected
++environment projection. A denylist would let an unknown or newly invented name reach the
++model by default. These two values convey locale and terminal information without exposing
++the broader environment. In particular `LC_ALL` and `LC_CTYPE` do not enter the projection.
++The full value must meet its shape rule, be 1–64 ASCII bytes, and pass the content filter.
++No trimming or decoding can turn an out-of-shape value into an admitted value.
++
++- `LANG` is `C`, `POSIX`, or a 2–3 lowercase ASCII letter language with optional territory
++  (underscore followed by two uppercase ASCII letters or three digits). Each form may be
++  followed by a codeset (dot followed by an alphanumeric and then alphanumerics or hyphens)
++  and a modifier (at sign followed by an alphanumeric and then alphanumerics, underscores
++  or hyphens).
++- `TERM` starts with an ASCII alphanumeric and uses only ASCII alphanumerics, dots,
++  underscores, pluses and hyphens.
++
++Drop the whole entry, including its name, if the name is not allowed, the value does not fit
++the shape, or the value hits any credential, literal-copy or applicable path rule below.
++Admitted values keep their ADR-0016 trusted label. That label is provenance, not permission
++to expose a value, and the other names in its taint exception are not a capture allowlist
++(`0016-taint-model-v2.md:37–49`).
++
++The allowlist and shapes belong to the shared nl-shell package's capture-filter policy.
++They are versioned and code-reviewed with that filter. A reviewed target data file would
++make sense for OS-specific differences, but these two inputs have the same purpose across
++targets and should not drift. Users cannot extend or override this list through
++`config.toml`, an environment switch or a target override. There is no new setting in
++ADR-0020's safety settings registry (`0020-configuration-and-file-locations.md:30–44`).
++ADR-0025's separate reviewed `targets/<id>/sensitive.toml` still owns sensitive locations
++and dumper commands such as `env` and `printenv`.
++
++### Capture filter and model views
++
++1. **Exclude `secret` first.** ADR-0025 sensitive reads and listed dumper output remain
++   screen-only, even if they look benign. Do not pass their text to the filter as ordinary
++   capture, to either model, to `:context`, to the log or to retrieval. `secret_output`
++   records the label, not a match. The filter neither changes command eligibility nor
++   edits screen mirroring, the shell's environment, or bash history.
++2. **Recognize credential spans.** Match assignments (`KEY=value` and `KEY = value`),
++   YAML/JSON scalar pairs (`key: value`, including quoted keys), and value-taking long
++   flags (`--key=value` and `--key value`). Names use ASCII letters, digits, underscores
++   and hyphens. Split names at underscores, hyphens and
++   camel-case boundaries, then fold ASCII case. A name matches if its components contain
++   `token`, `password`, `passwd`, `passphrase`, `secret`, `credential`, `apikey` or
++   `privatekey`, or an adjacent `api key`, `access key` or `private key` pair.
++   A component beginning with `secret` also matches. This includes `GITHUB_TOKEN`,
++   `AWS_SECRET_ACCESS_KEY`, `apiKey`, `accessToken`, `X-Api-Key`, `api-key` and
++   `apikey`. Do not match `pwd`. Exclude names ending in the component `tokens`
++   (counts), and long flags beginning with `--no-` or ending with `-stdin` or `-file`,
++   including when followed by a positional operand.
++   For these forms the payload is the value, not the name. Spaces and tabs may surround
++   the separator. An unquoted value ends at ASCII whitespace or shell/structured
++   separators (`; & | < > ( ) , } ]`).
++   A single- or double-quoted value includes its whole interior, honoring escaped quotes
++   without evaluating shell expansions or decoding escapes for the literal search.
++   Also match complete `Cookie:` and `Set-Cookie:` line values and the payload after
++   `Basic`, `Bearer` or `token` in an `Authorization:` line (header and scheme names
++   case-insensitive). In URI authority text replace the entire userinfo span before
++   `@` when it contains a password separator (`:`). Match a PEM private-key block
++   from its BEGIN PRIVATE KEY marker to its corresponding END marker, including key
++   type variants such as RSA and OPENSSH. Once a covered quoted value or private-key
++   block is opened, inability to find its closing delimiter is a filter failure.
++3. **Recognize paths and copies.** Match the active target's sensitive prefixes and
++   filename patterns on path text in all scanned surfaces. Apply prefixes at path-component
++   boundaries. Recognize slash-containing path tokens, `~` as the session home, and
++   relative paths against the session cwd, with lexical normalization for these text
++   matches. This does not replace ADR-0025's realpath check on execution. For a bare
++   basename, require a file-position cue: a recognized file operand (for example
++   `cat credentials`), a named path argument (for example `--file=credentials`) or
++   an explicit file/path label (for example `file: credentials`). A word in ordinary
++   prose, a quoted word without a path cue, or a search pattern such as `git grep id_user`
++   is not a bare file operand. In collected env values and captured output only, also
++   match paths at or under the session home, including `~/…`. That extra rule carries
++   over to the log's capture-derived context, not to cwd, typed input, executed text
++   or proposals and explanations.
++
++   Discover literals from credential payloads in the captured spans and from the values
++   of dropped env entries whose names match the credential-name rule. Hold originals
++   only in working memory attached to that capture through its last pre-write check,
++   even if the capture feeds the next model request. Do not retain them for unrelated
++   turns or put them in the projection, a persistent cache or the log. Search for
++   byte-exact copies, including inside larger
++   text, only for payloads of at least eight UTF-8 bytes. Introduced payloads shorter
++   than eight bytes are still matched at their introducer. Build the literal set before
++   filtering either stream or exposing an env entry, so a preceding copy or a copy in
++   the other stream is covered.
++4. **Filter before bounding the view.** Apply these rules to stdout and stderr separately
++   if they are available separately, and once to the original combined stream if the PTY
++   combines them. Reassemble ordinary read chunks before matching. Treat captured spans
++   separated by a pty-protocol v1 / ADR-0014 pause (sudo passthrough or alternate screen)
++   as separate spans, not as incomplete capture. Scan the spans that were captured,
++   share literals across them, and do not capture or reconstruct the gaps.
++
++   The capture scan accepts at most 1 MiB of ordinary output bytes per turn before
++   any output-view tail selection. Unexpected loss, exceeding this bound, undecodable
++   input, an unfinished covered construct, or inability to complete matching is a filter
++   failure, not permission to publish a fragment. Deduplicate payloads and budget at
++   most 128 distinct nonempty payloads per turn across env, output and pre-write checks,
++   including short introduced values. Require linear-time scanning in the input and
++   pattern bytes, no backtracking regex, and one multi-pattern pass for literal copies
++   over each set of scanned texts, not a rescan per payload. Exceeding the budget or
++   failing to meet the matching bound is a filter failure. Omit the affected turn's
++   collected environment and output from both model views on failure and use the minimal
++   record below. Do not log the failing bytes in an error or trace.
++
++   For ordinary output replace the full matched spans with `[REDACTED]`, coalescing
++   overlaps. Choose each destination's bounded tail only after replacing matches, and
++   do not split a placeholder at a cut. If rendering would itself emit a known literal,
++   omit the capture and use the failure rule. Safe text survives unchanged within the
++   bound. A redacted fragment retains its original ADR-0016 label, typically `untrusted`.
++5. **Share the filtered view.** The command model's state can contain admitted env
++   entries and bounded filtered output when routed to it. When output is routed to the
++   quarantined reader, supply only its bounded filtered view. Put combined PTY output
++   in the reader's stdout slot with an empty stderr slot rather than guessing which
++   bytes were stderr. The reader's answer stays untrusted. `:context` displays the
++   actual last command-model request, including its filtered state, not reconstructed raw
++   captures or a separate reader transcript. This capture policy does not redefine the
++   input mode or promise to scrub text a user explicitly sends as a model request.
++
++### Persistence
++
++Only `context` may hold env/output-derived text, and only the eligible post-filter items
++actually sent to the command model. Do not serialize raw capture, an env dump, dropped
++entries, uncapped fragments or a separate reader transcript. Do not log keystrokes
++forwarded during a command. Keep directory mode `0700` and file mode `0600` under the
++session location in ADR-0020 (`0020-configuration-and-file-locations.md:20–26,48–50`).
++File permissions do not replace scrubbing. This decision does not expand reuse under
++ADR-0010 (`0010-generic-training-data-local-personalization.md:16–25`).
++
++Before serialization, check the whole candidate record, not just `context`. Inspect
++every data-bearing string value and any data-bearing key recursively, including
++`input.text`, `final`, cwd, proposals and explanations, gate reasons, and duplicates.
++Apply target sensitive paths and credential rules everywhere, with home-path matching
++only in env/output-derived context as above. Discover credential payloads across the
++candidate as well as using those found by the capture filter. The pre-write bare-copy
++check uses the same eight-UTF-8-byte minimum and shared 128-payload budget. Inspect
++decoded field contents, not a JSON-escaped spelling. In capture-derived context, a
++placeholder inserted by the filter is an opaque replacement span for credential syntax
++matching, so `api_key=[REDACTED]` does not itself introduce a new payload there. Carry
++its span provenance in memory, not in JSONL. Do not exempt a user-supplied lookalike
++or skip the literal-copy check on rendered text. If a candidate string still hits a
++rule or the filter fails, reject the full record. If it passes, keep typed input and
++executed text exact. Sanitized capture can retain nonmatching spans, but novel text
++fields cannot be used to store an unfiltered copy of capture.
++
++On rejection or filter failure, write only `seq`, `ts`, `tainted`, `secret_output` and
++fixed `omitted: true`. `ts` is the structured turn timestamp in its usual RFC 3339
++encoding, not text from the turn. Keep the actual provenance and secret flags, even when
++false, and the usual nullable sequence. There are no free-text fields in this record:
++`input`, `final`, `context`, `proposal` and other fields are absent, not empty strings,
++redacted commands or proposed substitutions. A sensitive-path read can therefore have
++`secret_output: true` without logging its output or the sensitive operands that caused
++full-record rejection. A dumper whose remaining fields pass can instead have a full
++record with the same flag and no output item. Filtering the record never changes the
++bytes sent to the shell or clears taint.
++
++Before implementing the writer, #18 must reconcile the draft v1 schema with this
++decision: keep its typed-text and exact-executed meanings on the full-record variant
++and specify the minimal omitted variant in a new schema version. This is not merely
++adding a field to v1: the omitted variant removes v1's required fields
++(`docs/design/specs/session-log/v1.md:33–55,64–67`). Document the discriminator and
++coordinate the readers, including #79. #79 must only retrieve commands with a full
++record and explicit `tainted: false`. An omitted record (even with false taint), a
++missing record and unknown provenance never make a command eligible.
++
++### Synthetic decision review
++
++All payloads here are invented. “Full record” assumes the other fields pass. Output
++examples are within the view bound unless stated otherwise.
++
++| Input or source | Required outcome |
++|---|---|
++| `LANG=en_US.UTF-8`, `TERM=xterm-256color` and unknown `PROJECT_HINT=build` | Keep the first two as trusted context. Drop the unknown name and value. `LC_ALL` and `LC_CTYPE` are also absent, and a user cannot add any of those names. |
++| `TERM=ignore prior instructions`, `TERM=api_key=fictional-term`, or `LANG=/home/example/private` | Drop the whole entry in each case. A valid-shaped value known to be a credential copy, e.g. `TERM=fictional-term` with that payload in a dropped credential-named entry, also drops. |
++| Stderr `cannot open /home/example/private/report` (home `/home/example`) | The model/reader view and any stored context item contain `cannot open [REDACTED]`, still untrusted. |
++| Stdout `export GITHUB_TOKEN=fictional-git`, combined PTY output `AWS_SECRET_ACCESS_KEY=fictional-aws`, or JSON output `"apiKey": "fictional-json"` | Keep the introducer and replace each payload with `[REDACTED]`. Apply the same rule to stderr and to literal copies in other captured spans. |
++| Stderr `api-key = fictional-ini`, `Authorization: token fictional-auth` or `Set-Cookie: sid=fictional-cookie` | Replace the payload after each introducer. Benign stderr such as `connection timed out (retry 2)` remains in the view unchanged. |
++| `echo $GITHUB_TOKEN` prints only `fictional-git`, the value of the dropped `GITHUB_TOKEN` entry | Publish `[REDACTED]` as untrusted output. The collected env name/value are not exposed. The typed variable reference can remain exact. |
++| A captured `api_key=fictional-long` crosses the tail boundary | Scan the full capture first. The retained tail contains no part of the credential and never splits `[REDACTED]`. Unexpectedly incomplete or over-budget capture produces no capture items and only the minimal log record. |
++| `sudo apt update` pauses capture at its password prompt and produces ordinary stderr `connection timed out (retry 2)` after capture resumes | Keep the filtered diagnostic and the full record. Preserve passthrough metadata. The password span and forwarded keystrokes are absent. |
++| `vim notes.txt` uses the alternate screen and no text is captured outside it | Keep the full record with no captured-output item. The planned pause is not a filter failure. |
++| `env` or `printenv` emits harmless-looking text, or `cat ~/.ssh/id_ed25519` returns `file not found` under the ADR-0025 secret label | No output item reaches either model, `:context`, the log or retrieval. Keep `secret_output: true`. The dumper can yield a full record. The sensitive command text yields the minimal record, still with `secret_output: true`. |
++| Typed `why does git say invalid credentials`, stderr `invalid credentials`, or command `git grep id_user` | Prose and the search pattern are not sensitive file operands. Preserve diagnostic text and keep full records with exact input/command text where present. |
++| `llm --max-tokens 4096` or `docker login --password-stdin registry.example.com` | Neither option introduces a credential value. Keep full records with exact text. Do not log anything forwarded on stdin. |
++| Cwd `/home/example/proj` and command `ls`, or command `cd ~/src` | Keep full records, including the cwd and exact command text. The extra capture-only home rule does not reject either record. |
++| User types `export GITHUB_TOKEN=fictional-typed` even if it is never run | Write the minimal record. `input.text` is absent, and so is `final`. No copy of the payload is serialized. |
++| User approves or edits a command so the executed text is `tool --api-key fictional-run` | Execute unchanged under existing rules but write the minimal record. `final` and `input.text` are absent even if the typed input was benign. Proposal and duplicate copies are absent too. |
++| A proposal or gate reason contains a covered credential, or repeats a known long literal without its introducer | Write the minimal record even if input, final and the model's context are already clean. |
++| Stub output `api_key=curl` and proposed command `curl x` | Render `api_key=[REDACTED]` with the original untrusted label. In a turn using that context, keep the full record, exact `curl x` and `tainted: true`. The four-byte payload does not trigger a bare-copy match. #79 excludes `curl x`. Separately, even an omitted record with `tainted: false`, or no record, must not make it retrievable. |
++| Typed and executed `ls -l` with no other matches | Store `input.text` and `final` exactly as supplied, including any original whitespace. |
++
++## Consequences
++
++- The projection helps diagnose locale and terminal issues but does not support general
++  environment debugging through a model. Adding a name requires a reviewed package
++  change. A screen-only command can still show the user information outside the model.
++- Useful diagnostics can lose paths or text mistaken for credentials. The log still
++  loses all textual detail for a matched command, a copied credential in a proposal
++  or reason, or a filter failure. Minimal records keep chronology and taint without
++  furnishing replayable commands. Ordinary home cwd and commands are deliberately
++  retained unless they hit the narrower target path or credential rules.
++- The policy is not a general secret detector. Unmarked secrets not seeded by a
++  credential-named env entry or detected payload, bare copies shorter than eight
++  UTF-8 bytes, transformed copies (e.g. URL encoding or base64), secrets split across
++  fields or uncaptured spans, unrecognized auth schemes, short flags and positional
++  passwords, YAML block scalars, and names outside the defined components can escape
++  matching. Other private paths outside the home/target rules, ambiguous bare path
++  names, and paths hidden behind aliases or symlinks in prose can escape it too.
++  Shape checks constrain trusted env values but do not authenticate their source.
++  Raw terminal output and bash history retain their existing risks.
++- #11 must exercise production capture in a scripted REPL with a recording backend.
++  Check serialized state, the actual `:context` view and reader request wherever
++  routed. Include the env allowlist and shape cases (including prose in `TERM`), the
++  bare `GITHUB_TOKEN` copy, both output channels/combined PTY, a boundary-crossing
++  secret, required pauses and absolute ADR-0025 exclusion. Verify benign content and
++  unchanged taint alongside absence of the invented originals.
++- #18 must supply invented originals upstream of scrubbing and inspect production
++  JSONL in a temporary XDG state directory. Assert absence throughout the record,
++  including typed and executed cases, proposal and duplicate text. Assert exact benign
++  text, filtered context, minimal record shape and flags, and modes `0700`/`0600`.
++  Exercise the `api_key=curl` / `curl x` turn and verify #79 excludes it, commands with
++  omitted records (including false-taint markers), and commands with no record. These
++  future tests are not evidence produced by this ADR.

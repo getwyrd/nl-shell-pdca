@@ -1,0 +1,29 @@
+# Advisory security review — issue 20 / filter-secrets-before-context
+
+**Attacker-reachable inputs this diff touches:** command output and file contents (threat model "Where untrusted input enters" items 1–2) as they reach the state block, at `src/nl_shell/repl.py:338-343`. In shipped code today `_state_items()` (`src/nl_shell/repl.py:324-328`) only returns the trusted exit-status line, so these paths are **latent**. They become live when #11 adds capture. The new `admit_environment` (item 3) has no producer in this patch and is exercised only by tests.
+
+**What I checked:**
+- The filter runs on `_state_items()`'s return before `json.dumps`, before `_last_input`, and before the clean-room retry (which only narrows the already-filtered `items`). The backend request and `:context` therefore get the same filtered payload. There is no bypass at the seam, and `secret`/unknown labels are still dropped first.
+- A scrubbed untrusted item keeps its `untrusted` label (`replace(item, text=…)`), so the clean-room trigger still fires.
+- ReDoS / resource use: I ran worst-case 64 KiB inputs through `_PEM`, `_HEADER`, `_QUOTED` and `Authorization:` repeats. Each finished in ≤3 ms. Anything over the 65,536-character cap is omitted without being scanned.
+- Fail-closed handling works for: unterminated quotes, values containing `\`/`(`/`{`, an unmatched PEM BEGIN or END, PGP `PRIVATE KEY BLOCK`, C0 controls, a lone CR, and non-ASCII whitespace right after the separator.
+- The patch's own regression test (`tests/test_secret_filter.py:18-46`) uses an **untrusted**-labelled item carrying a credential and checks both sinks. It covers the attacker-reachable case, not just the friendly path.
+
+## Findings
+
+- NEEDS-HUMAN [impl] — **Medium** (threat model: "arbitrary or encoded secrets evade the narrow ADR-0030 backstop and reach model state or `:context`". Here the field name *is* one of the recognized forms, so this is a defect inside the documented coverage, not the accepted limit). `src/nl_shell/secret_filter.py:32` and `:93`. The input is command output or file contents (text-only attacker / ordinary tool output), and it reaches the model whenever #11 feeds foreground output. **What goes wrong:** when a recognized field name is followed by a separator-like token, `_BARE` treats that token as the value. It redacts the token and leaves the real credential next to it, and the output looks redacted. ADR-0030 §Decision says "otherwise ambiguous recognized values cause omission of the entire item", but these cases are not omitted. Reproduce with `python3 -I -c 'import sys; sys.path.insert(0,"src"); from nl_shell.secret_filter import scrub_output as s; print([s(x) for x in ["password => \"hunter2\"", "password: |\n  hunter2", "password: >-\n  hunter2", "token = = hunter2", "password :: hunter2"]])'`. Every case keeps `hunter2`:
+  - `password => "hunter2"` → `password =<redacted> "hunter2"` (Ruby, Perl, PHP and Puppet hashes; `cat config.rb`).
+  - `password: |\n  hunter2` → `password: <redacted>\n  hunter2` (YAML block scalar; `cat docker-compose.yml`, `kubectl get -o yaml`).
+  - `password: >-\n  hunter2` → same leak.
+  - `token = = hunter2` → `token = <redacted> hunter2`.
+  - `password :: hunter2` → `password :<redacted> hunter2`.
+
+  **Fix:** treat a bare value made only of separator or punctuation characters (for example matching `[=:|>+-]+`), or a value followed on the same line by another value, as ambiguous and omit the item. Add these strings to `test_foreground_output_policy`.
+
+- NEEDS-HUMAN [impl] — **Medium** (same rubric line). `src/nl_shell/secret_filter.py:86-89`. A header match that *starts* inside a quoted value but *ends* after it is silently skipped. If the next real value comes after that point, it is never redacted. Reproduce with `scrub_output('PASSWORD="TOKEN" = hunter2')` → `'PASSWORD="<redacted>" = hunter2'`. The quoted key alternative `"{key}"` matches from the value's opening quote. The `quoted` branch `continue`s instead of checking `header.end() > cursor`. The trigger is contrived, but the fail-closed branch for bare values (line 88) shows this was meant to be handled. **Fix:** when `header.start() < cursor`, return `None` if `header.end() > cursor`. Add a test vector.
+
+- NEEDS-HUMAN [human] — **Medium, scope decision for sign-off** (the brief's "Impact & compatibility" asks the human to review exactly which forms are kept). `src/nl_shell/secret_filter.py:15`, `:20`, `:25`. The pinned contract (ADR-0030 lines 39-46, test `tests/test_secret_filter.py:82-83`) deliberately **does not redact** several very common real-world credential forms. `scrub_output` returns each of these unchanged: `GITHUB_TOKEN=ghp_…`, `DB_PASSWORD=…`, `AWS_SECRET_ACCESS_KEY=…` (prefixed names are excluded by the lookbehind), `mysql --password=hunter2` (a leading `-` is excluded), `x-api-key: …`, `Proxy-Authorization: Bearer …`, `Authorization: Basic dXNlcjpwYXNz` (base64 `user:pass`; only Bearer is covered), `Authorization: token ghp_…`, and escaped JSON `{\"password\":\"hunter2\"}`. The ADR and threat model correctly call this a narrow backstop rather than detection. Even so, prefixed `*_TOKEN`/`*_PASSWORD` names and Basic auth are probably the most likely shapes of real secrets in command output. The decision is whether to widen the field rule now (for example allow `[A-Z0-9_]*_` prefixes and `--`/`-` option forms, and add the Basic scheme) or to accept this as residual risk until #11 adds source exclusion. This is a policy choice about the contract, not a builder bug.
+
+No other findings. The environment admission policy (`admit_environment`) is deny-by-default with fullmatch-anchored ASCII patterns and a 64-character cap. Newlines, `=`, spaces, non-ASCII and over-length values are rejected (tested in `test_environment_rejects_non_identifiers`). Nothing in this diff moves a trust boundary or relabels untrusted text.
+
+<!-- pdca:leaf-complete -->

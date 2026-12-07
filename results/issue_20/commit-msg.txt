@@ -1,0 +1,30 @@
+docs(adr): propose ADR-0030 for env and output secret filtering
+
+nl-shell sends session state to its models, shows that input through
+:context, and writes a JSONL log for each turn. The design leaves three
+questions open. Architecture section 8.1 marks the environment filter as
+[OPEN]. Session-log v1 requires secrets to be scrubbed but leaves the
+rules to #20. ADR-0025 leaves content-based detection to #20 as well.
+Until those rules are written down, the state-capture work (#11) and the
+log writer (#18) have nothing to test against.
+
+This adds Proposed ADR-0030 and its row in the ADR index. It proposes:
+
+- an environment allowlist of LANG and TERM only, each checked against
+  the host's locale and terminfo inventories. The list is owned by the
+  package and users cannot extend it;
+- defined credential, header, URL-userinfo, private-key and path forms
+  that are masked as [REDACTED] in captured stdout and stderr before the
+  models or :context see them. ADR-0025's screen-only rule stays in
+  force without change;
+- a check of the whole record before each log write. A turn whose
+  typed or executed text still holds a covered secret becomes a
+  metadata-only record that keeps its taint and is never retrieved as
+  history.
+
+The ADR also includes worked synthetic cases, residual risks, and the
+regressions that #11, #18 and #79 must add. No code, configuration,
+spec or existing ADR changes. This is part of the work for #20, so the
+issue stays open until the M0.3 tests from #11 land.
+
+Refs #20
