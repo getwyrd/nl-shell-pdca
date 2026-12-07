@@ -1,0 +1,46 @@
+# Design proposal — issue 17 / history-write-back-and-confirmed-correction
+
+- **Slug:** history-write-back-and-confirmed-correction
+- **Kind:** enhancement (design proposal)
+- **Goal:** Keep standard Bash history in sync with witnessed final commands and offer a separately approved correction after an eligible failure, without changing #18's provenance contract.
+- **Success criterion:** In a scripted REPL session, each representable final command that actually ran appears once as one entry when real Bash reads isolated `~/.bash_history`; there is no entry for a draft or no-run. An eligible nonzero completion produces one correction offer, a denied correction submits nothing even if read-only, and an approved failed correction does not recurse.
+- **Falsifiability:** `tests/test_history_recovery.py` runs unmarked under host pytest. Drive real `Repl.run()` with the existing review seam, a recording session/authority and recording backend, and read the actual temporary history with interactive Bash (`--noprofile --norc -ic`, `history -r`, then `history`, without executing entries). Keep an alternate `HISTFILE` decoy, an edited command, a leading-space source, a timestamped multiline/sentinel pair, and a separate legacy-file case. Pin the declined read-only stage prompt, accepted correction and no recursion, refusal, interruption, privileged failure and no-run. On the prerequisite base, reverting #17 removes the history entry and correction offer, causing executed assertions to fail. Check the real #18 JSONL on temporary XDG state as an integration tripwire for the same completions (`seq`, `final`, clean/tainted provenance and no duplicates); #18's own persistence isn't #17 RED evidence. Do not import new symbols during collection or substitute a logger.
+- **Invariant to restore:** The exact approved command that completed is the source of the history event; the history copy does not make model-influenced text trusted, and a correction never inherits authorization. `docs/design/adr/0014-pty-session-protocol.md:72`–80, `docs/design/adr/0016-taint-model-v2.md:60`–74 and `docs/design/architecture/06-runtime-view.md:52`–55.
+- **Repo + branch target:** getwyrd/nl-shell @ main
+- **Depends on:** 18, 20
+- **Conflicts with:** 139, 76
+- **Ordering note:** #18 supplies the real writer and #20 the scrub contract; both must be on the actual Do/C4 base. The thread's #67 delivered the taint ADR, not a writer; session-log/v1 explicitly assigns persistence to #18. #61, #62, #65, #67 and #73 are complete. #139 shares the threat model and #76 shares the REPL and threat model; neither is a functional prerequisite. #20 also touches the REPL but the dependency already orders it.
+- **Scope:** History append and one nonrecursive correction at the witnessed-completion seam; reuse #18's producer/writer, and wire the classifier, optional target-bound reader collaborators and existing staged review. Update the threat model for the history and diagnostic disclosure boundaries. Out of scope: a second logger or log schema, history retrieval/personalization (#79), `:history` UI, changes to PTY framing or output labelling, enabling shipped CLI authority, raw split-stream capture and sudo passthrough.
+- **Difficulty:** high
+- **External dependencies:** `bash >= 4 (C4 gate uses mapfile)` for the isolated interactive Bash history oracle; no live endpoint, sudo or VM. Existing base Python dependencies cover the reader; optional unavailable lookup sources yield no validated names.
+- **Test file:** tests/test_history_recovery.py
+- **Citations expected:** Use the completion boundary and staged consent in `src/nl_shell/repl.py:261`–274 and 298–361. Classify via `src/nl_shell/failure_classes.py:127`–150, and mirror optional target selection/backend composition in `src/nl_shell/cli.py:83`–113. Use `src/nl_shell/reader.py:125`–136, 165–172 and 198–253 for local validators, active target prompt and separate schema request; reuse `src/nl_shell/command_provider.py:43` for the target lookup. `src/nl_shell/session.py:436`–458 exposes one combined PTY stream. Mirror `tests/test_turn_pipeline.py:52`–133, `tests/conftest.py:51`–69 and `tests/test_isolation.py:11`–30. History path and record ownership are `docs/design/specs/pty-protocol/v1.md:509`–513 and `docs/design/specs/session-log/v1.md:20`–29, 31–62 and 69–73. Verify and cite the real #18 producer/writer and the #20 policy on the prerequisite base before dispatch.
+- **Prior-art check (triage cycles):** Exact affected paths checked on `origin/main` (`da545f6`) for the REPL/CLI, new `src/nl_shell/history.py`, regression, and threat model. #201 lands the quarantined reader, `3a598b2` lands deterministic classification, and #263 adds the shared turn path. GitHub's open and closed-unmerged PR file lists showed no affected paths. #18 remains open and no production session-log writer is on this base.
+- **Disposition hint:** new-feature
+
+## Motivation
+
+The PTY deliberately unsets its own `HISTFILE`; history write-back has one intended owner. The REPL currently reports an exit code but neither saves the executed command at that boundary nor offers a reviewed correction.
+
+## Design
+
+- Use exactly `$HOME/.bash_history` as ADR-0014 and PTY/v1 specify. Do not infer the destination from inherited `HISTFILE`, or apply Bash input filters `HISTCONTROL`/`HISTIGNORE` to these explicit execution records. Append only the exact final source after a witnessed run, including a separately witnessed correction. Don't save draft, no-run, keystroke or output text. Read entries back with Bash, not by counting lines. Use Bash timestamp delimiters where the file can represent a multiline entry. On this host the same timestamped multiline test splits into separate entries if an existing file begins with legacy untimestamped history, and a command line that looks like a timestamp can split even a timestamped file. Proposed handling for unrepresentable source/file pairs is a visible skip, with no rewrite of existing history or approximation of command text. Add both controls and hold this decision for maintainer confirmation.
+- Reuse #18's real record for each witnessed run, preserving the original context and `tainted` data. A separately reviewed and executed correction is a new completion with its own sequence and uses the same producer; don't log the original twice or upgrade trust from the Bash copy. Verify a clean and a tainted completion, but don't reimplement or claim proof of #18's writer. Honor #20 and session-log/v1 for omitted values, secret output and file modes.
+- Classify before requesting a model, using the active target's existing read-only command-provider lookup if available. Use the classifier's `offer_correction` and `to_reader` independently. Compose the optional reader from the active target's `reader.yaml`, a separate constrained request on the configured backend, and `reader.Lookups` for verified local package/provider/unit sources. Where a trusted validator is unavailable, drop that name rather than searching user PATH or guessing; category-only diagnoses remain valid. Missing or invalid reader prerequisites do not block a classifier-only correction. Wire these collaborators at construction, without enabling execution in the assessment-only CLI.
+- Give the reader only bounded, positively eligible foreground data after #20 filtering. Put combined PTY text into the reader's `stdout` slot and leave `stderr` empty; never duplicate bytes. If the completion path cannot attest that material is eligible, use the classifier and control status only; a bare `CommandResult.output` is not proof of provenance. Never pass secret, background, ambiguous or passthrough bytes. Pass only the validated untrusted diagnosis, not raw capture or reader free text, to the command model. Replay existing staged review (`staged=True`) for every correction, retaining clean-room re-derivation and re-review of edits. After an edit that reclassifies as read-only, preserve the current fail-closed behavior (`src/nl_shell/confirm.py:136`–137, 150–158); do not inherit approval. Test the positive diagnosis on the real admission seam plus secret/unknown-provenance exclusion; never make reader wiring or fixture authority stand in for source classification.
+
+## Alternatives considered
+
+Do not let the PTY and REPL both write history, and do not write an independent taint log. Reuse the one completed-turn boundary and the #18 writer. Reuse normal review instead of creating a new approval path.
+
+## Impact & compatibility
+
+Plain Bash sees the executed entries while the structured log alone carries provenance. Existing typed and one-shot approval rules remain in force. Human Check must review the new history and diagnostic disclosure boundaries.
+
+## Open questions
+
+Held in this run unless #18 and #20 are accepted predecessors or merged into the actual build/verification base. Verify the writer's completion seam and eligible foreground producer there before dispatch; neither exists on the current main. Keep the two tracker outcomes together in this revision, with no new bundles. Maintainer confirmation is needed for the proposed visible skip of an entry Bash cannot represent, or an approved rescope if every such source must be written.
+
+## STOP discipline
+
+Draft only until human Check sign-off.

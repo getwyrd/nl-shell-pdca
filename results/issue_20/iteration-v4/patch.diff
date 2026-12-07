@@ -1,0 +1,622 @@
+diff --git a/.oss-scanner/threat_model.md b/.oss-scanner/threat_model.md
+index 27944f7658d557286c0d05068699107ac88a8ad9..5d5932d85d89616e1d58043df43290bf4197490d 100644
+--- a/.oss-scanner/threat_model.md
++++ b/.oss-scanner/threat_model.md
+@@ -383,14 +383,15 @@ password stays private.
+     the confirm UI, including background output shown during a confirm;
+   - a confirmed non-privileged command gains root through a warm sudo cache without the
+     cached-credentials warning;
+-  - a sensitive location is read without a confirm, or secret output reaches the command
+-    model, the reader, the session log or history;
++  - a sensitive location is read without a confirm, or screen-only output from a sensitive
++    read or listed environment dumper reaches the command model, the reader, the session
++    log, history or `:context` (ADR-0025 source exclusion);
+   - output writes the clipboard;
+   - the command model or reader gets network access in the default config.
+ - **Medium:**
+   - the agent loop exceeds its step limit or skips a per-step confirm;
+-  - secrets from the environment or command output reach the state block, the session
+-    log or `:context` despite the filter;
++  - environment values outside ADR-0030's admission rule, or covered credentials in otherwise
++    eligible output, reach a model, the session log or `:context` despite the filter;
+   - a destructive command is classed as merely mutating;
+   - a read-only content reader runs unconfirmed on a device, FIFO, socket or missing path;
+   - the session doesn't enter degraded mode when its hooks were changed.
+diff --git a/docs/design/adr/0016-taint-model-v2.md b/docs/design/adr/0016-taint-model-v2.md
+index ddf7adbac8c2815bede74761b3758df1ef48d879..fe9d1d1ebe3c2da3e422f73de922542b528a70a4 100644
+--- a/docs/design/adr/0016-taint-model-v2.md
++++ b/docs/design/adr/0016-taint-model-v2.md
+@@ -43,7 +43,7 @@ user's own screen and in the local model's context.
+ | man pages under `/usr/share/man` owned by a dpkg package; `--help` of dpkg-owned binaries (harvested in the reference VM, #23); the vendored tldr snapshot (#80) | local-reference |
+ | retrieved history examples (only turns recorded as untainted, point 4) | local-reference |
+ | stdout, stderr, file contents, file names, `ls` output, anything from the network | untrusted |
+-| environment variables, except a fixed list nl-shell itself sets or the shell defines (`HOME`, `USER`, `SHELL`, `LANG`, `TERM`, `PWD`) | untrusted |
++| environment-derived values admitted by ADR-0030 (only validated `LANG` and `TERM`) | untrusted |
+ | quarantined-reader output (ADR-0017) | untrusted |
+ | answers of `?` (ask mode) that read untrusted text | untrusted |
+ | output of a command that read a sensitive location, and of the environment dumpers, as listed in the target's `sensitive.toml` (ADR-0025) | secret: shown on screen only; never sent to the command model or the reader, never logged, never retrieved |
+diff --git a/docs/design/adr/0030-secret-filtering.md b/docs/design/adr/0030-secret-filtering.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..eebefbe94a721a065f6ac5a953d3a37d7c3a3deb
+--- /dev/null
++++ b/docs/design/adr/0030-secret-filtering.md
+@@ -0,0 +1,97 @@
++---
++created: 06.12.2026 23:45
++type: adr
++status: Proposed
++tags:
++  - adr
++---
++# 0030. Filter secrets before captured state enters context
++
++## Context
++
++Provenance is not permission to disclose. ADR-0016 labels context by who could have
++written it. ADR-0025 separately excludes output from sensitive-location reads and
++listed environment dumpers at the source. That output stays on screen and never
++enters either model, replay, the session log, or retrieved history. Content filtering
++is a second layer for otherwise eligible state, not a way to admit screen-only output.
++Issue #20 defines this backstop before #11 connects foreground capture.
++
++## Decision
++
++**Environment.** Admit only the exact names `LANG` and `TERM`. Validate the whole,
++unmodified value. It must contain 1–64 ASCII characters, starting with an
++alphanumeric and continuing with alphanumerics or `.`, `_`, `+`, `-`, and (for
++`LANG` only) `@`. Omit malformed, empty and oversized values and all other names,
++including raw `HOME`, `USER`, `SHELL`, `PWD` and `LC_*`. Admitted environment
++values are `untrusted`. The separately sourced cwd and its labeling rule do not
++change. #11 must enforce this admission at the producer and test allowed, denied,
++and boundary values. Replay and log context may use only admitted state.
++
++**Captured foreground stdout and stderr.** Before disclosure, drop secret,
++unlabelled and unknown-labelled items, and items above 64 Ki code points. Do not
++truncate to achieve eligibility. For eligible state, recognize the following after
++removing well-formed 7-bit SGR sequences, including color inside a key. Names are
++matched case-insensitively in ASCII.
++
++- Fields named `PASSWORD`, `PASSWD`, `TOKEN`, `ACCESS_TOKEN`, `API_TOKEN`,
++  `API_KEY`, `SECRET`, `CLIENT_SECRET`, or `AWS_SECRET_ACCESS_KEY`, and ASCII
++  alphanumeric/underscore prefixes ending in `_TOKEN`, `_PASSWORD`, `_SECRET`,
++  or `_API_KEY`. Recognize both `:` and `=`, including quoted spellings. Recognize
++  long options for these names with at least one leading hyphen, including hyphenated
++  equivalents and equals, colon or space separation.
++- `X-API-Key`, `Authorization`, and `Proxy-Authorization` headers, and standalone
++  `Bearer` with a value. Cover Basic and Bearer authorization values. A recognized
++  authorization header with any other scheme makes its entire item ineligible.
++- PEM private-key and PGP private-key-block fences, including incomplete, nested,
++  mismatched, and orphaned fences.
++
++For an unambiguous standalone field, replace the whole value with `<redacted>`
++and retain other benign lines. Use a single separator. A bare value may contain
++only ASCII alphanumerics or `._~+/@%-` and must be on the item's last nonblank line.
++A quoted value must have matching quotes without escapes or newlines. Allow only
++spaces or tabs after the value on its line. For Basic and Bearer authorization and
++standalone Bearer, redact the scheme and its one payload together. Allow base64
++padding on that payload. Replace a complete, unambiguous private-key block in full.
++
++Recognition does not require successful parsing. Quotes, brackets, extra option
++hyphens and attached punctuation do not conceal recognizable indicators. Omit
++the entire item for credential options, ambiguous fields or fences, and recognized
++items made ambiguous by other controls. Examples include multiword bare values,
++apparent block scalars or continuations, malformed separators, overlapping or
++multiple independent indicators on the same line, and trailing content of
++uncertain ownership. Never preserve a fragment by guessing where a value ends.
++Items with no recognized indicator keep their existing behavior.
++
++**Sinks.** Select and scrub before copying state to the command model or retaining
++it for exact `:context` replay. Select the clean-room subset from those disclosed
++items. Neither redaction nor omission promotes any item's provenance. This change
++enforces the shared REPL boundary, not the capture plumbing. #11 must apply
++the same policy to captured text before the quarantined reader or command model
++sees it, with source exclusion and recognition before truncation can hide a marker
++or cut off a value boundary. #18 must apply this policy to captured context before
++JSONL persistence and test ADR-0020's `0700` directories and `0600` files. Draft
++session-log v1 independently forbids recording forwarded keystrokes.
++
++## Consequences
++
++Omission can lose a diagnostic when its boundary is uncertain. Redacting only
++an apparent first token is not safe, and an environment denylist cannot cover
++unknown names. This is format coverage, not general secret detection. It does
++not decode other terminal controls or promise to catch encoded or unlabelled
++secrets, unlisted names, short options such as `-p`, or arbitrary lookalike or
++Unicode spellings. Leaks of covered forms are defects, not accepted residual risk.
++
++An ordinary path is not a content-redaction indicator. Keep paths in eligible
++diagnostics, including home-directory and username components, so users can
++identify what failed. Paths may remain in disclosed state, replay, and future
++log context and its derivatives. A path in a covered credential value is
++redacted or omitted like any other value. ADR-0025 source exclusion still applies.
++
++The backstop does not scrub intentionally submitted requests, user-entered
++commands or edits, or user-authored history. A secret pasted into a model-bound
++request can appear in the model input and exact replay. A raw typed command is
++not itself a model request, but draft session-log v1's `input.text` and `final`
++can carry user-entered secrets. For #18 the policy applies to captured context,
++not these user-authored fields. For #30, log-derived eval/classifier material
++is not the shipped training set. Neither ordinary paths nor fields outside this
++policy should be assumed scrubbed, and a record is not necessarily safe to export.
+diff --git a/docs/design/adr/README.md b/docs/design/adr/README.md
+index 9ef880b0bb652902b264188ac8ead8f3279010e6..3e31586cc596d692bbfe98408bd1936cb01d9842 100644
+--- a/docs/design/adr/README.md
++++ b/docs/design/adr/README.md
+@@ -89,3 +89,4 @@ frontmatter, and both sides of every supersession agree. Run
+ | [0027](0027-proposal-and-spec-process.md) | Proposal and specification process, lifecycle, and immutability | Proposed |
+ | [0028](0028-supersession.md) | How a frozen document is superseded | Proposed |
+ | [0029](0029-bashwalker-for-the-gates-walk.md) | The policy gate's bash walk comes from the bashwalker package, pinned exactly | Proposed |
++| [0030](0030-secret-filtering.md) | Filter secrets before captured state enters context | Proposed |
+diff --git a/src/nl_shell/repl.py b/src/nl_shell/repl.py
+index a97fe59a6bfbd6ffd2fa7767ea2c7ca3bafa0c62..d9a05ee819703f7fc108cd9729658a1e5bcd3a61 100644
+--- a/src/nl_shell/repl.py
++++ b/src/nl_shell/repl.py
+@@ -330,12 +330,17 @@ class Repl:
+     def _propose(self, request: str, *, staged: bool = False) -> str:
+         if self._backend is None or self._prompts is None:
+             return NO_BACKEND
+-        from nl_shell import prompts
++        from nl_shell import prompts, secret_filter
+         from nl_shell.backend import BackendError
+ 
+-        # Allow only canonical displayable labels. This also drops unknown, unlabelled
+-        # and noncanonical secret labels before either model input is rendered.
+-        items = tuple(item for item in self._state_items() if item.label in PROMPT_LABELS)
++        # Provenance and disclosure are separate. Only disclosed copies can enter
++        # the request, its replay, or the clean-room subset below.
++        items = []
++        for item in self._state_items():
++            if item.label in PROMPT_LABELS:
++                disclosed = secret_filter.disclose(item.text)
++                if disclosed is not None:
++                    items.append(StateItem(item.label, disclosed))
+         while True:
+             untrusted = tuple(i for i, item in enumerate(items, 1) if item.label == "untrusted")
+             state = json.dumps([{"label": item.label, "text": item.text} for item in items])
+@@ -356,7 +361,7 @@ class Repl:
+                     return REJECTED
+                 if decision.assessment.verdict.cls == "privileged":
+                     # The next request cannot enter this branch: no untrusted items remain.
+-                    items = tuple(item for item in items if item.label in CLEAN_LABELS)
++                    items = [item for item in items if item.label in CLEAN_LABELS]
+                     continue
+             return self._review(decision, candidate=candidate, staged=staged, untrusted=untrusted)
+ 
+diff --git a/src/nl_shell/secret_filter.py b/src/nl_shell/secret_filter.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..4c69485cfbff73991f646f670432e06940c24846
+--- /dev/null
++++ b/src/nl_shell/secret_filter.py
+@@ -0,0 +1,155 @@
++"""Disclosure backstop for eligible captured state (Proposed ADR-0030)."""
++
++import re
++import unicodedata
++from collections.abc import Iterator
++
++_MAX_CODE_POINTS = 64 * 1024
++_ASCII = re.ASCII | re.IGNORECASE
++_SGR = re.compile(r"\x1b\[[0-9;:]*m")
++
++
++# Recognition is deliberately broader than the grammar that permits a replacement.
++# Finding a marker in an argv trace, a quoted assignment, or a malformed field is
++# enough to withhold the item if we can't account for the entire value.
++def _key(sep: str, prefix: str) -> str:
++    return (
++        rf"(?:AWS{sep}SECRET{sep}ACCESS{sep}KEY|ACCESS{sep}TOKEN|API{sep}TOKEN|"
++        rf"API{sep}KEY|CLIENT{sep}SECRET|PASSWORD|PASSWD|TOKEN|SECRET|"
++        rf"{prefix}{sep}(?:TOKEN|PASSWORD|SECRET|API{sep}KEY))"
++    )
++
++
++_AUTH = r"(?:PROXY-)?AUTHORIZATION"
++_FIELDS = rf"(?:{_key('_', '[A-Z0-9_]+')}|X-API-KEY|{_AUTH})"
++_NAMES = re.compile(rf"(?<!\w)(?:{_FIELDS}|BEARER)(?!\w)", _ASCII)
++_OPTIONS = re.compile(rf"(?<![\w-])-+{_key('[-_]', '[A-Z0-9_-]+')}(?!\w)", _ASCII)
++# Punctuation, quotes and Unicode whitespace between a key and separator still
++# establish a hint. Only the strict grammar below can authorize a replacement.
++_SEPARATOR_HINT = re.compile(r"[^\w:=]*[:=]")
++_BEARER_HINT = re.compile(r"""(?:\s+\S|[=:'"\[({<,;)\]}>!?.])""")
++_FIELD = re.compile(
++    rf"""(?P<prefix>[ \t]*(?P<quote>['"]?)(?P<key>{_FIELDS})(?P=quote)"""
++    r"(?P<separator>[ \t]*[:=][ \t]*))(?P<value>.*)",
++    _ASCII,
++)
++_STANDALONE = re.compile(r"(?P<indent>[ \t]*)BEARER[ \t]+(?P<payload>.*)", _ASCII)
++_AUTH_KEY = re.compile(_AUTH, _ASCII)
++_BARE = r"[A-Za-z0-9._~+/@%\-]+"
++_VALUE = re.compile(_BARE)
++_AUTH_VALUE = re.compile(rf"(?:BASIC|BEARER)[ \t]+{_BARE}={{0,2}}", _ASCII)
++_PAYLOAD = re.compile(rf"{_BARE}={{0,2}}")
++_QUOTED = re.compile(r"""(['"])(?:(?!\1)[^\\])*\1""")
++_FENCE_START = re.compile(r"(?<!-)-{2,}(?u:\s*)(?:BEGIN|END)\b", _ASCII)
++_FENCE_KEY = re.compile(r"\bPRIVATE\s+KEY\b", re.IGNORECASE)
++_FENCE = re.compile(
++    r"-----(BEGIN|END) (PGP PRIVATE KEY BLOCK|(?:(?!PGP )[A-Z0-9]+ )*PRIVATE KEY)-----[ \t]*",
++    _ASCII,
++)
++_REDACTED = "<redacted>"
++
++
++def _markers(line: str) -> Iterator[int]:
++    for match in _NAMES.finditer(line):
++        name = match[0].upper()
++        hint = _BEARER_HINT if name == "BEARER" else _SEPARATOR_HINT
++        if hint.match(line, match.end()):
++            yield match.start()
++
++
++def _disclose_line(line: str, *, last: bool, following: str) -> str | None:
++    if _OPTIONS.search(line):
++        return None
++
++    markers = tuple(_markers(line))
++    if not markers:
++        return line
++
++    stripped = line.rstrip(" \t")
++    trailing = line[len(stripped):]
++    field = _FIELD.fullmatch(stripped)
++    if field is None:
++        bearer = _STANDALONE.fullmatch(stripped)
++        if bearer and last and len(markers) == 1 and _PAYLOAD.fullmatch(bearer["payload"]):
++            return bearer["indent"] + _REDACTED + trailing
++        return None
++
++    value = field["value"]
++    quoted = _QUOTED.fullmatch(value) is not None
++    auth = _AUTH_KEY.fullmatch(field["key"]) is not None
++    if auth:
++        if ":" not in field["separator"]:
++            return None
++        payload = value[1:-1] if quoted else value
++        if not _AUTH_VALUE.fullmatch(payload):
++            return None
++        # The scheme in a validated Authorization value is part of that field,
++        # not a second standalone Bearer indicator.
++        if payload.upper().startswith("BEARER"):
++            scheme = field.start("value") + int(quoted)
++            markers = tuple(pos for pos in markers if pos != scheme)
++    elif not quoted and not _VALUE.fullmatch(value):
++        return None
++
++    if markers != (field.start("key"),) or (not quoted and not last):
++        return None
++    if quoted:
++        indent = len(line) - len(line.lstrip(" \t"))
++        next_indent = len(following) - len(following.lstrip(" \t"))
++        if next_indent > indent:
++            return None  # Possible continuation of what looked like a quoted value.
++    return field["prefix"] + _REDACTED + trailing
++
++
++def disclose(text: str) -> str | None:
++    """Return fully disclosed text, or None when the whole item is ineligible."""
++    if len(text) > _MAX_CODE_POINTS:
++        return None
++
++    normalized = _SGR.sub("", text)
++    lines = normalized.split("\n")
++    result = []
++    opened = None
++    following = ""
++    following_lines = []
++    for line in reversed(lines):
++        following_lines.append(following)
++        if line.strip(" \t\r"):
++            following = line
++
++    changed = False
++    for index, (line, following) in enumerate(zip(lines, reversed(following_lines))):
++        # Preserve CRLF in retained lines without treating CR elsewhere as whitespace.
++        cr = "\r" if index < len(lines) - 1 and line.endswith("\r") else ""
++        line = line.removesuffix(cr) if cr else line
++        fence = _FENCE_START.search(line)
++        if fence and _FENCE_KEY.search(line, fence.end()):
++            exact = _FENCE.fullmatch(line)
++            if exact is None:
++                return None
++            direction, kind = (part.upper() for part in exact.groups())
++            if direction == "BEGIN" and opened is None:
++                opened = kind
++            elif direction == "END" and opened == kind:
++                opened = None
++                result.append(_REDACTED + cr)
++                changed = True
++            else:
++                return None
++        elif opened is None:
++            clean = _disclose_line(line, last=not following, following=following)
++            if clean is None:
++                return None
++            changed |= clean != line
++            result.append(clean + cr)
++
++    if opened is not None:
++        return None
++    if not changed:
++        return text  # In particular, leave SGR alone on otherwise benign items.
++    if any(
++        c not in "\t\n" and unicodedata.category(c) in {"Cc", "Cf", "Zl", "Zp"}
++        for c in normalized.replace("\r\n", "\n")
++    ):
++        return None
++    return "\n".join(result)
+diff --git a/tests/test_secret_filter.py b/tests/test_secret_filter.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..bbe61cd6ac99877607546537a599ff7485eec128
+--- /dev/null
++++ b/tests/test_secret_filter.py
+@@ -0,0 +1,271 @@
++"""Issue #20. Check disclosure in backend requests and real :context replay."""
++
++import io
++import json
++from types import SimpleNamespace
++
++import pytest
++
++from nl_shell import confirm, gate, prompts, render
++from nl_shell.backend import RecordingStub
++from nl_shell.reader import StateItem
++from nl_shell.repl import Repl
++
++NO_PROPOSAL = '{"kind": "clarify", "reason": "missing-information"}'
++PATH = "/home/fixture-user/work/report.txt"
++CONTROL = StateItem("local-reference", f"could not open {PATH}")
++
++
++def key_fence(direction, kind):
++    """Build a real fence for synthetic text, never an actual key."""
++    return f"-----{direction} {kind}-----"
++
++
++PGP_BEGIN = key_fence("BEGIN", "PGP PRIVATE KEY BLOCK")
++PGP_END = key_fence("END", "PGP PRIVATE KEY BLOCK")
++PEM_BEGIN = key_fence("BEGIN", "PRIVATE KEY")
++PEM_END = key_fence("END", "PRIVATE KEY")
++OPENSSH_BEGIN = key_fence("BEGIN", "OPENSSH PRIVATE KEY")
++OPENSSH_END = key_fence("END", "OPENSSH PRIVATE KEY")
++RSA_BEGIN = key_fence("BEGIN", "RSA PRIVATE KEY")
++EC_END = key_fence("END", "EC PRIVATE KEY")
++
++
++def run_turn(monkeypatch, items, *, responses=(NO_PROPOSAL,), **collaborators):
++    stub = RecordingStub(responses)
++    out = io.StringIO()
++    turns = iter(("@explain this diagnostic", ":context", ":exit"))
++    replay_at = None
++
++    def read(prompt):
++        nonlocal replay_at
++        assert prompt == "nl> "
++        line = next(turns)
++        if line == ":context":
++            replay_at = out.tell()
++        return line
++
++    loaded = prompts.Prompts("fixture", (), "State={state}\nRequest={request}", ())
++    repl = Repl(read, out, backend=stub, prompts=loaded, **collaborators)
++    monkeypatch.setattr(repl, "_state_items", lambda: items)
++    assert repl.run() == 0
++    assert replay_at is not None
++    return stub.inputs, out.getvalue()[replay_at:]
++
++
++def assert_state(messages, *items):
++    state, request = messages[-1].content.removeprefix("State=").split("\nRequest=", 1)
++    assert json.loads(state) == [{"label": i.label, "text": i.text} for i in items]
++    assert request == "explain this diagnostic"
++
++
++def assert_absent(canaries, **sinks):
++    leaks = {
++        sink: [canary for canary in canaries if any(canary in text for text in texts)]
++        for sink, texts in sinks.items()
++    }
++    assert not any(leaks.values()), leaks
++
++
++def assert_replay(replay, messages):
++    assert replay == render.escape(prompts.render_input(messages)) + "\n"
++
++
++@pytest.mark.parametrize(
++    ("source", "expected", "canaries"),
++    [
++        ("PaSsWoRd=canary_exact", "PaSsWoRd=<redacted>", ("canary_exact",)),
++        ("DB_PASSWORD: canary_prefix", "DB_PASSWORD: <redacted>", ("canary_prefix",)),
++        ("CI_TOKEN=canary_ci", "CI_TOKEN=<redacted>", ("canary_ci",)),
++        ("TEAM_SECRET=canary_team", "TEAM_SECRET=<redacted>", ("canary_team",)),
++        ("EDGE_API_KEY=canary_edge", "EDGE_API_KEY=<redacted>", ("canary_edge",)),
++        (
++            "AWS_SECRET_ACCESS_KEY = canary_aws",
++            "AWS_SECRET_ACCESS_KEY = <redacted>",
++            ("canary_aws",),
++        ),
++        (
++            '"Api_Key": "canary_quoted_left canary_quoted_right"\nkept-after',
++            '"Api_Key": <redacted>\nkept-after',
++            ("canary_quoted_left", "canary_quoted_right"),
++        ),
++        (
++            "CLIENT_SECRET=/home/fixture-value/private.txt\t  ",
++            "CLIENT_SECRET=<redacted>\t  ",
++            ("/home/fixture-value/private.txt",),
++        ),
++        (
++            "AuthoriZation: Basic canary_basic==",
++            "AuthoriZation: <redacted>",
++            ("canary_basic",),
++        ),
++        (
++            "Authorization: Bearer canary_header",
++            "Authorization: <redacted>",
++            ("canary_header",),
++        ),
++        (
++            "Proxy-Authorization: Basic canary_proxy_basic=",
++            "Proxy-Authorization: <redacted>",
++            ("canary_proxy_basic",),
++        ),
++        (
++            "Proxy-Authorization:\tBearer canary_proxy_bearer==",
++            "Proxy-Authorization:\t<redacted>",
++            ("canary_proxy_bearer",),
++        ),
++        ("Bearer canary_standalone=", "<redacted>", ("canary_standalone",)),
++        ("X-API-Key: canary_x", "X-API-Key: <redacted>", ("canary_x",)),
++        ("PASS\x1b[31mWD\x1b[m=canary_sgr", "PASSWD=<redacted>", ("canary_sgr",)),
++        (
++            f"{OPENSSH_BEGIN}\ncanary_pem\n"
++            f"{OPENSSH_END}\nkept-after",
++            "<redacted>\nkept-after",
++            ("canary_pem", "BEGIN OPENSSH", "END OPENSSH"),
++        ),
++        (
++            f"{PGP_BEGIN}\ncanary_pgp_meta\ncanary_pgp_body\n"
++            f"{PGP_END}\nkept-after",
++            "<redacted>\nkept-after",
++            ("canary_pgp_meta", "canary_pgp_body", "BEGIN PGP", "END PGP"),
++        ),
++    ],
++)
++def test_retains_only_safe_text(monkeypatch, source, expected, canaries):
++    items = (CONTROL, StateItem("untrusted", "kept-before\n" + source))
++    (messages,), replay = run_turn(monkeypatch, items)
++    assert_absent(canaries, backend=[m.content for m in messages], replay=[replay])
++    assert_state(messages, CONTROL, StateItem("untrusted", "kept-before\n" + expected))
++    assert_replay(replay, messages)
++
++
++@pytest.mark.parametrize(
++    ("source", "canaries"),
++    [
++        ('"TOKEN=canary_assignment"', ("canary_assignment",)),
++        ('"TOKEN=canary_wrapped_assignment"', ("canary_wrapped_assignment",)),
++        ("Bearer, canary_bearer_punct", ("canary_bearer_punct",)),
++        ("Bearer<canary_bearer_bracket>", ("canary_bearer_bracket",)),
++        ("argv=['--api-key=canary_argv']", ("canary_argv",)),
++        ("outer[{---client-secret:canary_nested}]", ("canary_nested",)),
++        ("--ACCESS_TOKEN canary_space", ("canary_space",)),
++        ("---api-key:canary_colon", ("canary_colon",)),
++        ("--password=canary_equals", ("canary_equals",)),
++        ("Authorization: Digest canary_digest", ("canary_digest",)),
++        ("Proxy-Authorization: Custom canary_custom", ("canary_custom",)),
++        (
++            "Authorization: Basic canary_auth_left canary_auth_right",
++            ("canary_auth_left", "canary_auth_right"),
++        ),
++        (
++            "Bearer canary_bearer_left canary_bearer_right",
++            ("canary_bearer_left", "canary_bearer_right"),
++        ),
++        (f"{PEM_BEGIN}\ncanary_short_pem", ("canary_short_pem",)),
++        (f"{PGP_BEGIN}\ncanary_short_pgp", ("canary_short_pgp",)),
++        (
++            "\u00a0".join((PGP_BEGIN[:5], PGP_BEGIN[5:])) + "\ncanary_spaced_fence",
++            ("canary_spaced_fence",),
++        ),
++        (f"canary_orphan_pem\n{PEM_END}", ("canary_orphan_pem",)),
++        (f"canary_orphan_pgp\n{PGP_END}", ("canary_orphan_pgp",)),
++        (
++            f"{RSA_BEGIN}\ncanary_pem_wrong_end\n"
++            f"{EC_END}",
++            ("canary_pem_wrong_end",),
++        ),
++        (
++            f"{PGP_BEGIN}\ncanary_outer\n"
++            f"{PGP_BEGIN}\ncanary_inner\n"
++            f"{PGP_END}\n{PGP_END}",
++            ("canary_outer", "canary_inner"),
++        ),
++        (
++            "TOKEN=canary_word_first canary_word_second",
++            ("canary_word_first", "canary_word_second"),
++        ),
++        ("TOKEN==canary_double", ("canary_double",)),
++        ("'PASSWORD' [:]= canary_separator", ("canary_separator",)),
++        ("[info] !API_TOKEN=canary_attached,", ("canary_attached",)),
++        ("PASSWORD=canary_punctuated;", ("canary_punctuated",)),
++        ("TOKEN\u00a0=\u00a0canary_nbsp", ("canary_nbsp",)),
++        ("Bearer\u2003canary_em_space", ("canary_em_space",)),
++        ("TOKEN=canary_first API_KEY=canary_second", ("canary_first", "canary_second")),
++        (
++            'TOKEN="canary_overlap API_KEY=canary_embedded"',
++            ("canary_overlap", "canary_embedded"),
++        ),
++        ("TOKEN: |\n  canary_scalar", ("canary_scalar",)),
++        (
++            'TOKEN="canary_quoted_cont"\n  canary_continuation',
++            ("canary_quoted_cont", "canary_continuation"),
++        ),
++        ("PASSWORD=canary_nonfinal\nundelimited-tail", ("canary_nonfinal",)),
++        ("TOKEN=canary_control\x07", ("canary_control",)),
++    ],
++)
++def test_omits_recognized_ambiguous_item(monkeypatch, source, canaries):
++    canary = "otherwise-benign-on-omitted-item"
++    items = (CONTROL, StateItem("untrusted", canary + "\n" + source))
++    (messages,), replay = run_turn(monkeypatch, items)
++    assert_absent((*canaries, canary), backend=[m.content for m in messages], replay=[replay])
++    assert_state(messages, CONTROL)
++    assert_replay(replay, messages)
++
++
++def test_label_and_code_point_admission(monkeypatch):
++    at_limit = StateItem("trusted", "é" * (64 * 1024))
++    omitted = (
++        StateItem("untrusted", at_limit.text + "oversized-canary"),
++        StateItem("secret", "screen-only-canary"),
++        StateItem("SECRET", "noncanonical-secret-canary"),
++        StateItem("unknown", "unknown-label-canary"),
++        StateItem("", "unlabelled-canary"),
++    )
++    (messages,), replay = run_turn(monkeypatch, (CONTROL, *omitted, at_limit))
++    assert_state(messages, CONTROL, at_limit)
++    assert_replay(replay, messages)
++
++
++def test_clean_room_uses_disclosed_items_and_replays_latest_request(monkeypatch):
++    snapshot = object()
++    session = SimpleNamespace(snapshot=snapshot, degraded=False)
++    assessments = []
++
++    def authorize(source, *, origin, session, snapshot):
++        assert snapshot is session.snapshot
++        assessments.append((source, origin))
++        return SimpleNamespace(
++            assessment=confirm.Assessment(gate.Result("privileged", (), False)),
++            terminal=None,
++        )
++
++    candidate = json.dumps(
++        {"kind": "command", "command": "sudo echo fixture", "risk": "privileged"}
++    )
++    trusted = StateItem("trusted", "trusted-diagnostic\nAPI_KEY=<redacted>")
++    untrusted = StateItem("untrusted", "untrusted-retry-control")
++    inputs, replay = run_turn(
++        monkeypatch,
++        (
++            CONTROL,
++            StateItem("trusted", "trusted-diagnostic\nAPI_KEY=canary_retry_secret"),
++            untrusted,
++            StateItem("secret", "retry-screen-only"),
++        ),
++        responses=(candidate, NO_PROPOSAL),
++        session=session,
++        authority=authorize,
++    )
++    first, retry = inputs
++    assert assessments == [("sudo echo fixture", "proposal")]
++    assert_absent(
++        ("canary_retry_secret", "retry-screen-only"),
++        first=[m.content for m in first],
++        retry=[m.content for m in retry],
++        replay=[replay],
++    )
++    assert_absent(("untrusted-retry-control",), retry=[m.content for m in retry], replay=[replay])
++    assert_state(first, CONTROL, trusted, untrusted)
++    assert_state(retry, CONTROL, trusted)
++    assert_replay(replay, retry)

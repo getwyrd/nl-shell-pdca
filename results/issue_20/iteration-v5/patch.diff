@@ -1,0 +1,709 @@
+diff --git a/.oss-scanner/threat_model.md b/.oss-scanner/threat_model.md
+index 27944f7..18af031 100644
+--- a/.oss-scanner/threat_model.md
++++ b/.oss-scanner/threat_model.md
+@@ -389,8 +389,10 @@ password stays private.
+   - the command model or reader gets network access in the default config.
+ - **Medium:**
+   - the agent loop exceeds its step limit or skips a per-step confirm;
+-  - secrets from the environment or command output reach the state block, the session
+-    log or `:context` despite the filter;
++  - excluded environment values or covered credentials in otherwise eligible foreground
++    output reach the command model, reader, session log or `:context` despite the
++    admission and content rules (ADR-0030). This does not downgrade a failure of
++    ADR-0025 screen-only source exclusion, which remains High above;
+   - a destructive command is classed as merely mutating;
+   - a read-only content reader runs unconfirmed on a device, FIFO, socket or missing path;
+   - the session doesn't enter degraded mode when its hooks were changed.
+diff --git a/docs/design/adr/0016-taint-model-v2.md b/docs/design/adr/0016-taint-model-v2.md
+index ddf7adb..ca1ad5c 100644
+--- a/docs/design/adr/0016-taint-model-v2.md
++++ b/docs/design/adr/0016-taint-model-v2.md
+@@ -43,7 +43,7 @@ user's own screen and in the local model's context.
+ | man pages under `/usr/share/man` owned by a dpkg package; `--help` of dpkg-owned binaries (harvested in the reference VM, #23); the vendored tldr snapshot (#80) | local-reference |
+ | retrieved history examples (only turns recorded as untainted, point 4) | local-reference |
+ | stdout, stderr, file contents, file names, `ls` output, anything from the network | untrusted |
+-| environment variables, except a fixed list nl-shell itself sets or the shell defines (`HOME`, `USER`, `SHELL`, `LANG`, `TERM`, `PWD`) | untrusted |
++| environment variables admitted by ADR-0030 (validated `LANG` and `TERM` only) | untrusted |
+ | quarantined-reader output (ADR-0017) | untrusted |
+ | answers of `?` (ask mode) that read untrusted text | untrusted |
+ | output of a command that read a sensitive location, and of the environment dumpers, as listed in the target's `sensitive.toml` (ADR-0025) | secret: shown on screen only; never sent to the command model or the reader, never logged, never retrieved |
+diff --git a/docs/design/adr/README.md b/docs/design/adr/README.md
+index 9ef880b..e722089 100644
+--- a/docs/design/adr/README.md
++++ b/docs/design/adr/README.md
+@@ -89,3 +89,4 @@ frontmatter, and both sides of every supersession agree. Run
+ | [0027](0027-proposal-and-spec-process.md) | Proposal and specification process, lifecycle, and immutability | Proposed |
+ | [0028](0028-supersession.md) | How a frozen document is superseded | Proposed |
+ | [0029](0029-bashwalker-for-the-gates-walk.md) | The policy gate's bash walk comes from the bashwalker package, pinned exactly | Proposed |
++| [0030](0030-secret-filtering.md) | Filter secrets before captured state enters model context | Proposed |
+diff --git a/src/nl_shell/repl.py b/src/nl_shell/repl.py
+index a97fe59..7fe33e8 100644
+--- a/src/nl_shell/repl.py
++++ b/src/nl_shell/repl.py
+@@ -9,7 +9,7 @@ from collections.abc import Callable, Sequence
+ from dataclasses import dataclass, replace
+ from typing import TYPE_CHECKING, Protocol, TextIO
+ 
+-from nl_shell import confirm, gate, input_modes, proposal, render
++from nl_shell import confirm, gate, input_modes, proposal, render, secret_filter
+ from nl_shell.gate.parse import RANK
+ from nl_shell.input_modes import Mode, StatusLine
+ from nl_shell.reader import StateItem
+@@ -333,9 +333,13 @@ class Repl:
+         from nl_shell import prompts
+         from nl_shell.backend import BackendError
+ 
+-        # Allow only canonical displayable labels. This also drops unknown, unlabelled
+-        # and noncanonical secret labels before either model input is rendered.
+-        items = tuple(item for item in self._state_items() if item.label in PROMPT_LABELS)
++        # Decide disclosure once, before serialization, replay, or clean-room selection.
++        items = tuple(
++            replace(item, text=text)
++            for item in self._state_items()
++            if item.label in PROMPT_LABELS
++            if (text := secret_filter.disclose(item.text)) is not None
++        )
+         while True:
+             untrusted = tuple(i for i, item in enumerate(items, 1) if item.label == "untrusted")
+             state = json.dumps([{"label": item.label, "text": item.text} for item in items])
+diff --git a/docs/design/adr/0030-secret-filtering.md b/docs/design/adr/0030-secret-filtering.md
+new file mode 100644
+index 0000000..fe6eb46
+--- /dev/null
++++ b/docs/design/adr/0030-secret-filtering.md
+@@ -0,0 +1,99 @@
++---
++created: 07.12.2026 00:10
++type: adr
++status: Proposed
++tags:
++  - adr
++---
++# 0030. Filter secrets before captured state enters model context
++
++## Context
++
++Provenance is not permission to disclose. Under ADR-0016, a label describes who could
++have written the item. ADR-0025 separately excludes output from sensitive-location
++reads and listed environment dumpers at the source. It is screen-only, with no copy
++in model input, replay, the session log or history. Issue #20 specifies a second layer
++for otherwise eligible foreground stdout and stderr, and admission for environment
++values. The REPL currently produces only the last exit status as captured state.
++
++## Decision
++
++**Environment.** Admit only the exact names `LANG` and `TERM`. Validate the entire
++unmodified value. It must be 1–64 ASCII characters, starting with an alphanumeric.
++Subsequent characters may be alphanumerics, `.`, `_`, `+`, or `-`, and `@` is
++allowed only for `LANG`. Omit malformed, empty and over-limit values and all other
++names, including raw `HOME`, `USER`, `SHELL`, `PWD` and `LC_*`. Admitted environment
++values are `untrusted`. The separately sourced cwd and its labeling rule do not
++change. Replay and log context may use only admitted environment state.
++
++**Captured foreground output.** Reject secret or unknown provenance and anything
++over 64 Ki code points per item without truncating it into eligibility. For eligible
++items, recognize these indicators using ASCII case-insensitive spelling:
++
++- Exact keys `PASSWORD`, `PASSWD`, `TOKEN`, `ACCESS_TOKEN`, `API_TOKEN`, `API_KEY`,
++  `SECRET`, `CLIENT_SECRET` and `AWS_SECRET_ACCESS_KEY`, and the suffixes
++  `_TOKEN`, `_PASSWORD`, `_SECRET` and `_API_KEY` with an ASCII alphanumeric or
++  underscore prefix. Recognize `:` and `=` fields, including quoted keys.
++- Credential options with one or more leading hyphens, including hyphenated key
++  equivalents and equals, colon or space separators. Omit the whole item rather
++  than trying to interpret bracketed, nested or quoted argv traces.
++- `X-API-Key`, `Authorization`, and `Proxy-Authorization` fields, and standalone
++  `Bearer` followed by a value. Treat Basic/Bearer and their single payload as
++  one value, allowing base64 padding. In authorization headers, omit the item
++  for any other scheme.
++- PEM private key and PGP private key block fences. Replace the whole block when the
++  fences match unambiguously. Omit the item for incomplete, nested, mismatched,
++  malformed or orphaned fences.
++
++For a standalone field with a single separator, replace the full value with
++`<redacted>`, keeping the item's label and adjacent benign lines. A bare value must
++be on the last nonblank line, consist of ASCII alphanumerics or `._~+/@%-` (plus
++optional padding for auth payloads), and may have trailing spaces or tabs. A quoted
++value requires matching quotes, no escapes or newlines, and only spaces or tabs
++after the closing quote. A marker still counts when it cannot be parsed. Omit the
++entire item for ambiguous separators, multiword bare values, possible block scalars
++or continuations, overlapping or multiple independent markers on a line, or trailing
++content that could belong to a credential. Never retain a fragment.
++
++Recognize after removing well-formed 7-bit SGR colors, even inside a key. Other
++controls can make a recognized item ambiguous. Omit those items, including when a
++CSI sequence borders or interrupts a recognizable spelling. This is not general
++terminal-control decoding, and it does not cover encoded or unlabelled secrets,
++arbitrary lookalikes, unlisted key/header names, or short aliases such as `-p`. A
++benign item without a recognized indicator is unchanged.
++
++**Paths.** An ordinary path alone is not a content-redaction indicator. Keep paths
++in eligible diagnostics, including home-directory and username components, because
++they can identify what failed. They may therefore remain in model state, replay,
++future log context and its derivatives. A path inside a covered credential value
++is still subject to the whole-value rule. None of this relaxes ADR-0025 source
++exclusion for sensitive-location reads or listed environment dumpers.
++
++**User-authored text.** This backstop does not scrub intentionally submitted requests,
++user-entered commands or edits, or user-authored history. A secret pasted into a
++model-bound request may appear in model input and exact `:context` replay. A raw
++typed command is not itself a model request, but draft session-log v1's raw
++`input.text` and `final` fields can carry user-entered secrets. The #20 policy
++applies to captured context, not those fields. This is a residual risk, not a
++guarantee that records are safe to export or use for #30. The session-log exclusion
++of forwarded keystrokes and its private file modes still apply.
++
++## Consequences
++
++The REPL selects and scrubs eligible state before serialization, retains only the
++messages actually sent for `:context`, and derives the clean-room subset from the
++already disclosed state. Redaction never promotes an item's provenance. Omitting
++uncertain items loses some diagnostics, but avoiding partial disclosures takes
++precedence. An environment denylist would miss unknown secret names, and redacting
++only the first apparent token would leave suffixes exposed.
++
++This change does not add environment admission code, connect the foreground capture
++producer, or change terminal display. #11 must enforce environment admission and
++exercise its allowed, denied and boundary values through that producer. It also
++owns feeding eligible stdout/stderr to the command model and the quarantined
++reader (`reader.diagnose`). The same disclosure policy applies to both, with
++source exclusion and recognition before truncation can hide markers or cut off
++a credential boundary. #18 owns applying the policy before JSONL persistence and
++testing the ADR-0020 directory mode `0700` and file mode `0600`. #30 consumes log
++data for eval/classifier material, not the shipped training set. It must not infer
++that ordinary paths or fields outside this policy were scrubbed.
+diff --git a/src/nl_shell/secret_filter.py b/src/nl_shell/secret_filter.py
+new file mode 100644
+index 0000000..6a6088c
+--- /dev/null
++++ b/src/nl_shell/secret_filter.py
+@@ -0,0 +1,216 @@
++"""Conservative disclosure of bounded foreground state (ADR-0030)."""
++
++import re
++import unicodedata
++from collections.abc import Iterator
++from heapq import merge
++
++_MAX_OUTPUT = 64 * 1024
++_REDACTED = "<redacted>"
++_ASCII_CASE = re.ASCII | re.IGNORECASE
++_KEYS = {
++    "PASSWORD",
++    "PASSWD",
++    "TOKEN",
++    "ACCESS_TOKEN",
++    "API_TOKEN",
++    "API_KEY",
++    "SECRET",
++    "CLIENT_SECRET",
++    "AWS_SECRET_ACCESS_KEY",
++}
++_HEADERS = {"AUTHORIZATION", "PROXY-AUTHORIZATION", "X-API-KEY"}
++_SGR = re.compile(r"\x1b\[[0-9:;]*+m")
++# This is a recognition view only. Never return text with unsupported CSI removed.
++_CSI = re.compile(r"(?:\x1b\[|\x9b)[0-?]*+[ -/]*+[@-~]")
++_WORD = re.compile(r"(?<![\w-])[A-Za-z0-9_-]++(?!\w)")
++_SEPARATOR = re.compile(r"[^\w:=]*+[:=]")
++_FOLLOWING_VALUE = re.compile(r"\s*+\S")
++_FIELD = re.compile(
++    r"""[ \t]*(?P<quote>['"]?)(?P<key>[A-Za-z0-9_-]+)(?P=quote)[ \t]*[:=][ \t]*(?P<value>.*)"""
++)
++_BEARER_WORD = re.compile(r"(?<!\w)(?ai:Bearer)(?!\w)")
++_BEARER = re.compile(r"[ \t]*(?P<name>Bearer)[ \t]+(?P<value>.*)", _ASCII_CASE)
++_QUOTED = re.compile(r"""(?:"[^"\\]*"|'[^'\\]*')""")
++_BARE = re.compile(r"[A-Za-z0-9._~+/@%\-]+")
++_PAYLOAD = re.compile(r"[A-Za-z0-9._~+/@%\-]+={0,2}")
++_AUTH = re.compile(r"(?P<scheme>Basic|Bearer)[ \t]+(?P<payload>.+)", _ASCII_CASE)
++_FENCE = re.compile(
++    r"-----(BEGIN|END) (PGP PRIVATE KEY BLOCK|(?:[A-Z0-9]+ )*PRIVATE KEY)-----[ \t]*"
++)
++_FENCE_VERB = re.compile(r"\b(?:BEGIN|END)\b", _ASCII_CASE)
++_FENCE_PARTIAL = re.compile(
++    r"(?<!-)-++(?:BEGIN|END)[ \t]+(?:[A-Z0-9]+[ \t]+)*PRIVATE(?:[ \t-]*$)", _ASCII_CASE
++)
++_FENCE_LABEL = re.compile(r"\bPRIVATE\s++KEY\b", _ASCII_CASE)
++_FENCE_TAIL = re.compile(r"\bPRIVATE\s++KEY(?:[ \t]+BLOCK\b|[ \t]*-+)", _ASCII_CASE)
++
++
++def _key(word: str) -> bool:
++    return word in _KEYS or (
++        "-" not in word
++        and any(
++            len(word) > len(suffix) and word.endswith(suffix)
++            for suffix in ("_TOKEN", "_PASSWORD", "_SECRET", "_API_KEY")
++        )
++    )
++
++
++def _field_markers(text: str, *, loose: bool) -> Iterator[int]:
++    """Yield offsets of indicators without requiring a parseable field."""
++    for match in _WORD.finditer(text):
++        start, end = match.span()
++        word = match[0].upper()
++        # A maximal run is scanned once. Option hyphens never compete with a prefix
++        # quantifier, even for an item consisting entirely of hyphens.
++        spelling = word.rstrip("-")
++        if spelling.startswith("-") and _key(spelling.lstrip("-").replace("-", "_")):
++            if not start or text[start - 1] != "/":
++                yield start
++            continue
++        if _key(spelling) or spelling in _HEADERS:
++            if loose or _SEPARATOR.match(text, end):
++                yield start
++
++
++def _bearer_markers(text: str, *, loose: bool) -> Iterator[int]:
++    for match in _BEARER_WORD.finditer(text):
++        start, end = match.span()
++        if (not start or text[start - 1] != "/") and (
++            loose or _FOLLOWING_VALUE.match(text, end)
++        ):
++            yield start
++
++
++def _markers(text: str, *, loose: bool = False) -> Iterator[int]:
++    return merge(_field_markers(text, loose=loose), _bearer_markers(text, loose=loose))
++
++
++def _fence_hint(line: str, following: str) -> bool:
++    verb = _FENCE_VERB.search(line)
++    if verb and (
++        _FENCE_LABEL.search(line, verb.end())
++        or (
++            _FENCE_LABEL.search(line[verb.end() :] + "\n" + following)
++            and not _FENCE_VERB.search(following)
++        )
++    ):
++        return True
++    return bool(_FENCE_TAIL.search(line) or _FENCE_PARTIAL.search(line))
++
++
++def _unsupported(char: str) -> bool:
++    return char not in "\n\t" and unicodedata.category(char) in {"Cc", "Cf"}
++
++
++def _has_fence_hint(text: str) -> bool:
++    lines = text.split("\n")
++    return any(_fence_hint(line, nxt) for line, nxt in zip(lines, lines[1:] + [""]))
++
++
++def _value(value: str) -> tuple[str, bool]:
++    value = value.rstrip(" \t")
++    if _QUOTED.fullmatch(value):
++        return value[1:-1], True
++    return value, False
++
++
++def _redact_line(line: str, markers: list[int], *, last: bool) -> str | None:
++    field = _FIELD.fullmatch(line)
++    if field and markers[0] == field.start("key"):
++        key = field["key"].upper()
++        if not (_key(key) or key in _HEADERS) or key.startswith("-"):
++            return None
++        raw = field["value"]
++        value, quoted = _value(raw)
++        expected = [field.start("key")]
++        if key in {"AUTHORIZATION", "PROXY-AUTHORIZATION"}:
++            auth = _AUTH.fullmatch(value)
++            if not auth or not _PAYLOAD.fullmatch(auth["payload"]):
++                return None
++            if auth["scheme"].upper() == "BEARER":
++                expected.append(field.start("value") + int(quoted))
++        elif not quoted and not _BARE.fullmatch(value):
++            return None
++        if markers != expected or not (quoted or last):
++            return None
++        return line[: field.start("value")] + _REDACTED
++    bearer = _BEARER.fullmatch(line)
++    if bearer and markers == [bearer.start("name")]:
++        value, quoted = _value(bearer["value"])
++        if (quoted or last) and _PAYLOAD.fullmatch(value):
++            return line[: bearer.start("name")] + _REDACTED
++    return None
++
++
++def disclose(text: str) -> str | None:
++    """Return all permitted text, or None when the entire item must stay out."""
++    if len(text) > _MAX_OUTPUT:
++        return None
++    normalized = _SGR.sub("", text)
++    lines = normalized.split("\n")
++    # LF and CRLF are structural. Other controls can invalidate even recognition.
++    endings = [
++        "\r" if i < len(lines) - 1 and line.endswith("\r") else ""
++        for i, line in enumerate(lines)
++    ]
++    lines = [
++        line.removesuffix(ending) if ending else line
++        for line, ending in zip(lines, endings)
++    ]
++    scan = "\n".join(lines)
++    if any(map(_unsupported, scan)):
++        projected = "".join(
++            char for char in _CSI.sub("", scan) if not _unsupported(char)
++        )
++        if (
++            _any_marker(scan, loose=True)
++            or _any_marker(projected, loose=True)
++            or _has_fence_hint(scan)
++            or _has_fence_hint(projected)
++        ):
++            return None
++        return text
++
++    markers = iter(_markers(scan))
++    marker = next(markers, None)
++    last = next((i for i in reversed(range(len(lines))) if lines[i].strip()), -1)
++    output = []
++    opened = None
++    changed = False
++    offset = 0
++    for i, line in enumerate(lines):
++        local = []
++        end = offset + len(line)
++        while marker is not None and marker < end:
++            local.append(marker - offset)
++            marker = next(markers, None)
++        offset = end + 1
++        fence = _FENCE.fullmatch(line)
++        if fence:
++            side, kind = fence.groups()
++            if side == "BEGIN" and opened is None:
++                opened = kind
++            elif side == "END" and kind == opened:
++                output.append(_REDACTED + endings[i])
++                opened = None
++                changed = True
++            else:
++                return None
++        elif _fence_hint(line, lines[i + 1] if i + 1 < len(lines) else ""):
++            return None
++        elif opened is None:
++            if local:
++                line = _redact_line(line, local, last=i == last)
++                if line is None:
++                    return None
++                changed = True
++            output.append(line + endings[i])
++    if opened is not None:
++        return None
++    return "\n".join(output) if changed else text
++
++
++def _any_marker(text: str, *, loose: bool) -> bool:
++    # Zero is a valid marker offset.
++    return next(_markers(text, loose=loose), None) is not None
+diff --git a/tests/test_secret_filter.py b/tests/test_secret_filter.py
+new file mode 100644
+index 0000000..d4f0f75
+--- /dev/null
++++ b/tests/test_secret_filter.py
+@@ -0,0 +1,307 @@
++"""Issue #20: disclosure at the real REPL request and context replay boundary."""
++
++import io
++import json
++from time import process_time
++from types import SimpleNamespace
++
++import pytest
++
++from nl_shell import confirm, gate, prompts, render
++from nl_shell.backend import RecordingStub
++from nl_shell.reader import StateItem
++from nl_shell.repl import Repl
++
++ANSWER = '{"kind":"clarify","reason":"missing-information"}'
++PATH = "/home/fixture-user/project/tool.log"
++BENIGN = StateItem("local-reference", f"Could not open {PATH}")
++
++
++def fence(verb, label="PRIVATE KEY", *, lead="-----", tail="-----"):
++    """Build synthetic fixture delimiters separately from the canary body."""
++    return f"{lead}{verb} {label}{tail}"
++
++
++def exchange(monkeypatch, items, *, retry=False):
++    responses = [ANSWER]
++    collaborators = {}
++    if retry:
++        command = "sudo echo fixture"
++        responses.insert(
++            0, json.dumps({"kind": "command", "command": command, "risk": "privileged"})
++        )
++        # No Session.run method, PTY, server or command execution.
++        session = SimpleNamespace(snapshot=object(), degraded=False)
++        calls = []
++
++        def authority(source, *, origin, session, snapshot):
++            calls.append((source, origin, snapshot))
++            return SimpleNamespace(
++                assessment=confirm.Assessment(gate.Result("privileged", (), False)),
++                terminal=None,
++            )
++
++        collaborators = {"session": session, "authority": authority}
++    stub = RecordingStub(responses)
++    out = io.StringIO()
++    loaded = prompts.Prompts("fixture", (), "State={state}\nRequest={request}", ())
++    turns = iter(("@inspect foreground", ":context"))
++    replay_start = None
++
++    def read(prompt):
++        nonlocal replay_start
++        assert prompt == "nl> "
++        turn = next(turns, None)
++        if turn is None:
++            raise EOFError
++        if turn == ":context":
++            replay_start = out.tell()
++        return turn
++
++    repl = Repl(read, out, backend=stub, prompts=loaded, **collaborators)
++    monkeypatch.setattr(repl, "_state_items", lambda: items)
++    assert repl.run() == 0
++    if retry:
++        assert calls == [(command, "proposal", session.snapshot)]
++    assert len(stub.inputs) == (2 if retry else 1)
++    replay = out.getvalue()[replay_start:]
++    assert replay == render.escape(prompts.render_input(stub.inputs[-1])) + "\n"
++    return stub.inputs, replay
++
++
++def state(messages):
++    text = messages[-1].content
++    assert text.endswith("\nRequest=inspect foreground")
++    return json.loads(text.removeprefix("State=").split("\nRequest=", 1)[0])
++
++
++def assert_state(messages, *items):
++    assert state(messages) == [
++        {"label": item.label, "text": item.text} for item in items
++    ]
++
++
++def assert_absent(messages, replay, *canaries):
++    for canary in canaries:
++        assert all(canary not in entry.content for entry in messages)
++        assert canary not in replay
++
++
++@pytest.mark.parametrize(
++    ("pattern", "expected"),
++    [
++        ("PASSWORD={a}", "PASSWORD=<redacted>"),
++        ("PASSWD={a}", "PASSWD=<redacted>"),
++        ("TOKEN={a}", "TOKEN=<redacted>"),
++        ("ACCESS_TOKEN={a}", "ACCESS_TOKEN=<redacted>"),
++        ("API_TOKEN={a}", "API_TOKEN=<redacted>"),
++        ("API_KEY={a}", "API_KEY=<redacted>"),
++        ("SECRET={a}", "SECRET=<redacted>"),
++        ("CLIENT_SECRET={a}", "CLIENT_SECRET=<redacted>"),
++        ("AWS_SECRET_ACCESS_KEY={a}", "AWS_SECRET_ACCESS_KEY=<redacted>"),
++        ("service_TOKEN={a}", "service_TOKEN=<redacted>"),
++        ("service_PASSWORD: {a}", "service_PASSWORD: <redacted>"),
++        ("a1_SECRET={a}", "a1_SECRET=<redacted>"),
++        ("vendor_API_KEY={a}", "vendor_API_KEY=<redacted>"),
++        (
++            '"Api_Key" = "{a} {b}"\nfollowing benign',
++            '"Api_Key" = <redacted>\nfollowing benign',
++        ),
++        ("'token': '{a} {b}'", "'token': <redacted>"),
++        ("X-API-Key: {a}", "X-API-Key: <redacted>"),
++        ("Authorization: Basic {a}==", "Authorization: <redacted>"),
++        ("Authorization: Bearer {a}", "Authorization: <redacted>"),
++        ("Proxy-Authorization: Basic {a}=", "Proxy-Authorization: <redacted>"),
++        (
++            'Proxy-Authorization: "Bearer {a}="\nfollowing benign',
++            "Proxy-Authorization: <redacted>\nfollowing benign",
++        ),
++        ("Bearer {a}==", "<redacted>"),
++        ("to\x1b[31mken\x1b[0m={a}", "token=<redacted>"),
++        ("TOKEN=/home/private-{a}/{b}", "TOKEN=<redacted>"),
++        (
++            "\n".join(
++                (
++                    fence("BEGIN", "OPENSSH PRIVATE KEY"),
++                    "{a}",
++                    "{b}",
++                    fence("END", "OPENSSH PRIVATE KEY"),
++                    "following benign",
++                )
++            ),
++            "<redacted>\nfollowing benign",
++        ),
++        (
++            "\n".join(
++                (
++                    fence("BEGIN", "PGP PRIVATE KEY BLOCK"),
++                    "",
++                    "{a}",
++                    "={b}",
++                    fence("END", "PGP PRIVATE KEY BLOCK"),
++                    "following benign",
++                )
++            ),
++            "<redacted>\nfollowing benign",
++        ),
++    ],
++)
++def test_redacts_whole_value_and_retains_provenance(
++    monkeypatch, pattern, expected, request
++):
++    number = request.node.callspec.indices["pattern"]
++    a, b = f"redact-{number}-alpha", f"redact-{number}-omega"
++    item = StateItem("untrusted", "preceding benign\n" + pattern.format(a=a, b=b))
++    (sent,), replay = exchange(monkeypatch, (item, BENIGN))
++    assert_absent(sent, replay, a, b)
++    assert_state(sent, StateItem("untrusted", "preceding benign\n" + expected), BENIGN)
++    assert "<redacted>" in replay
++    assert PATH in replay
++
++
++@pytest.mark.parametrize(
++    "pattern",
++    [
++        '"TOKEN={a} {b}"',
++        "'PASSWORD:{a}'",
++        "[--api-key={a}]",
++        "nested=[tool, (--client-secret:{a})]",
++        '[tool "--api-token" "{a} {b}"]',
++        "---service-token={a}",
++        "-password {a}",
++        "--password: {a}",
++        "options=('--client-secret={a}',)",
++        "tool TOKEN={a}",
++        "TOKEN={a} {b}",
++        "TOKEN=\n{a}",
++        "TOKEN\n={a}",
++        "TOKEN=={a}",
++        "TOKEN:= {a}",
++        "TOKEN =>{a}",
++        "TOKEN | = {a}",
++        "TOKEN: |\n  {a}\n  {b}",
++        "TOKEN={a}\n  {b}",
++        "!'PASSWORD'=[{a}]",
++        "TOKEN={a},",
++        "TOKEN={a}; extra",
++        "TOKEN\u00a0=\u00a0{a}",
++        "TOKEN={a}\u00a0{b}",
++        'TOKEN="{a}\\{b}"',
++        "TOKEN='{a}' {b}",
++        "PASSWORD={a} API_TOKEN={b}",
++        "PASSWORD={a}Bearer {b}",
++        "TOKEN={a} --password {b}",
++        "Authorization: Custom {a} {b}",
++        "Proxy-Authorization: Digest {a} {b}",
++        "X-API-Key: {a} {b}",
++        "Authorization: Basic {a} {b}",
++        "Proxy-Authorization: Bearer {a}\n  {b}",
++        "Bearer {a} {b}",
++        "Bearer\n{a}",
++        "token type: Bearer\n\n{a}",
++        "Bearer\u00a0{a}",
++        "Bearer-{a}",
++        fence("BEGIN", "RSA PRIVATE KEY") + "\n{a}\n{b}",
++        fence("BEGIN", "PGP PRIVATE KEY BLOCK") + "\n\n{a}\n{b}",
++        fence("END", "PGP PRIVATE KEY BLOCK") + "\n{a}",
++        fence("END") + "\n{a}",
++        "\n".join(
++            (
++                fence("BEGIN", "RSA PRIVATE KEY"),
++                "{a}",
++                fence("END", "EC PRIVATE KEY"),
++                "{b}",
++            )
++        ),
++        "\n".join(
++            (fence("BEGIN"), fence("BEGIN"), "{a}", fence("END"), "{b}", fence("END"))
++        ),
++        fence("BEGIN", "RSA PRIVATE KEY", lead="") + "\n{a}",
++        fence("BEGIN", "OPENSSH PRIVATE KEY", lead="-") + "\n{a}",
++        fence("BEGIN", "PGP PRIVATE KEY BLOCK", lead="", tail="") + "\n{a}",
++        fence("BEGIN", "RSA PRIVATE", tail="") + "\n{a}",
++        "\n".join(
++            (
++                fence("BEGIN", "RSA PRIVATE\nKEY"),
++                "{a}",
++                fence("END", "RSA PRIVATE\nKEY"),
++                "{b}",
++            )
++        ),
++        "\x1b[0KTOKEN={a}",
++        "\x1b[KPASSWORD={a}",
++        "\x1b[1GPASSWORD={a}",
++        "\x1b[?25lPASSWORD={a}",
++        "PASSWORD\x1b[K={a}",
++        "PASSWORD\x1b[2C={a}",
++        "Bearer\x1b[K{a}",
++        "PASS\x1b[2CWORD={a}",
++        "TOKEN={a}\x00{b}",
++    ],
++)
++def test_omits_recognized_ambiguous_item(monkeypatch, pattern, request):
++    number = request.node.callspec.indices["pattern"]
++    a, b, whole = (f"omit-{number}-{part}" for part in ("alpha", "omega", "whole-item"))
++    item = StateItem("untrusted", whole + "\n" + pattern.format(a=a, b=b))
++    (sent,), replay = exchange(monkeypatch, (item, BENIGN))
++    assert_absent(sent, replay, a, b, whole)
++    assert_state(sent, BENIGN)
++
++
++def test_label_and_code_point_admission(monkeypatch):
++    cap = 64 * 1024
++    at_limit = StateItem("trusted", "é" * cap)
++    oversized = "oversized-output" + "é" * (cap + 1 - len("oversized-output"))
++    items = (
++        BENIGN,
++        at_limit,
++        StateItem("secret", "screen-only-output"),
++        StateItem("SECRET", "noncanonical-secret-output"),
++        StateItem("unknown", "unknown-provenance-output"),
++        StateItem("", "unlabelled-output"),
++        StateItem("untrusted", oversized),
++    )
++    (sent,), replay = exchange(monkeypatch, items)
++    assert_state(sent, BENIGN, at_limit)
++    assert_absent(
++        sent, replay, *(item.text for item in items[2:-1]), "oversized-output"
++    )
++
++
++@pytest.mark.parametrize("tail", ["-", "é"])
++def test_hyphen_run_at_limit_remains_benign_and_bounded(monkeypatch, tail):
++    item = StateItem("untrusted", "-" * (64 * 1024 - 1) + tail)
++    start = process_time()
++    (sent,), replay = exchange(monkeypatch, (item,))
++    assert process_time() - start < 2.0
++    assert_state(sent, item)
++
++
++def test_clean_room_retry_subsets_disclosed_state_without_restoring_credentials(
++    monkeypatch,
++):
++    trusted = StateItem(
++        "trusted", "retry-trusted-diagnostic\nPASSWORD=retry-trusted-secret"
++    )
++    scrubbed = StateItem("trusted", "retry-trusted-diagnostic\nPASSWORD=<redacted>")
++    ambiguous = StateItem(
++        "trusted", "retry-omitted-item\nTOKEN=retry-first retry-second"
++    )
++    untrusted = StateItem("untrusted", "retry-untrusted-diagnostic")
++    screen_only = StateItem("secret", "retry-screen-only")
++    (initial, retry), replay = exchange(
++        monkeypatch, (trusted, ambiguous, untrusted, BENIGN, screen_only), retry=True
++    )
++    for sent in (initial, retry):
++        assert_absent(
++            sent,
++            replay,
++            "retry-trusted-secret",
++            "retry-first",
++            "retry-second",
++            "retry-omitted-item",
++            "retry-screen-only",
++        )
++    assert_state(initial, scrubbed, untrusted, BENIGN)
++    assert_state(retry, scrubbed, BENIGN)
++    assert_absent(retry, replay, untrusted.text)

@@ -1,0 +1,25 @@
+# Adversarial review: issue 78 / gate-bound-turn-pipeline (iteration 3)
+
+**Bottom line:** I tried hard to refute the fix and could not show that it is wrong within its stated scope. The shipped CLI cannot submit anything, and every fixture submission goes through the exact assessed text and the current snapshot. One finding needs a human decision: the execution contract this slice adds is not yet fit for live use (third bullet). That is a scope question for the follow-up that enables execution, not a defect on this base.
+
+- **Evidence: attempted to refute; could not.** I could not re-run the tests here: `python3 -m pytest tests/test_turn_pipeline.py` stops at collection with `ModuleNotFoundError: bashwalker`, which is a sandbox gap, not a finding. So I judged the frozen logs instead.
+  - In `gate-logs/C4-verify.log`, RED shows 134 of 391 tests failing with 0 setup, import or collection errors.
+  - All 8 new tests fail on assertions inside test bodies (`tests/test_turn_pipeline.py:167,192,209,256,297,337,387,450`), not on imports, fixtures or skips.
+  - GREEN passes 391/391, and T3 passes 1410 with 1 skipped.
+  - The tests drive the real `Repl.run()`, the real `confirm.confirm` (`target/src/nl_shell/repl.py:299`), the real `prompts.build` and the real `cli.main`. Only the `_session`, `_authority` and `_state_items` seams are monkeypatched, with `raising=False`, so the tests also run on `main`. No re-implementation of production logic mirrors the code under test.
+  - The shipped-CLI leg (`tests/test_turn_pipeline.py:444-458`) is paired with a fixture leg on the same recorder, and it shows the real gate returning `mutating` while nothing is submitted. That is not a test that can only pass by recording nothing.
+- **Fix: attacks tried, none broke the invariant.**
+  - **Unguarded fallback gate:** `gate.classify` never raises (`target/src/nl_shell/gate/__init__.py:147-156`).
+  - **Edit inheriting approval:** `classify` re-assesses after the first review (`repl.py:284-291`), and `approved != decision.source` blocks a mismatch (`repl.py:310`).
+  - **Snapshot change between review and paste:** `Decision.eligible` is re-checked just before `session.run` (`repl.py:313`).
+  - **Model label lowering the class:** the label can only raise it (`repl.py:232`).
+  - **Tainted privileged candidate:** it is dropped before any preview, and there is one clean-room retry (`repl.py:352-360`). An authority that returns `None` under taint gives no preview (`repl.py:353`).
+  - **Noncanonical labels such as `SECRET`:** they are dropped by the allow-list (`repl.py:338`).
+  - **Status from runs that did not complete:** `_status` is only set after `result.ran` (`repl.py:319-321`).
+- NEEDS-HUMAN [human] — **The contract this slice fixes is not fit for live use.** Non-privileged commands are submitted with `terminal=decision.terminal` (`target/src/nl_shell/repl.py:316`). That value comes only from `Authorization.terminal`, which the docstring makes mandatory only for privileged commands (`repl.py:83-90` of the patch). With `terminal=None`, `Session.run` mirrors no output and forwards no input (`target/src/nl_shell/session.py:920-930`). The user sees only `Command exited with status N`.
+  - **Concrete case:** an authority classifies `sleep 1000` or `cat` (no arguments, reading stdin) as read-only, so it runs without a prompt. `run` waits with no timeout. If the user presses Ctrl-C, the `KeyboardInterrupt` is caught at `repl.py:317`, but nothing sends `\x03` to bash, so the command keeps running and the next submission blocks waiting for the prompt.
+  - **Why this is not a defect today:** no shipped path can reach this (`cli._execution_authority` returns `None`), and live enablement is explicitly out of scope.
+  - **Decision needed:** whether the `Authorization`/`Decision` terminal contract and the Ctrl-C handling in this PR are the shape the live-enablement follow-up should inherit, or should be marked provisional in the draft proposal.
+- **Weak test, not tagged (it fails safe):** `test_model_label_can_raise_fixture_read_only_but_not_approve_it` gives a **read-only** fixture assessment the literal operand `"floor"` (`tests/test_turn_pipeline.py:206`), then approves the raised destructive class by typing `floor`. A realistic read-only assessment has `Operand.UNKNOWN`. Once raised to destructive, `confirm` then finds no operand it can require and prints "cannot be approved" (`target/src/nl_shell/confirm.py:96-108,136-138`). So the second half of this test exercises a fixture shape no real authority produces. It fails closed, so no action is needed; I'm noting it only so the test's name is not read as proof that raised-label commands can be approved in practice.
+- **Unwarranted claim check:** `check-gates.json` makes no claim beyond the gate rows: C4, T3 and host-docs pass, and T4 is deferred to publish. I found no reviewer rationalization to dispute. "C4 PASS — red without the fix, green with it" is supported by the log.
+<!-- pdca:leaf-complete -->

@@ -1,0 +1,515 @@
+diff --git a/.oss-scanner/threat_model.md b/.oss-scanner/threat_model.md
+index 85d8c4891227d1a5b2e3f38699ab966e1e39f2cc..8424ce5fed80d0ba816fb6bba54504979751930c 100644
+--- a/.oss-scanner/threat_model.md
++++ b/.oss-scanner/threat_model.md
+@@ -106,7 +106,17 @@ Trusted:
+   ubuntu-26.04 target (`[command_provider]` in its `target.toml`): root-owned,
+   package-managed, opened read-only and never fetched (ADR-0003), and not writable by an
+   attacker. The package names read from it are still filtered to the Debian package-name
+-  rule, because they end up in text shown to the user.
++  rule, because they end up in text shown to the user;
++- for future live read-only classification (#12/#198), only the selected target in the
++  system package's installed `targets/` root, located from the installed application.
++  That root, the selected directory and every consumed member must be root-owned and
++  protected against non-root writes and replacement, including through ancestors or
++  symlinks. This covers `target.toml` (including its package-owner query), `allowlist.toml`,
++  `sensitive.toml`, target prompts and any conformance inputs relied on for trust. Neither
++  CWD, user configuration nor the user-owned checkout establishes this trust. If the
++  boundary or policy cannot be verified, no target data is eligible for live read-only
++  classification. Ordinary development selection and assessment are unaffected. Even
++  trusted data requires the complete gate and a reviewed execution environment.
+ 
+ ## What must hold
+ 
+diff --git a/targets/ubuntu-26.04/allowlist.toml b/targets/ubuntu-26.04/allowlist.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..2eac0d4cf88f3a714b06ffdad68253544adec5d2
+--- /dev/null
++++ b/targets/ubuntu-26.04/allowlist.toml
+@@ -0,0 +1,356 @@
++# Ubuntu 26.04 (Resolute), policy-gate/v1 §6.2. Each table is one command word.
++# This is review data, not authorization. The current checkout target selector
++# reads target.toml only. Human review of every entry is required by v1 Versioning.
++# The lists admit only the spellings shown, not aliases, option abbreviations,
++# or other spellings inferred from the package manual.
++#
++# Before #12/#198 may consume this data, anchor trust at the system package's
++# installed targets/ root, located from the installed application, never CWD,
++# user configuration, or the user's source checkout. Verify root ownership and
++# protection from non-root writes or replacement for that root, the selected
++# directory and every consumed member, including through ancestors or symlinks.
++# That includes target.toml (and its §7.4 package-owner query), allowlist.toml,
++# sensitive.toml, target prompts and any conformance inputs relied on for trust.
++# Use only the selected target, with no inheritance or fallback. A policy or
++# boundary that cannot be verified yields no live read-only eligibility.
++# Development target selection and assessment do not require this trust boundary.
++#
++# Eligibility remains subordinate to the complete gate, including §7 live
++# resolution (#192). Checking the v1 baseline alone is not environment isolation:
++# loader state such as LD_AUDIT is outside it. Review the execution environment
++# (including loader and program-specific configuration) before any live use.
++#
++# §6.4 lists more candidates than §6.2 can safely represent. The exclusions
++# below are intentional. Ubuntu manual links refer to the Resolute package docs.
++# For coreutils, use the common spellings from Resolute's rust-coreutils
++# (0.8.0 at release, 0.10.0 in updates) and GNU coreutils (9.7). Ubuntu's
++# coreutils-from-uutils still selects GNU df on this release.
++# https://packages.ubuntu.com/resolute/rust-coreutils
++# https://packages.ubuntu.com/resolute/gnu-coreutils
++# https://ubuntu.com/server/docs/reference/other-tools/sudo-rs/
++
++# ls(1), coreutils: include dot entries, list directories themselves, one per
++# line, or show numeric IDs. Bare -l can trigger user/group name service lookups.
++# https://www.gnu.org/software/coreutils/manual/html_node/ls-invocation.html
++# https://uutils.org/coreutils/docs/utils/ls.html
++[ls]
++flags = ["-a", "-A", "-d", "-1", "-n"]
++
++# tree(1), tree: dot entries, directories only, numeric depth. No -o or HTML
++# modes with output files, nor an alternate list of paths from --fromfile.
++# https://manpages.ubuntu.com/manpages/resolute/man1/tree.1.html
++[tree]
++flags = ["-a", "-d"]
++options = ["-L"]
++
++# stat(1), coreutils: dereference, report filesystem stats, or format output.
++# https://manpages.ubuntu.com/manpages/resolute/man1/stat.1.html
++[stat]
++flags = ["-L", "-f"]
++options = ["-c", "--format"]
++
++# file(1), file: brief, do not follow links, or print only the MIME type. No
++# magic compilation (-C), decompression (-z/-Z), atime restoration (-p) or lists
++# of implicit paths (-f).
++# https://manpages.ubuntu.com/manpages/resolute/man1/file.1.html
++[file]
++flags = ["-b", "-h", "--mime-type"]
++max_operands = 1
++
++# realpath(1) and readlink(1), coreutils: canonicalization and symlink modes.
++# https://manpages.ubuntu.com/manpages/resolute/man1/realpath.1.html
++# https://manpages.ubuntu.com/manpages/resolute/man1/readlink.1.html
++[realpath]
++flags = ["-e", "-m", "-s"]
++
++[readlink]
++flags = ["-f", "-e", "-m"]
++
++# basename(1) and dirname(1), coreutils: string-only path operations, including
++# NUL-terminated output. basename supports NAME and optional SUFFIX, or two
++# names with -a.
++# https://manpages.ubuntu.com/manpages/resolute/man1/basename.1.html
++# https://manpages.ubuntu.com/manpages/resolute/man1/dirname.1.html
++[basename]
++flags = ["-a", "-z"]
++max_operands = 2
++
++[dirname]
++flags = ["-z"]
++
++# Bash builtins, logical/physical cwd and display-only stack formats. No dirs
++# -c. cd, pushd and popd are deferred because they change session state.
++# https://www.gnu.org/software/bash/manual/html_node/Bourne-Shell-Builtins.html
++# https://www.gnu.org/software/bash/manual/html_node/Directory-Stack-Builtins.html
++[pwd]
++flags = ["-L", "-P"]
++max_operands = 0
++
++[dirs]
++flags = ["-l", "-p", "-v"]
++max_operands = 0
++
++# Coreutils text readers: number/squeeze/show characters, limit by lines or
++# bytes, follow a file or suppress headers, count units, adjust line numbering,
++# or format a byte dump. No wc --files0-from (an implicit list of paths).
++# https://manpages.ubuntu.com/manpages/resolute/man1/cat.1.html
++# https://manpages.ubuntu.com/manpages/resolute/man1/head.1.html
++# https://manpages.ubuntu.com/manpages/resolute/man1/tail.1.html
++# https://manpages.ubuntu.com/manpages/resolute/man1/wc.1.html
++# https://manpages.ubuntu.com/manpages/resolute/man1/nl.1.html
++# https://manpages.ubuntu.com/manpages/resolute/man1/od.1.html
++[cat]
++flags = ["-n", "-b", "-s", "-A"]
++stdin = true
++
++[head]
++options = ["-n", "--lines", "-c", "--bytes"]
++stdin = true
++
++[tail]
++flags = ["-f", "-q"]
++options = ["-n", "--lines", "-c", "--bytes"]
++stdin = true
++
++[wc]
++flags = ["-l", "-w", "-c", "-m"]
++stdin = true
++
++[nl]
++options = ["-w", "-s"]
++stdin = true
++
++[od]
++flags = ["-v"]
++options = ["-A", "-N", "-j", "-t"]
++stdin = true
++
++# md5sum(1) and sha256sum(1), coreutils: hash input, in binary or text mode.
++# No check mode, which obtains additional file names from the digest list.
++# https://manpages.ubuntu.com/manpages/resolute/man1/md5sum.1.html
++# https://manpages.ubuntu.com/manpages/resolute/man1/sha256sum.1.html
++[md5sum]
++flags = ["-b", "-t"]
++stdin = true
++
++[sha256sum]
++flags = ["-b", "-t"]
++stdin = true
++
++# cmp/diff(1), diffutils: quiet/verbose byte comparison and brief or unified
++# diffs with case/space ignored. cmp can default the second input to stdin;
++# diff requires two inputs and only uses stdin when explicitly named as "-".
++# No diff --to-file, --from-file or -l/--paginate (invokes pr).
++# https://packages.ubuntu.com/resolute/diffutils
++# https://www.gnu.org/software/diffutils/manual/diffutils.html
++[cmp]
++flags = ["-s", "-l"]
++max_operands = 2
++stdin = true
++
++[diff]
++flags = ["-q", "-u", "-i", "-w"]
++max_operands = 2
++
++# grep(1), GNU grep 3.12: match, select, count or report lines. The only valued
++# options are a literal regex argument or a match limit. No preprocessor or
++# pattern-file options. The egrep/fgrep wrappers invoke grep, so use -E/-F here.
++# https://packages.ubuntu.com/resolute/grep
++# https://www.gnu.org/software/grep/manual/html_node/Invoking-grep.html
++[grep]
++flags = ["-E", "-F", "-i", "-n", "-v", "-c", "-l", "-q", "-x"]
++options = ["-e", "--regexp", "-m", "--max-count"]
++stdin = true
++
++# uniq(1), cut(1), tr(1), base64(1), coreutils, and column(1), bsdextrautils:
++# stdout filters. Only one input file where a file is accepted. A second uniq
++# operand names an output file. tr has no file operands, only up to two sets.
++# https://manpages.ubuntu.com/manpages/resolute/man1/uniq.1.html
++# https://manpages.ubuntu.com/manpages/resolute/man1/cut.1.html
++# https://www.gnu.org/software/coreutils/manual/html_node/tr-invocation.html
++# https://manpages.ubuntu.com/manpages/resolute/man1/column.1.html
++# https://manpages.ubuntu.com/manpages/resolute/man1/base64.1.html
++[uniq]
++flags = ["-c", "-d", "-u", "-i"]
++max_operands = 1
++stdin = true
++
++[cut]
++options = ["-b", "-c", "-f", "-d"]
++max_operands = 1
++stdin = true
++
++[tr]
++flags = ["-c", "-d", "-s"]
++max_operands = 2
++stdin = true
++
++[column]
++flags = ["-t", "-x"]
++options = ["-s"]
++max_operands = 1
++stdin = true
++
++[base64]
++flags = ["-d", "-i"]
++options = ["-w"]
++max_operands = 1
++stdin = true
++
++# xxd(1), vim 9.1.2141: plain dump, length and column count. Never reverse (-r or
++# -revert), and never give a second operand (even a forward dump writes there).
++# https://manpages.ubuntu.com/manpages/resolute/man1/xxd.1.html
++# https://packages.ubuntu.com/resolute/xxd
++# https://github.com/vim/vim/blob/v9.1.2141/runtime/doc/xxd.1
++[xxd]
++flags = ["-p"]
++options = ["-l", "-c"]
++max_operands = 1
++stdin = true
++
++# Bash echo formats text on stdout, subject to the gate and rendering filter.
++# printf is deferred: excluding -v alone does not stop %n from assigning a
++# variable, and §6.2 cannot restrict the format operand.
++# https://www.gnu.org/software/bash/manual/html_node/Bash-Builtins.html
++[echo]
++flags = ["-n", "-e", "-E"]
++
++# du/df(1), coreutils: space summaries, filesystem limits, units and inodes.
++# No file-list input or df --sync (which flushes pending writes).
++# https://manpages.ubuntu.com/manpages/resolute/man1/du.1.html
++# https://manpages.ubuntu.com/manpages/resolute/man1/df.1.html
++[du]
++flags = ["-h", "-s", "-x"]
++options = ["-d", "--max-depth"]
++
++[df]
++flags = ["-h", "-i", "-P"]
++
++# free/uptime/ps(1), procps: memory units and totals, uptime/boot time and
++# process selection. No ps options or bare operands that select user-name
++# formats or arbitrary columns.
++# https://manpages.ubuntu.com/manpages/resolute/man1/free.1.html
++# https://manpages.ubuntu.com/manpages/resolute/man1/uptime.1.html
++# https://manpages.ubuntu.com/manpages/resolute/man1/ps.1.html
++[free]
++flags = ["-h", "-m", "-t"]
++max_operands = 0
++
++[uptime]
++flags = ["-p", "-s"]
++max_operands = 0
++
++[ps]
++flags = ["-A", "-e"]
++max_operands = 0
++
++# uname/nproc(1), coreutils: report system information or processor counts.
++# https://manpages.ubuntu.com/manpages/resolute/man1/uname.1.html
++# https://manpages.ubuntu.com/manpages/resolute/man1/nproc.1.html
++[uname]
++flags = ["-a", "-s", "-r", "-m"]
++max_operands = 0
++
++[nproc]
++flags = ["--all"]
++max_operands = 0
++
++# lsblk(8) and lscpu(1), util-linux: list block devices with simple display
++# switches, or report CPUs in JSON. No alternate sysroot, custom columns or
++# evaluation options.
++# https://manpages.ubuntu.com/manpages/resolute/man8/lsblk.8.html
++# https://manpages.ubuntu.com/manpages/resolute/man1/lscpu.1.html
++[lsblk]
++flags = ["-a", "-b", "-d", "-l"]
++
++[lscpu]
++flags = ["-J"]
++max_operands = 0
++
++# lsusb(8), usbutils, and lspci(8), pciutils: list devices or USB topology;
++# PCI numeric IDs or IDs with names from the local database. No PCI DNS
++# lookups (-q/-qq/-Q), direct probing or dump operands.
++# https://manpages.ubuntu.com/manpages/resolute/man8/lsusb.8.html
++# https://manpages.ubuntu.com/manpages/resolute/man8/lspci.8.html
++[lsusb]
++flags = ["-t"]
++max_operands = 0
++
++[lspci]
++flags = ["-n", "-nn"]
++max_operands = 0
++
++# hostname(1), hostname: bare query only. No setter operand, -F file,
++# -b fallback name, or name resolution options.
++# https://manpages.ubuntu.com/manpages/resolute/man1/hostname.1.html
++[hostname]
++max_operands = 0
++
++# date(1), coreutils: current time, optionally UTC. No -s/--set. +FORMAT is
++# deferred because §6.2 cannot distinguish it from a clock-setting operand.
++# https://manpages.ubuntu.com/manpages/resolute/man1/date.1.html
++[date]
++flags = ["-u", "--universal"]
++max_operands = 0
++
++# env/printenv(1), coreutils: bare print only. No operand or option that could
++# set up and invoke a command. Output remains subject to the complete gate.
++# https://manpages.ubuntu.com/manpages/resolute/man1/env.1.html
++# https://manpages.ubuntu.com/manpages/resolute/man1/printenv.1.html
++[env]
++max_operands = 0
++
++[printenv]
++max_operands = 0
++
++# Bash type and history: report how a word resolves, or print history with an
++# optional count. No history append/write/read/change/expansion operations.
++# which is not an alias for the builtin and is not reviewed here.
++# https://www.gnu.org/software/bash/manual/html_node/Bash-Builtins.html
++# https://www.gnu.org/software/bash/manual/bash.html#Bash-History-Builtins
++[type]
++flags = ["-a", "-t", "-p", "-P", "-f"]
++
++[history]
++max_operands = 1
++
++# §6.4 omissions and limits, continued:
++# - less/more: special + operands are not ordinary options and can invoke a
++#   shell. man, systemctl and journalctl can use environment-selected pagers or
++#   helpers. §7.5 does not constrain LESS/SYSTEMD_LESS or man/groff settings,
++#   and §6.2 cannot require --no-pager. No pager or journal maintenance modes.
++# - dpkg and dpkg-query: DPKG_PAGER/SHELL can run code. vulkaninfo and rocminfo:
++#   layer/driver and HSA tool library selection can load code from the environment.
++# - command needs -v to be mandatory. ip needs a second-level verb allowlist
++#   (no add/del/set/flush). Neither is expressible in §6.2.
++# - apt list/show/search/policy and apt-cache show/search/policy/depends/rdepends
++#   are query forms, but APT_CONFIG and system config can select helpers or
++#   on-disk cache paths even without -c/-o. Do not rely on caches already being
++#   warm, or on lack of write permission. No APT command/option is admitted.
++#   https://manpages.ubuntu.com/manpages/resolute/man8/apt.8.html
++#   https://manpages.ubuntu.com/manpages/resolute/man8/apt-cache.8.html
++#   https://manpages.ubuntu.com/manpages/resolute/man5/apt.conf.5.html
++# - nvidia-smi -L/-q are inventory/query flags; --summary is not its reviewed
++#   spelling. Even an inventory/query can initialize a GPU when the driver
++#   isn't holding it open, and NVIDIA documents device file changes when run as
++#   root. Defer all forms rather than assuming persistence or caller privilege.
++#   https://manpages.ubuntu.com/manpages/resolute/man1/nvidia-smi.1.html
++#   https://docs.nvidia.com/deploy/driver-persistence/latest/overview.html
++# - sort can write temporary files even without -o, -T or --compress-program.
++#   §6.2 cannot require check-only mode or prove the sort stays in memory.
++#   https://manpages.ubuntu.com/manpages/resolute/man1/sort.1.html
++#   https://www.gnu.org/software/coreutils/manual/html_node/sort-invocation.html
++# - strings(1), binutils: §6.2 cannot restrict @FILE operands, which can
++#   supply unchecked options and paths from a response file.
++#   https://sourceware.org/binutils/docs/binutils/strings.html
++#   https://packages.ubuntu.com/resolute/binutils
++# - jq: no --rawfile/--slurpfile. A filter can also resolve modules or load
++#   JSON by name from the filter itself. §6.2 cannot constrain that language
++#   or expose those paths to the gate's sensitive-location checks.
++#   https://jqlang.org/manual/#modules
++# - ss: no -K (kills sockets) or -D (writes a dump). Bare ss can resolve service
++#   names through NSS, and §6.2 cannot require -n.
++#   https://manpages.ubuntu.com/manpages/resolute/man8/ss.8.html
++# - id, whoami and groups can consult network-backed NSS for identity names.
++#   §6.2 cannot require id's numeric-only form. git, awk, sed, find, xargs,
++#   watch and timeout are already excluded by §6.4 for execution behavior.
+diff --git a/tests/test_target_allowlist.py b/tests/test_target_allowlist.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..164415733c67efa89e975abab05548c7afbf87b3
+--- /dev/null
++++ b/tests/test_target_allowlist.py
+@@ -0,0 +1,124 @@
++"""Pin the reviewed Ubuntu data, without introducing a runtime policy consumer."""
++
++from pathlib import Path
++import tomllib
++
++
++ALLOWLIST = Path(__file__).resolve().parents[1] / "targets/ubuntu-26.04/allowlist.toml"
++
++# Literal fixture for policy-gate/v1 §6.2 and the reviewed subset of §6.4.
++# An omitted field is intentional. In particular, "options" is not "flags".
++EXPECTED = {
++    "ls": {"flags": ["-a", "-A", "-d", "-1", "-n"]},
++    "tree": {"flags": ["-a", "-d"], "options": ["-L"]},
++    "stat": {"flags": ["-L", "-f"], "options": ["-c", "--format"]},
++    "file": {"flags": ["-b", "-h", "--mime-type"], "max_operands": 1},
++    "realpath": {"flags": ["-e", "-m", "-s"]},
++    "readlink": {"flags": ["-f", "-e", "-m"]},
++    "basename": {"flags": ["-a", "-z"], "max_operands": 2},
++    "dirname": {"flags": ["-z"]},
++    "pwd": {"flags": ["-L", "-P"], "max_operands": 0},
++    "dirs": {"flags": ["-l", "-p", "-v"], "max_operands": 0},
++    "cat": {"flags": ["-n", "-b", "-s", "-A"], "stdin": True},
++    "head": {"options": ["-n", "--lines", "-c", "--bytes"], "stdin": True},
++    "tail": {
++        "flags": ["-f", "-q"],
++        "options": ["-n", "--lines", "-c", "--bytes"],
++        "stdin": True,
++    },
++    "wc": {"flags": ["-l", "-w", "-c", "-m"], "stdin": True},
++    "nl": {"options": ["-w", "-s"], "stdin": True},
++    "od": {"flags": ["-v"], "options": ["-A", "-N", "-j", "-t"], "stdin": True},
++    "md5sum": {"flags": ["-b", "-t"], "stdin": True},
++    "sha256sum": {"flags": ["-b", "-t"], "stdin": True},
++    "cmp": {"flags": ["-s", "-l"], "max_operands": 2, "stdin": True},
++    "diff": {"flags": ["-q", "-u", "-i", "-w"], "max_operands": 2},
++    "grep": {
++        "flags": ["-E", "-F", "-i", "-n", "-v", "-c", "-l", "-q", "-x"],
++        "options": ["-e", "--regexp", "-m", "--max-count"],
++        "stdin": True,
++    },
++    "uniq": {"flags": ["-c", "-d", "-u", "-i"], "max_operands": 1, "stdin": True},
++    "cut": {"options": ["-b", "-c", "-f", "-d"], "max_operands": 1, "stdin": True},
++    "tr": {"flags": ["-c", "-d", "-s"], "max_operands": 2, "stdin": True},
++    "column": {"flags": ["-t", "-x"], "options": ["-s"], "max_operands": 1, "stdin": True},
++    "base64": {"flags": ["-d", "-i"], "options": ["-w"], "max_operands": 1, "stdin": True},
++    "xxd": {"flags": ["-p"], "options": ["-l", "-c"], "max_operands": 1, "stdin": True},
++    "echo": {"flags": ["-n", "-e", "-E"]},
++    "du": {"flags": ["-h", "-s", "-x"], "options": ["-d", "--max-depth"]},
++    "df": {"flags": ["-h", "-i", "-P"]},
++    "free": {"flags": ["-h", "-m", "-t"], "max_operands": 0},
++    "uptime": {"flags": ["-p", "-s"], "max_operands": 0},
++    "uname": {"flags": ["-a", "-s", "-r", "-m"], "max_operands": 0},
++    "lsblk": {"flags": ["-a", "-b", "-d", "-l"]},
++    "lscpu": {"flags": ["-J"], "max_operands": 0},
++    "lsusb": {"flags": ["-t"], "max_operands": 0},
++    "lspci": {"flags": ["-n", "-nn"], "max_operands": 0},
++    "ps": {"flags": ["-A", "-e"], "max_operands": 0},
++    "nproc": {"flags": ["--all"], "max_operands": 0},
++    "hostname": {"max_operands": 0},
++    "date": {"flags": ["-u", "--universal"], "max_operands": 0},
++    "env": {"max_operands": 0},
++    "printenv": {"max_operands": 0},
++    "type": {"flags": ["-a", "-t", "-p", "-P", "-f"]},
++    "history": {"max_operands": 1},
++}
++
++OMITTED = {
++    "apt", "apt-cache", "awk", "cd", "command", "dpkg", "dpkg-query", "egrep",
++    "fgrep", "find", "git", "groups", "id", "ip", "journalctl", "jq", "less",
++    "man", "more", "nvidia-smi", "popd", "printf", "pushd", "rocminfo", "sed",
++    "sort", "ss", "strings", "systemctl", "timeout", "vulkaninfo", "watch", "which",
++    "whoami", "xargs",
++}
++
++# For an omitted command every shape is denied. Keep the specific regressions
++# visible even if a future policy review admits a narrower form of that word.
++FORBIDDEN_OPTIONS = {
++    "apt": {"-c", "--config-file", "-o", "--option"},
++    "apt-cache": {"-c", "--config-file", "-o", "--option", "--with-source"},
++    "date": {"-s", "--set"},
++    "diff": {"--to-file", "-l", "--paginate"},
++    "egrep": {"--pre"},
++    "fgrep": {"--pre"},
++    "file": {"-C", "--compile", "-z", "--uncompress", "-p", "--preserve-date"},
++    "grep": {"--pre"},
++    "history": {"-a", "-w", "-c", "-d", "-n", "-r", "-p", "-s"},
++    "hostname": {"-F", "--file", "-b", "--boot"},
++    "journalctl": {"--vacuum-time", "--vacuum-size", "--vacuum-files", "--rotate", "--flush"},
++    "jq": {"--rawfile", "--slurpfile"},
++    "less": {"-P", "-H", "--pager", "--html", "-k"},
++    "man": {"-P", "-H", "--pager", "--html", "-k"},
++    "more": {"-P", "-H", "--pager", "--html", "-k"},
++    "nvidia-smi": {"-f", "--filename", "--gpu-reset", "--summary"},
++    "sort": {"-o", "--output", "--compress-program", "-T", "--temporary-directory"},
++    "ss": {"-K", "--kill", "-D", "--diag"},
++    "tree": {"-o", "-R"},
++    "xxd": {"-r", "-revert", "--revert"},
++}
++
++
++def test_ubuntu_allowlist_matches_reviewed_v1_data():
++    assert ALLOWLIST.is_file(), f"missing Ubuntu policy data: {ALLOWLIST}"
++    with ALLOWLIST.open("rb") as stream:
++        entries = tomllib.load(stream)
++
++    assert entries.keys().isdisjoint(OMITTED), entries.keys() & OMITTED
++    for word, forbidden in FORBIDDEN_OPTIONS.items():
++        entry = entries.get(word, {})
++        tokens = set(entry.get("flags", ())) | set(entry.get("options", ()))
++        assert tokens.isdisjoint(forbidden), (word, tokens & forbidden)
++
++    for word in ("date", "env", "hostname", "printenv"):
++        assert entries[word]["max_operands"] == 0, word
++    for word in ("base64", "column", "cut", "uniq", "xxd"):
++        assert entries[word]["max_operands"] == 1, word
++
++    for word, entry in entries.items():
++        assert entry.keys() <= {"flags", "options", "subcommands", "max_operands", "stdin"}, word
++        if "max_operands" in entry:
++            assert type(entry["max_operands"]) is int and entry["max_operands"] >= 0, word
++        if "stdin" in entry:
++            assert entry["stdin"] is True, word
++
++    assert entries == EXPECTED

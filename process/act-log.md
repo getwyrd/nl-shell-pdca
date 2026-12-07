@@ -105,3 +105,36 @@ Before filing, each §10 follow-up was checked against nl-shell `main` (1a1e980)
 ## How effectiveness will be judged
 - The 2026-10-15 criteria still apply, unchanged. Judge them once nl-shell-pdca#23 and pdca-harness#758–#761 land and are re-rendered.
 - The next review should find #209–#213 closed or scheduled, and should not see these defects again in the gate children (#204–#206).
+
+# Act review — 2026-12-06 — cycles considered: issue_80, issue_94, issue_139, issue_191, issue_20, issue_76, issue_78
+
+## What the cycles' records exposed
+- **Leaf sandbox denies loopback sockets.** This hit all 7 cycles: the §6 "external dependency: loopback/ipv4/local-sockets" entry. There was never an automated whole-suite T3 green, and issue_80's C4 positive control couldn't be proved. It started when Do moved to Codex. Already owned by pdca-harness#973, which is still open.
+- **Size backstop misfires.** issue_20 is a docs-only 313-line ADR that took 5 rounds. In issue_76, the rounds were directed by the human for security. issue_94 is docs-only and took 4 rounds. Owned by #719 and #556. The new data points went on #719.
+- **The brief contradicts a cited ADR, or its Scope excludes what the criterion needs.** issue_76 (ADR-0015 `keep_credentials`), issue_191 (ADR-0029 word lexing) and issue_78 (a gate API change excluded by Scope). The plan advisory caught all three before Do (6–8 findings, brief revised), so the gate works, but each cost a revision. This is close to #759, so the pattern and a proposed planner self-check went there as a comment.
+- **C4 unverifiable on docs-only slices** (issue_20, issue_94). This is the intended human confirmation. #691 is related upstream.
+- **T5 prior art in a one-commit target.** Still in every cycle. Owned by #575.
+- **Fitness-to-purpose: slices proven only on fixtures and unreachable from the shipped CLI** (issue_76, issue_78). This isn't a process gap. Live execution is a planned piece of work, already scheduled as nl-shell#266.
+
+## Process deltas
+No delta warranted. Each recurring class maps to an open upstream issue (#973, #719/#556, #759, #575, #691). None has landed, so an instance-side workaround now would be forced.
+- Comment on pdca-harness#719 (size backstop: docs-only and human-directed rounds) → https://github.com/eduralph/pdca-harness/issues/719#issuecomment-7491000159
+- Comment on pdca-harness#759 (criterion vs. cited ADR / Scope self-check) → https://github.com/eduralph/pdca-harness/issues/759#issuecomment-7491000678
+
+## Follow-ups routed (not process deltas — work handed to an owner)
+- Another bug (nl-shell): the allowlist's network rule defers `df` but not path readers on NFS/autofs paths (issue_139 §10). Cross-linked on #198 → https://github.com/getwyrd/nl-shell/issues/271
+- Another bug (nl-shell): the mixed-script gate rejects ordinary multilingual text in quoted arguments (issue_191 §10). Cross-linked on #191 → https://github.com/getwyrd/nl-shell/issues/272
+- Another bug (bashwalker): `сurl=1 ls` is reported as a prefix assignment, but bash runs `сurl=1` as the command, exit 127, checked locally (issue_191 §10) → https://github.com/getwyrd/bashwalker/issues/57
+- Another bug (bashwalker): literal words in `for…in`, `case` patterns, `[[ ]]`, `a=(…)` and here-doc bodies aren't published (issue_191 §10) → https://github.com/getwyrd/bashwalker/issues/58
+- Another bug (nl-shell): 8 known ADR-0030 gaps to settle with test vectors (issue_20 §10). Cross-linked on #11 and #18 → https://github.com/getwyrd/nl-shell/issues/273
+- Checked and already tracked: issue_78's live execution, output mirroring and `sudo -k` are in nl-shell#266. issue_94's architecture wording is in nl-shell#253.
+- Added to an existing nl-shell issue: issue_76's live `@@`-loop cleanup adapter and its test clean-up (private attributes → constructor). The human decided #266 covers it → https://github.com/getwyrd/nl-shell/issues/266#issuecomment-7491119314
+- Closed carry-over from 2026-10-15: posted the mixed-script descope and the Unicode 16.0.0 pin on nl-shell#144 → https://github.com/getwyrd/nl-shell/issues/144#issuecomment-7491118130
+- Closed carry-over from 2026-10-15: posted the 2026-10-21 P1–P5 privilege-rule decision on nl-shell#155 → https://github.com/getwyrd/nl-shell/issues/155#issuecomment-7491118762
+- Carried over, still open: on #198, "child-1, child-2" should point to #204 (since 2026-10-26). Owner: human.
+- Process-delta ledger (`process/act-ledger.json`): every signal stays `open`. The new loopback signal maps to pdca-harness#973. The new docs-only C4 signal maps to #691.
+
+## How effectiveness will be judged
+- After #973 lands and the instance is re-rendered, the "external dependency: loopback" class should drop to 0 for Codex-built bundles.
+- After #719 lands, docs-only slices (like issue_20 and issue_94) shouldn't get split advice on round count alone.
+- At the next review, check that #271–#273 and bashwalker#57/#58 are scheduled or closed. The issue_191 word gaps shouldn't recur in #191's next slice.

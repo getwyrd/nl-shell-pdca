@@ -1,0 +1,33 @@
+Route every shell turn through the policy gate before it can run
+
+Until now nothing typed or proposed in the shell was checked before it got
+near bash. Typed and forced (\cmd) commands returned a placeholder, and model
+proposals were only previewed, so the components that should guard execution
+(policy gate, confirmation prompt, persistent session) were never connected.
+
+Every turn now takes one path: the gate assesses the exact text for its origin
+and the current session, and the user confirms when the gate's class requires
+it. Only that exact approved text is handed to the session. An edit is assessed
+again as typed input and does not keep the original approval. A model's risk
+label can raise the class but never lower it. A command proposed after the
+model read untrusted text lists the untrusted sources by position, without
+repeating their content. If the proposal would need privileges, it is
+discarded without being shown and requested once more without the untrusted
+text. Only a command that actually ran feeds its exit status into the next
+request. Command output, background output and secret-labelled state are
+never sent.
+
+The shipped CLI still cannot execute anything on this base. It runs the real
+gate for assessment, but no complete classifier or protected privilege path
+exists yet. It therefore supplies no execution authority and does not start
+bash, and typed commands now report "Command not submitted: execution
+authority unavailable." Turning on live execution is follow-up work that
+depends on the remaining classifier, state capture and sudo handling issues.
+
+The threat model now describes the new boundary, and a scoped design draft is
+added under docs/design/proposals/draft/. Placeholder expectations in the
+existing tests are updated to the new preview and no-execution behaviour.
+tests/test_turn_pipeline.py covers the turn contract end to end through
+Repl.run() and cli.main.
+
+Fixes #78

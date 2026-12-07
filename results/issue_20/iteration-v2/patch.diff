@@ -1,0 +1,474 @@
+diff --git a/docs/design/adr/0016-taint-model-v2.md b/docs/design/adr/0016-taint-model-v2.md
+index ddf7adb..2da7549 100644
+--- a/docs/design/adr/0016-taint-model-v2.md
++++ b/docs/design/adr/0016-taint-model-v2.md
+@@ -43,7 +43,7 @@ user's own screen and in the local model's context.
+ | man pages under `/usr/share/man` owned by a dpkg package; `--help` of dpkg-owned binaries (harvested in the reference VM, #23); the vendored tldr snapshot (#80) | local-reference |
+ | retrieved history examples (only turns recorded as untainted, point 4) | local-reference |
+ | stdout, stderr, file contents, file names, `ls` output, anything from the network | untrusted |
+-| environment variables, except a fixed list nl-shell itself sets or the shell defines (`HOME`, `USER`, `SHELL`, `LANG`, `TERM`, `PWD`) | untrusted |
++| environment variables, except a fixed list nl-shell itself sets or the shell defines (`HOME`, `USER`, `SHELL`, `LANG`, `TERM`, `PWD`); see [ADR-0030](0030-secret-filtering.md) for what may be disclosed | untrusted |
+ | quarantined-reader output (ADR-0017) | untrusted |
+ | answers of `?` (ask mode) that read untrusted text | untrusted |
+ | output of a command that read a sensitive location, and of the environment dumpers, as listed in the target's `sensitive.toml` (ADR-0025) | secret: shown on screen only; never sent to the command model or the reader, never logged, never retrieved |
+diff --git a/docs/design/adr/README.md b/docs/design/adr/README.md
+index 9ef880b..8249fda 100644
+--- a/docs/design/adr/README.md
++++ b/docs/design/adr/README.md
+@@ -89,3 +89,4 @@ frontmatter, and both sides of every supersession agree. Run
+ | [0027](0027-proposal-and-spec-process.md) | Proposal and specification process, lifecycle, and immutability | Proposed |
+ | [0028](0028-supersession.md) | How a frozen document is superseded | Proposed |
+ | [0029](0029-bashwalker-for-the-gates-walk.md) | The policy gate's bash walk comes from the bashwalker package, pinned exactly | Proposed |
++| [0030](0030-secret-filtering.md) | Filter secrets before captured state leaves the session | Proposed |
+diff --git a/src/nl_shell/repl.py b/src/nl_shell/repl.py
+index a97fe59..5689fbc 100644
+--- a/src/nl_shell/repl.py
++++ b/src/nl_shell/repl.py
+@@ -14,6 +14,7 @@ from nl_shell.gate.parse import RANK
+ from nl_shell.input_modes import Mode, StatusLine
+ from nl_shell.reader import StateItem
+ from nl_shell.router import Route, route
++from nl_shell.secret_filter import CLEAN_LABELS, scrub_state
+ from nl_shell.session import CommandRefused, SessionError
+ 
+ if TYPE_CHECKING:
+@@ -29,8 +30,6 @@ DECLINED = "Command not submitted: approval not recorded."
+ TOO_NARROW = "Terminal too narrow to display the command safely."
+ STAGE_PROMPT = "Run this proposal with y [No]: "
+ EDIT_PROMPT = "Edit command: "
+-CLEAN_LABELS = frozenset({"trusted", "local-reference"})
+-PROMPT_LABELS = CLEAN_LABELS | {"untrusted"}
+ NO_BACKEND = (
+     "No model backend is configured, so nl-shell can't answer this yet: "
+     "the model client arrives with #77."
+@@ -333,9 +332,12 @@ class Repl:
+         from nl_shell import prompts
+         from nl_shell.backend import BackendError
+ 
+-        # Allow only canonical displayable labels. This also drops unknown, unlabelled
+-        # and noncanonical secret labels before either model input is rendered.
+-        items = tuple(item for item in self._state_items() if item.label in PROMPT_LABELS)
++        # Both the backend and :context get these same disclosure-filtered items.
++        items = tuple(
++            StateItem(item.label, text)
++            for item in self._state_items()
++            if (text := scrub_state(item.label, item.text)) is not None
++        )
+         while True:
+             untrusted = tuple(i for i, item in enumerate(items, 1) if item.label == "untrusted")
+             state = json.dumps([{"label": item.label, "text": item.text} for item in items])
+diff --git a/.oss-scanner/threat_model.md b/.oss-scanner/threat_model.md
+--- a/.oss-scanner/threat_model.md
++++ b/.oss-scanner/threat_model.md
+@@ -183,9 +183,12 @@
+ - **Only completed runs update turn-result context.** The turn loop contributes the
+   control-channel status of the most recent result with `ran=True`. Rejections,
+   cancellations, submission errors and completions without a run leave it unchanged.
+-  Foreground and background bytes are not sent. The prompt seam accepts only the
+-  canonical trusted, local-reference and untrusted labels, so secret and unknown
+-  labels are omitted before rendering.
++  The live producer does not send foreground or background bytes. At the shared model
++  and `:context` boundary, the provenance allowlist excludes secret and unknown items.
++  ADR-0030 also scrubs recognized credentials from eligible state and omits ambiguous
++  items before rendering or retaining it for replay, including clean-room retries.
++  This narrow backstop does not replace source exclusion (ADR-0025) or implement
++  environment capture (#11), session-log or training-write enforcement (#18/#30).
+ - **Model output is never piped into the shell without going through the gate.**
+ - **The gate assumes nothing is safe until it has proof** (`nl_shell.gate`, #196). Its
+   shell layer parses with the pinned tree-sitter-bash and holds six properties. (1) The
+@@ -379,8 +382,9 @@
+   - the command model or reader gets network access in the default config.
+ - **Medium:**
+   - the agent loop exceeds its step limit or skips a per-step confirm;
+-  - secrets from the environment or command output reach the state block, the session
+-    log or `:context` despite the filter;
++  - arbitrary or encoded secrets evade the narrow ADR-0030 backstop and reach model
++    state or `:context`; future writers (#18/#30) must honor the scrub-or-omit contract
++    rather than logging raw capture;
+   - a destructive command is classed as merely mutating;
+   - a read-only content reader runs unconfirmed on a device, FIFO, socket or missing path;
+   - the session doesn't enter degraded mode when its hooks were changed.
+diff --git a/src/nl_shell/secret_filter.py b/src/nl_shell/secret_filter.py
+new file mode 100644
+index 0000000..ebee254
+--- /dev/null
++++ b/src/nl_shell/secret_filter.py
+@@ -0,0 +1,121 @@
++"""Disclosure policy for captured state, independent of producers and sinks."""
++
++from __future__ import annotations
++
++import re
++from collections.abc import Mapping
++
++CLEAN_LABELS = frozenset({"trusted", "local-reference"})
++_STATE_LABELS = CLEAN_LABELS | {"untrusted"}
++_REDACTED = "<redacted>"
++_MAX_ITEM = 65_536
++
++_ENV = {
++    "LANG": re.compile(
++        r"(?:C|POSIX|[A-Za-z]{2,3}(?:_(?:[A-Za-z]{2}|[0-9]{3}))?)"
++        r"(?:\.[A-Za-z0-9][A-Za-z0-9_-]*)?(?:@[A-Za-z0-9][A-Za-z0-9_-]*)?"
++    ),
++    "TERM": re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]*"),
++}
++
++_KEY = r"(?:PASSWORD|PASSWD|TOKEN|ACCESS_TOKEN|API_TOKEN|API_KEY|SECRET|CLIENT_SECRET)"
++# The unquoted alternative must not match inside a quoted key or a longer identifier.
++_FIELD = rf"""(?<![\w."'\-])(?:"{_KEY}"|'{_KEY}'|{_KEY}(?!["']))[ \t]*[:=]"""
++_BEARER = r"""(?<![\w."'\-])Authorization[ \t]*:[ \t]*Bearer(?![\w-])"""
++_PEM_MARKER = r"-----(?P<edge>BEGIN|END) (?P<kind>(?:[A-Z0-9]+ )*PRIVATE KEY)-----"
++_HEADERS = re.compile(rf"(?P<pem>{_PEM_MARKER})|(?P<bearer>{_BEARER})|{_FIELD}", re.I | re.ASCII)
++_PEM = re.compile(_PEM_MARKER, re.I | re.ASCII)
++_HSPACE = re.compile(r"[ \t]*")
++_LINE_END = re.compile(r"[ \t]*(?:\r?\n|\Z)")
++_QUOTED = {
++    quote: re.compile(rf"{quote}(?:[^\\{quote}\r\n]|\\[^\r\n])*{quote}")
++    for quote in ("'", '"')
++}
++_TOKEN = re.compile(r"[^\s,;)\]}]+")
++_BARE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./+~@%!\-]*={0,2}")
++_BEARER_TOKEN = re.compile(r"(?=[\-._~+/]*[A-Za-z0-9])[A-Za-z0-9\-._~+/]+=*")
++
++
++def admit_environment(environment: Mapping[str, str]) -> dict[str, str]:
++    """Admit only well-formed LANG and TERM, without reading ambient environment."""
++    admitted = {}
++    for name, grammar in _ENV.items():
++        value = environment.get(name)
++        if isinstance(value, str) and len(value) <= 64 and grammar.fullmatch(value):
++            admitted[name] = value
++    return admitted
++
++
++def _pem_end(text: str, opening: re.Match[str]) -> int | None:
++    if opening["edge"].upper() != "BEGIN" or not _LINE_END.match(text, opening.end()):
++        return None
++    closing = _PEM.search(text, opening.end())
++    if (
++        closing is None
++        or closing["edge"].upper() != "END"
++        or closing["kind"].upper() != opening["kind"].upper()
++    ):
++        return None
++    line_start = text.rfind("\n", opening.end(), closing.start())
++    if line_start == -1 or text[line_start + 1 : closing.start()].strip(" \t"):
++        return None
++    return closing.end() if _LINE_END.match(text, closing.end()) else None
++
++
++def scrub_output(text: str) -> str | None:
++    """Scrub recognized values, or omit an item that cannot be safely parsed."""
++    if not isinstance(text, str) or len(text) > _MAX_ITEM:
++        return None
++    parts: list[str] = []
++    cursor = 0
++    enclosed = False
++    for header in _HEADERS.finditer(text):
++        if header.start() < cursor:
++            # Only skip a header contained in a quoted value or PEM block. A
++            # crossing header may introduce a value outside the redacted span.
++            if not enclosed or header.end() > cursor:
++                return None
++            continue
++        if header["pem"]:
++            end = _pem_end(text, header)
++            if end is None:
++                return None
++            parts.extend((text[cursor : header.start()], _REDACTED))
++            cursor, enclosed = end, True
++            continue
++
++        start = _HSPACE.match(text, header.end()).end()
++        quote = text[start : start + 1]
++        if header["bearer"]:
++            if start == header.end():
++                return None
++            grammar = _BEARER_TOKEN
++        elif quote in _QUOTED:
++            match = _QUOTED[quote].match(text, start)
++            if match is None:
++                return None
++            end = match.end()
++            if end < len(text) and not (text[end].isspace() or text[end] in ",;)]}"):
++                return None
++            parts.extend((text[cursor : start + 1], _REDACTED, quote))
++            cursor, enclosed = end, True
++            continue
++        else:
++            grammar = _BARE
++
++        # Validate the whole token. Matching just a prefix could leave the
++        # credential after unsupported punctuation or a second separator.
++        match = _TOKEN.match(text, start)
++        if match is None or not grammar.fullmatch(match[0]):
++            return None
++        parts.extend((text[cursor:start], _REDACTED))
++        cursor, enclosed = match.end(), False
++    parts.append(text[cursor:])
++    return "".join(parts)
++
++
++def scrub_state(label: str, text: str) -> str | None:
++    """Enforce source exclusion first, then scrub without upgrading provenance."""
++    if label not in _STATE_LABELS:
++        return None
++    return scrub_output(text)
+diff --git a/tests/test_secret_filter.py b/tests/test_secret_filter.py
+new file mode 100644
+index 0000000..8be2f0a
+--- /dev/null
++++ b/tests/test_secret_filter.py
+@@ -0,0 +1,169 @@
++"""Disclosure policy conformance and the real model/context boundary."""
++
++import importlib.util
++import io
++import json
++
++import pytest
++
++from nl_shell import prompts
++from nl_shell.backend import RecordingStub
++from nl_shell.reader import StateItem
++from nl_shell.repl import Repl
++
++
++@pytest.mark.parametrize(
++    "ambiguous",
++    [
++        'PASSWORD="TOKEN" = synthetic-overlap',
++        'password => "synthetic-overlap"',
++        "password: |\n synthetic-overlap",
++    ],
++)
++def test_foreground_state_is_filtered_before_both_sinks(monkeypatch, ambiguous):
++    request = "Explain TOKEN=synthetic-user-text"
++    lines = iter([f"@ {request}", ":context", ":exit"])
++    backend = RecordingStub(["{}"])
++    out = io.StringIO()
++    loaded = prompts.Prompts("fixture", (), "State={state}\nRequest={request}", ())
++    repl = Repl(lambda _prompt: next(lines), out, backend=backend, prompts=loaded)
++    state = (
++        StateItem("untrusted", "worker diagnostic; TOKEN=synthetic-captured-value"),
++        StateItem("secret", "synthetic-screen-only"),
++        StateItem("untrusted", f"omit-this-item; {ambiguous}"),
++        StateItem("unknown", "synthetic-unknown-source"),
++    )
++    monkeypatch.setattr(repl, "_state_items", lambda: state)
++    assert repl.run() == 0
++
++    (sent,) = backend.inputs
++    payload = sent[-1].content
++    replay = out.getvalue()
++    withheld = (
++        "synthetic-captured-value",
++        "synthetic-screen-only",
++        "synthetic-overlap",
++        "synthetic-unknown-source",
++        "omit-this-item",
++    )
++    leaks = [
++        (sink, value)
++        for sink, text in (("backend", payload), (":context", replay))
++        for value in withheld
++        if value in text
++    ]
++    assert not leaks
++    assert payload.endswith(f"\nRequest={request}")
++    state_json = payload.removeprefix("State=").split("\nRequest=", 1)[0]
++    assert json.loads(state_json) == [
++        {"label": "untrusted", "text": "worker diagnostic; TOKEN=<redacted>"}
++    ]
++    assert prompts.render_input(sent) in replay
++
++
++def _policy():
++    # The C4 red leg reverts the production module. Only the pre-existing REPL
++    # path above is the regression oracle, not absence of the new API.
++    if importlib.util.find_spec("nl_shell.secret_filter") is None:
++        pytest.skip("proposed policy API not present on the pre-fix tree")
++    from nl_shell import secret_filter
++
++    return secret_filter
++
++
++def test_environment_admission_is_synthetic_and_deny_by_default():
++    policy = _policy()
++    assert policy.admit_environment(
++        {
++            "LANG": "en_US.UTF-8",
++            "TERM": "xterm-256color",
++            "HOME": "/home/sample",
++            "USER": "sample",
++            "SHELL": "/bin/bash",
++            "PWD": "/home/sample/project",
++            "EXTRA": "ordinary",
++            "API_KEY": "synthetic-env-value",
++        }
++    ) == {"LANG": "en_US.UTF-8", "TERM": "xterm-256color"}
++    assert policy.admit_environment({"LANG": "C.UTF-8", "TERM": "dumb"}) == {
++        "LANG": "C.UTF-8",
++        "TERM": "dumb",
++    }
++    assert policy.admit_environment({"lang": "C", "term": "dumb"}) == {}
++
++
++@pytest.mark.parametrize(
++    "value", ["", "x\r\ny", "x\n", " with-space", "/tmp/file", "é", "x" * 65]
++)
++def test_environment_rejects_malformed_identifiers(value):
++    assert _policy().admit_environment({"LANG": value, "TERM": value}) == {}
++
++
++def _private_key_marker(edge, kind=""):
++    """Build markers around a synthetic body, never load a key file."""
++    key_type = f"{kind} " if kind else ""
++    return f"-----{edge} {key_type}PRIVATE KEY-----"
++
++
++@pytest.mark.parametrize(
++    "text, expected",
++    [
++        ("worker diagnostic", "worker diagnostic"),
++        ("Last command exit status: 1", "Last command exit status: 1"),
++        (
++            "X_TOKEN=value api-token=value db.password=value",
++            "X_TOKEN=value api-token=value db.password=value",
++        ),
++        ("passWord: synthetic; PASSWD=synthetic", "passWord: <redacted>; PASSWD=<redacted>"),
++        ("TOKEN=synthetic ACCESS_TOKEN=synthetic", "TOKEN=<redacted> ACCESS_TOKEN=<redacted>"),
++        ("API_TOKEN=a.b API_KEY=abc/def+ghi=", "API_TOKEN=<redacted> API_KEY=<redacted>"),
++        ("SECRET=synthetic CLIENT_SECRET=synthetic", "SECRET=<redacted> CLIENT_SECRET=<redacted>"),
++        ('{"API_KEY": "sample with spaces", "ok": true}', '{"API_KEY": "<redacted>", "ok": true}'),
++        (r"note: secret='sample\'s text'; done", "note: secret='<redacted>'; done"),
++        ('PASSWORD="TOKEN = sample"; diagnostic', 'PASSWORD="<redacted>"; diagnostic'),
++        ("aUtHoRiZaTiOn: bEaReR sample.a-b=; ok", "aUtHoRiZaTiOn: bEaReR <redacted>; ok"),
++        (
++            f"before\n{_private_key_marker('BEGIN', 'OPENSSH')}\nsample\n"
++            f"{_private_key_marker('END', 'OPENSSH')}\nafter",
++            "before\n<redacted>\nafter",
++        ),
++        (
++            f"{_private_key_marker('BEGIN', 'RSA')}\r\nsample\r\n"
++            f"  {_private_key_marker('END', 'RSA')}\r\nafter",
++            "<redacted>\r\nafter",
++        ),
++        ("password => \"synthetic\"", None),
++        ("password: |\n synthetic", None),
++        ("password: >-\n synthetic", None),
++        ("token = = synthetic", None),
++        ("password :: synthetic", None),
++        ('PASSWORD="TOKEN" = synthetic', None),
++        ("PASSWORD='API_KEY': synthetic", None),
++        ("TOKEN=API_KEY= synthetic", None),
++        ("TOKEN=synthetic*fragment", None),
++        ("TOKEN=", None),
++        ("TOKEN=\nsynthetic", None),
++        ("TOKEN='synthetic\ncontinued'", None),
++        ("Authorization: Bearer", None),
++        ("Authorization: Bearer > synthetic", None),
++        (f"{_private_key_marker('BEGIN')}\nsynthetic", None),
++        (
++            f"{_private_key_marker('BEGIN')}\nsynthetic\n{_private_key_marker('END', 'RSA')}",
++            None,
++        ),
++        (f"synthetic\n{_private_key_marker('END')}", None),
++        ("x" * 65_537, None),
++    ],
++)
++def test_output_conformance(text, expected):
++    assert _policy().scrub_output(text) == expected
++
++
++@pytest.mark.parametrize("label", ["secret", "Secret", "", "unexpected"])
++def test_source_exclusion_is_independent_of_content(label):
++    assert _policy().scrub_state(label, "ordinary screen text") is None
++
++
++@pytest.mark.parametrize("label", ["trusted", "local-reference", "untrusted"])
++def test_eligible_provenance_does_not_exempt_text(label):
++    assert _policy().scrub_state(label, "TOKEN=synthetic") == "TOKEN=<redacted>"
+diff --git a/docs/design/adr/0030-secret-filtering.md b/docs/design/adr/0030-secret-filtering.md
+new file mode 100644
+index 0000000..bf1860e
+--- /dev/null
++++ b/docs/design/adr/0030-secret-filtering.md
+@@ -0,0 +1,76 @@
++---
++created: 06.12.2026 12:00
++type: adr
++status: Proposed
++tags:
++  - adr
++---
++# 0030. Filter secrets before captured state leaves the session
++
++## Context
++
++ADR-0016 labels items by provenance, not by whether their contents may be disclosed.
++ADR-0025 keeps output from sensitive paths and environment dumpers screen-only. Issue
++#20 adds a second layer for captured state whose source is otherwise eligible.
++
++## Decision
++
++**Environment admission is deny by default.** Admit only the exact names `LANG` and
++`TERM`, with nonempty ASCII values of at most 64 characters. `LANG` accepts `C`,
++`POSIX`, or a two- or three-letter language with optional territory (two letters or
++three digits), optionally followed by a codeset (`.`) and modifier (`@`). Codesets and
++modifiers start with a letter or digit and may also contain underscores and hyphens.
++`TERM` starts with a letter or digit and may also contain periods, underscores, plus
++signs and hyphens. No trimming, expansion, newlines or case-folding of names. Raw
++`HOME`, `USER`, `SHELL`, `PWD` and all unknown names are withheld even when trusted.
++The structured cwd in ADR-0016 is a separate input, not a copy of environment `PWD`.
++
++**Captured state is scrubbed or omitted.** Keep only canonical `trusted`,
++`local-reference` and `untrusted` items. In particular, never disclose `secret` items.
++Filter every eligible item's text independently, without changing its label. Omit
++non-text input or items longer than 65,536 characters. The deterministic backstop
++recognizes these forms with ASCII case-insensitive matching:
++
++- Fields named `PASSWORD`, `PASSWD`, `TOKEN`, `ACCESS_TOKEN`, `API_TOKEN`, `API_KEY`,
++  `SECRET` or `CLIENT_SECRET`. Match a whole identifier (not part of a word, dotted
++  or hyphenated key), optionally quoted, followed by `=` or `:` with optional
++  horizontal spacing. Replace a single bare value or the contents of a single- or
++  double-quoted value with `<redacted>`, preserving the field and the quotes. Bare
++  values start with an ASCII letter or digit, then may contain letters, digits,
++  `_./+~@%!-` and up to two trailing padding equals signs. Bare tokens stop at
++  whitespace or `,;)]}`. Quoted values can contain escaped characters but not line
++  breaks. A closing quote must be followed by the same separators or the end of the item.
++- Unquoted `Authorization: Bearer` headers with horizontal space before the value.
++  Replace the whole token with `<redacted>`. The token uses ASCII letters, digits,
++  `-._~+/` and optional trailing equals signs, and must contain a letter or digit.
++- PEM private-key blocks from a `BEGIN … PRIVATE KEY` delimiter through a matching
++  `END … PRIVATE KEY` delimiter, including unqualified `PRIVATE KEY`. Allow LF and CRLF.
++  The opening delimiter ends its line and the closing delimiter occupies its own
++  line, with optional horizontal whitespace. Replace the whole block with `<redacted>`.
++
++If a recognized field is missing a value, uses unsupported or ambiguous value syntax
++(such as `=>`, a YAML block scalar, or repeated separators), overlaps a redacted span
++without being wholly enclosed in a quoted value or PEM block, or has an incomplete or
++mismatched private-key block, omit the entire item. This is not a general shell, YAML,
++or JSON parser. Arbitrary, encoded, or differently formatted secrets can evade the
++backstop, so source exclusion remains the primary defense.
++
++**Filter at the disclosure boundary.** Filter prelabelled state before creating the
++model messages that `:context` replays. The clean-room retry selects from those same
++already-filtered items. This does not change terminal display or scrub text typed by the
++user. Issue #11 must supply structured, prelabelled inputs, apply environment admission
++to raw environment mappings, and keep ADR-0025 source exclusion. It does not get to
++disclose text merely by applying a provenance label.
++
++Issue #18 and #30 writers must consume scrubbed, eligible state or apply the same
++scrub-or-omit policy before persisting it. They must not persist raw capture as a
++substitute. The session-log v1 contract limits context to the truncated, scrubbed items
++actually sent and forbids recording forwarded keystrokes, with directory `0700` and
++file `0600` as already specified there and in ADR-0020. This slice does not implement
++or verify those writers or the live capture producers.
++
++## Consequences
++
++The model and `:context` may see less state, with no wire format change. A denylist
++cannot account for unknown environment variable names, and output patterns alone cannot
++account for unknown representations. Raw text is never sent to a model for redaction.
