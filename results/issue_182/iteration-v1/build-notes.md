@@ -1,0 +1,34 @@
+# Do build notes — issue #182
+
+Base is `getwyrd/nl-shell` `main` at `7152ba09ba58c7b0a937951257a503db231ee901`. Citations in this note are to that unchanged target. The patch and the standalone test use the target's `.github/triage/` suite (`.github/workflows/triage-priority.yml:60–73`).
+
+## Decisions and target citations
+
+- Removed the type gate and its no-priority comment (`.github/triage/triage_priority.py:57–64,347–369`). All four types now use the bug path's existing unsure branch or its single priority computation, including `LABEL_FLOORS`. An existing type label is still kept, and a differing verdict type is still noted (`.github/triage/triage_priority.py:66–82,347–390`). The schema's reasons now describe both the issue's impact and the impact of leaving work undone, in line with the new prompt (`.github/triage/triage_priority.py:101–113`; `.github/triage/prompt.md:7–27`).
+- Identified legacy skips by the historical table row, using only comments with the workflow marker and bot author. The back-fill requires exactly one such triage comment, no priority and no `needs-triage`, besides the existing eligibility checks. Both the batch selector and classify's fresh-read skip check use that same rule. Apply validates a boolean back-fill mode in the plan and rechecks the rule on fresh labels after comparing comment counts, so the existing edit retry is not inadvertently available to a back-fill. Neither selection order nor the per-batch limit changed (`.github/triage/triage_priority.py:51–55,274–308,321–322,366–368,397–405,438–474,543–580,594–606,630–640,653–665,691–698`). The workflow already separates edit retries from manual `--all` dispatch and serializes back-fills in one concurrency group (`.github/workflows/triage-priority.yml:56–58,157–166`).
+- Ruled out inferring a legacy skip from the current type label and missing priority alone. That would also match an ordinary triage whose priority was manually removed, and could not distinguish a copied legacy row from the bot's own row. The original comments already carry the relevant reason and authorship, so the fix reuses the paginated comments request, with no extra GitHub fetch or model call per issue (`.github/triage/triage_priority.py:347–368,543–580,634–640`). A separate non-bug calculator would duplicate the table-and-override policy without changing it (`.github/triage/triage_priority.py:66–82,369–390`).
+- Added `backend`, `config`, `prompts`, `proposal`, `packaging`, and `tooling` areas. `tooling` covers both `scripts/` and `.github/workflows/`. Kept the existing color and `*` owner fallback. Config already drives allowed areas, apply creates missing labels, and unowned areas fall back to `*` (`.github/triage/labels.json:14–22,32–34`; `.github/triage/prompt.md:29–39`; `.github/triage/triage_priority.py:85–98,392–395,583–591`; `docs/design/adr/0026-issue-priority-scheme.md:55–58`). Cross-checked the 13 area labels across the three files and checked each of the seven requested path groupings, color, and fallback.
+- Documented absence-based severity and reach, the shared table and release-gating override for placeable verdicts, plus the narrow back-fill exception in the proposed ADR. For covered threats, the threat model governs severity on disagreement and translates Critical/High/Medium/Low to `sev:critical/major/minor/trivial`. ADR-0026's severity definitions govern other issues, and its table and overrides still govern priority (`docs/design/adr/0026-issue-priority-scheme.md:36–103`; `.oss-scanner/threat_model.md:373–406`).
+- Replaced the old no-priority assertions and added tests for the release floor and unsure verdicts (`.github/triage/test_triage_priority.py:284–337`). Extended the existing offline back-fill, author, and plan handoff coverage through the actual batch and write paths (`.github/triage/test_triage_priority.py:240–267,462–532`).
+
+## Red → green and forced refutation
+
+Ran the brief's project command `python3 -I -m unittest discover -s .github/triage -v` on Python 3.14.4, with a 60-second outer timeout and `TMPDIR` inside the supplied worktree. This is the suite configured by `.github/workflows/triage-priority.yml:60–73`.
+
+**(a) Genuine red — yes.** Reversed the production diff, verified all four non-test files matched `HEAD`, and kept the final regression test in place. Exit **1**. The suite ran **70** tests and reported **9** failures across these five methods:
+
+- `Backfill.test_legacy_type_skip_is_backfilled_once_through_classify_and_apply` — no plan was produced for the legacy issue.
+- `BuildPlan.test_existing_non_bug_label_wins_over_a_bug_verdict` — keeping the non-bug type suppressed its priority.
+- `BuildPlan.test_non_bug_release_gating_raises_p3_to_p1` — no P1 was added.
+- `BuildPlan.test_non_bug_types_get_priority_from_the_table` — enhancement, documentation and research all failed their label assertions.
+- `BuildPlan.test_unsure_non_bug_gets_needs_triage` — enhancement, documentation and research all failed to receive `needs-triage`.
+
+Reapplied the exact production diff and ran the same command. Exit **0**, **70** tests, `OK`.
+
+**(b) Production path — yes.** The verdict tests call production `validate` and `build_plan`. The workflow test calls production `run_classify` with `all=True`, whose batch selection and classification both fetch the issue, writes and reads the real plan, then calls production `run_apply` to check and apply it. The seams are external GitHub responses/writes, label provisioning, and the SDK/model answer, not any of the changed decision or handoff logic (`.github/triage/test_triage_priority.py:52–54,252–267,462–532`; `.github/triage/triage_priority.py:336–390,438–485,543–580,594–617,622–685`).
+
+**(c) Fixture includes the fault — yes.** The batch includes an open documentation issue with the exact legacy bot marker and type-only row and no priority or `needs-triage`. It also includes a normal bot comment with a human copy of the old row, an issue with two bot comments, an already-prioritized issue, a `needs-triage` issue and a closed issue. The selected legacy issue gets one new comment from an unsure verdict. The test removes the new `needs-triage` label, then checks that replay and a fresh batch still cannot post a third comment. It also checks that apply declines if a priority or `needs-triage` appears between jobs (`.github/triage/triage_priority.py:289–308,366–374,543–580,594–617`). No live back-fill was attempted.
+
+## Commit readiness
+
+Ran the target's installed managed pre-commit hook against the five staged blobs in a worktree-local alternate Git index and object directory. Both configured gitleaks checks passed. The machine-local filename hook reported no matching files. The target hook configuration lists no formatter for these files (`.pre-commit-config.yaml:14–38`). `git diff --check` passed.
