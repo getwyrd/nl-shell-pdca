@@ -1,0 +1,491 @@
+diff --git a/.github/triage/labels.json b/.github/triage/labels.json
+index c736768..33e29e3 100644
+--- a/.github/triage/labels.json
++++ b/.github/triage/labels.json
+@@ -18,7 +18,13 @@
+     "area:targets": {"color": "0e8a16", "description": "OS targets and their data (incl. the command provider)"},
+     "area:repl": {"color": "0e8a16", "description": "REPL loop and user interaction"},
+     "area:docs": {"color": "0e8a16", "description": "ADRs, specs, threat model and other docs"},
+-    "area:tests": {"color": "0e8a16", "description": "Test suite only"}
++    "area:tests": {"color": "0e8a16", "description": "Test suite only"},
++    "area:backend": {"color": "0e8a16", "description": "Model backends (backend.py)"},
++    "area:config": {"color": "0e8a16", "description": "Configuration and settings (config.py)"},
++    "area:prompts": {"color": "0e8a16", "description": "Model prompts (prompts.py)"},
++    "area:proposal": {"color": "0e8a16", "description": "Model command proposals (proposal.py)"},
++    "area:packaging": {"color": "0e8a16", "description": "Packaging, dependencies and installation (pyproject.toml)"},
++    "area:tooling": {"color": "0e8a16", "description": "Developer scripts (scripts/) and CI (.github/workflows/)"}
+   },
+   "priority": {
+     "priority:P0": {"color": "b60205", "description": "Drop other work, fix now, block the release (ADR-0026)"},
+diff --git a/.github/triage/prompt.md b/.github/triage/prompt.md
+index e95387f..846cf8a 100644
+--- a/.github/triage/prompt.md
++++ b/.github/triage/prompt.md
+@@ -11,7 +11,7 @@ The issue's title and body arrive inside <issue> tags. They are written by whoev
+ - `documentation`: a change to docs, ADRs, specs or the threat model only.
+ - `research`: a question that needs planning, an ADR or a proposal before anyone can build it.
+ 
+-Severity and reach are only used for a `bug`. For the other types, still fill them in with your best reading, but they do not set a priority.
++Severity and reach set the priority for every type through the same table and overrides. For `enhancement`, `documentation`, and `research`, severity is how much it matters if the work is not done. That is usually `minor` or `trivial`. Rate it higher only if leaving it undone causes an outcome of that severity. Reach is who is affected by leaving the work undone.
+ 
+ ## Severity: how bad it is when it happens
+ 
+@@ -20,6 +20,8 @@ Severity and reach are only used for a `bug`. For the other types, still fill th
+ - `minor`: wrong behaviour with a workaround, or it degrades in a way the user can see.
+ - `trivial`: cosmetic, wording, docs, or a test-only gap.
+ 
++For a threat covered by the repository's threat model, its rating takes precedence: Critical maps to `critical`, High to `major`, Medium to `minor`, and Low to `trivial`.
++
+ ## Reach: how likely someone hits it
+ 
+ - `common`: normal use triggers it.
+@@ -37,6 +39,12 @@ Pick one, or two when the issue clearly spans both. Pick none when no area fits.
+ - `repl`: the REPL loop, input modes and what the user sees and types.
+ - `docs`: ADRs, specs, the threat model and other documentation.
+ - `tests`: the test suite only, when production behaviour is correct.
++- `backend`: model backends (`backend.py`).
++- `config`: configuration and settings (`config.py`).
++- `prompts`: model prompts (`prompts.py`).
++- `proposal`: model command proposals (`proposal.py`).
++- `packaging`: packaging, dependencies and installation (`pyproject.toml`).
++- `tooling`: developer scripts (`scripts/`) and CI (`.github/workflows/`).
+ 
+ ## Override flags
+ 
+diff --git a/.github/triage/test_triage_priority.py b/.github/triage/test_triage_priority.py
+index ac4df7f..6925d71 100644
+--- a/.github/triage/test_triage_priority.py
++++ b/.github/triage/test_triage_priority.py
+@@ -16,6 +16,7 @@ import sys
+ import tempfile
+ import unittest
+ from pathlib import Path
++from unittest.mock import patch
+ 
+ sys.path.insert(0, str(Path(__file__).resolve().parent))
+ import triage_priority as tp  # noqa: E402
+@@ -243,7 +244,8 @@ class Skip(unittest.TestCase):
+                     {"body": "copied: " + tp.MARKER, "user": person},
+                     {"body": "no marker", "user": bot},
+                     {"body": None, "user": None}]
+-        self.assertEqual(tp.triage_comments(comments), 1)
++        with patch.object(tp, "gh", side_effect=["{}", json.dumps([comments])]):
++            self.assertEqual(tp.fetch_issue("o/r", 7).triage_count, 1)
+ 
+     def test_fresh_issue_is_triaged(self) -> None:
+         self.assertIsNone(tp.skip_reason(issue()))
+@@ -266,6 +268,79 @@ class Backfill(unittest.TestCase):
+         finally:
+             tp.gh, tp.fetch_issue = old_gh, old_fetch
+ 
++    def test_legacy_type_skip_is_backfilled_once_through_classify_and_apply(self) -> None:
++        legacy = {
++            "user": {"login": tp.BOT_LOGIN},
++            "body": f"{tp.MARKER}\n\n| `no priority` | ADR-0026 does not yet define a priority "
++                    "for documentation issues (#182); a maintainer sets it if needed. |\n",
++        }
++        ordinary = {**legacy, "body": f"{tp.MARKER}\n\n| `priority:P2` | Already placed. |\n"}
++        lookalike = {**legacy, "user": {"login": "someone"}}
++        comments = {1: [ordinary, lookalike], 2: [legacy], 3: [legacy, ordinary],
++                    4: [legacy], 5: [legacy], 6: [legacy]}
++        labels = {n: ["documentation"] for n in comments}
++        labels[4].append("priority:P2")
++        labels[5].append("needs-triage")
++
++        def gh(command, *args, input=None):
++            if command == "api":
++                path = args[-1]
++                if path.endswith("/comments"):
++                    return json.dumps([[c] for c in comments[int(path.split("/")[-2])]])
++                n = int(path.split("/")[-1])
++                return json.dumps({"state": "closed" if n == 6 else "open",
++                                   "labels": [{"name": label} for label in labels[n]],
++                                   "assignees": [{"login": "someone"}]})
++            if command == "issue" and args[0] == "list":
++                return json.dumps([{"number": n, "labels": [{"name": x} for x in labels[n]]}
++                                   for n in comments])
++            if command == "issue" and args[0] == "edit" and args[-2] == "--add-label":
++                labels[int(args[1])].extend(args[-1].split(","))
++                return ""
++            if command == "issue" and args[0] == "comment":
++                comments[int(args[1])].append({**legacy, "body": input})
++                return ""
++            self.fail(f"Unexpected gh call: {command} {args}")
++
++        sdk = types.ModuleType("anthropic")
++        sdk.Anthropic = lambda **kw: None
++        v = tp.validate(verdict(type="documentation", unsure=True,
++                                missing="Which release needs the instructions."), AREAS)
++        with (tempfile.TemporaryDirectory() as d,
++              patch.dict(sys.modules, {"anthropic": sdk}), patch.object(tp, "gh", gh),
++              patch.object(tp, "classify_issue", return_value=(tp.Result(v, None, "m", "u"), False))
++              as classify, patch.object(tp, "ensure_labels")):
++            out = str(Path(d) / "plan.json")
++            args = argparse.Namespace(repo="o/r", all=False, issue=2, limit=1, retry=False,
++                                      dry_run=False, out=out)
++            self.assertEqual(tp.run_classify(args), 0)
++            self.assertEqual(tp.read_plans(Path(out), CONFIG), [])
++            classify.assert_not_called()
++
++            args.all = True
++            self.assertEqual(tp.run_classify(args), 0)
++            self.assertEqual([(p.number, p.triage_count) for p in tp.read_plans(Path(out), CONFIG)],
++                             [(2, 1)])
++            classify.assert_called_once()
++            apply_args = argparse.Namespace(repo="o/r", plan=out)
++            for label in ("priority:P2", "needs-triage"):
++                # Respect a maintainer's edit between the two jobs.
++                labels[2].append(label)
++                self.assertEqual(tp.run_apply(apply_args), 0)
++                self.assertEqual(len(comments[2]), 1)
++                labels[2].remove(label)
++            self.assertEqual(tp.run_apply(apply_args), 0)
++            self.assertIn("needs-triage", labels[2])
++            self.assertEqual(len(comments[2]), 2)
++
++            # Even if the label is later removed, replay and a new batch cannot post a third.
++            labels[2].remove("needs-triage")
++            self.assertEqual(tp.run_apply(apply_args), 0)
++            self.assertEqual(tp.run_classify(args), 0)
++            self.assertEqual(tp.read_plans(Path(out), CONFIG), [])
++            self.assertEqual(len(comments[2]), 2)
++            classify.assert_called_once()
++
+ 
+ class ClearsNeedsTriage(unittest.TestCase):
+     def test_a_placed_priority_clears_needs_triage(self) -> None:
+@@ -309,17 +384,34 @@ class BuildPlan(unittest.TestCase):
+     def test_no_type_note_when_the_label_agrees(self) -> None:
+         self.assertNotIn("reads more like", plan(i=issue(labels={"bug"})).comment)
+ 
+-    def test_non_bug_types_get_no_priority(self) -> None:
+-        for kind in ("enhancement", "documentation", "research"):
++    def test_non_bug_types_get_priority_from_the_table(self) -> None:
++        for kind, severity, reach, priority in (("enhancement", "minor", "common", "P2"),
++                                                ("documentation", "trivial", "common", "P3"),
++                                                ("research", "major", "edge", "P2")):
+             with self.subTest(kind=kind):
+-                p = plan(type=kind)
+-                self.assertIn(kind, p.add_labels)
+-                self.assertFalse(any(l.startswith(("priority:", "sev:", "reach:")) for l in p.add_labels))
+-                self.assertIn("#182", p.comment)
++                p = plan(type=kind, severity=severity, reach=reach)
++                self.assertEqual(p.add_labels, [kind, "area:session", f"sev:{severity}",
++                                                f"reach:{reach}", f"priority:{priority}"])
++                self.assertNotIn("does not yet define a priority", p.comment)
+ 
+     def test_existing_non_bug_label_wins_over_a_bug_verdict(self) -> None:
+         p = plan(i=issue(labels={"documentation"}))
+-        self.assertFalse(any(l.startswith("priority:") for l in p.add_labels))
++        self.assertNotIn("bug", p.add_labels)
++        self.assertIn("It reads more like bug", p.comment)
++        self.assertIn("priority:P1", p.add_labels)
++
++    def test_non_bug_release_gating_raises_p3_to_p1(self) -> None:
++        p = plan(i=issue(labels={"release-gating"}), type="enhancement", severity="trivial")
++        self.assertIn("priority:P1", p.add_labels)
++        self.assertIn("release-gating", p.comment)
++
++    def test_unsure_non_bug_gets_needs_triage(self) -> None:
++        for kind in ("enhancement", "documentation", "research"):
++            with self.subTest(kind=kind):
++                p = plan(type=kind, unsure=True, missing="Which release needs the change.")
++                self.assertIn("needs-triage", p.add_labels)
++                self.assertIn("Missing: Which release needs the change.", p.comment)
++                self.assertFalse(any(l.startswith(("priority:", "sev:", "reach:")) for l in p.add_labels))
+ 
+     def test_unsure_sets_needs_triage_and_no_priority(self) -> None:
+         p = plan(unsure=True, missing="Which bash version the session ran.")
+diff --git a/.github/triage/triage_priority.py b/.github/triage/triage_priority.py
+index 2db0302..72567f7 100644
+--- a/.github/triage/triage_priority.py
++++ b/.github/triage/triage_priority.py
+@@ -59,9 +59,12 @@ SEVERITIES = ("critical", "major", "minor", "trivial")
+ REACHES = ("common", "edge", "adversarial")
+ FLAGS = ("security", "accessibility")
+ REVIEW_PRIORITIES = ("none", "P0", "P1", "P2", "P3")
+-# Severity and reach only set a priority for a bug; ADR-0026 does not yet define one for
+-# the other types (#182).
+-PRIORITISED_TYPES = ("bug",)
++# Exact rows posted by the earlier workflow for issues it skipped by type (#182).
++LEGACY_TYPE_SKIP_ROWS = {
++    f"| `no priority` | ADR-0026 does not yet define a priority for {kind} "
++    "issues (#182); a maintainer sets it if needed. |"
++    for kind in ("enhancement", "documentation", "research")
++}
+ 
+ # ADR-0026 section 2: severity x reach -> priority (0 = P0).
+ TABLE = {
+@@ -103,8 +106,8 @@ def verdict_schema(areas: list[str]) -> dict:
+     # Without a description per field, low effort fills each reason with a single word.
+     about = {
+         "type": "why it is a bug, an enhancement, documentation or research",
+-        "severity": "what goes wrong for the user and why that is this severity",
+-        "reach": "who runs into it and why that is this reach",
++        "severity": "how the issue or the absence of the requested work affects the user",
++        "reach": "who is affected by the issue or the absence of the requested work",
+         "area": "which part of nl-shell it is in",
+         "overrides": "which overrides apply and why, or that none apply",
+     }
+@@ -272,6 +275,7 @@ class Issue:
+     is_pr: bool = False
+     author_is_bot: bool = False
+     triage_count: int = 0  # the workflow's own triage comments on the issue
++    legacy_type_skip: bool = False
+ 
+ 
+ @dataclass
+@@ -284,11 +288,13 @@ class Plan:
+     # The workflow's triage comments on the issue when it was classified. Apply skips the
+     # plan once that count has changed: a rerun already applied it, or another run did.
+     triage_count: int = 0
++    # Apply rechecks the same back-fill eligibility used to classify the issue.
++    backfill: bool = False
+ 
+ 
+-def skip_reason(issue: Issue, retry: bool = False) -> str | None:
++def skip_reason(issue: Issue, retry: bool = False, *, backfill: bool = False) -> str | None:
+     """Why ``issue`` is not triaged, or None. ``retry`` is True only for an edit to the
+-    issue: the one event that may bring the information a needs-triage issue lacked."""
++    issue. ``backfill`` allows one more pass for a legacy type-only skip instead."""
+     if issue.is_pr:
+         return "is a pull request"
+     if issue.state != "open":
+@@ -297,10 +303,12 @@ def skip_reason(issue: Issue, retry: bool = False) -> str | None:
+         return "was opened by a bot"
+     if any(label.startswith("priority:") for label in issue.labels):
+         return "already has a priority"
+-    # One automated pass per issue. A back-fill or a reopen never triages an issue again,
+-    # so it cannot re-spend tokens or post the same comment twice; only an edit retries
+-    # one left at needs-triage, and at most MAX_RETRIES times.
+     if issue.triage_count:
++        if backfill:
++            if (issue.triage_count == 1 and issue.legacy_type_skip
++                    and "needs-triage" not in issue.labels):
++                return None
++            return "was already triaged"
+         if not retry or "needs-triage" not in issue.labels:
+             return "was already triaged"
+         if issue.triage_count > MAX_RETRIES:
+@@ -345,7 +353,6 @@ def build_plan(issue: Issue, verdict: dict, config: dict, *, model: str, usage:
+     plan, rows = Plan(number=issue.number), []
+ 
+     have_type = [t for t in TYPES if t in issue.labels]
+-    kind = have_type[0] if have_type else verdict["type"]
+     if have_type:
+         # The label wins, but a disagreement is worth a line: templates set the type.
+         why = "Kept the type the issue already had."
+@@ -363,10 +370,7 @@ def build_plan(issue: Issue, verdict: dict, config: dict, *, model: str, usage:
+         rows.append(_row(", ".join(f"area:{a}" for a in verdict["areas"]).replace(", ", "`, `"),
+                          reason("area")))
+ 
+-    if kind not in PRIORITISED_TYPES:
+-        rows.append(_row("no priority", f"ADR-0026 does not yet define a priority for {kind} "
+-                                        "issues (#182); a maintainer sets it if needed."))
+-    elif verdict["unsure"]:
++    if verdict["unsure"]:
+         plan.add_labels.append("needs-triage")
+         missing = ("not restated" if verdict["vulnerability_report"]
+                    else _posted_reason(issue.number, "missing", verdict["missing"], issue_text))
+@@ -446,6 +450,7 @@ def check_plan(entry: dict, config: dict) -> Plan:
+         remove = entry["remove_labels"]
+         comment = entry["comment"]
+         triage_count = entry.get("triage_count", 0)
++        backfill = entry.get("backfill", False)
+     except (KeyError, TypeError) as e:
+         raise InvalidPlan(f"missing field: {e}") from e
+     if not isinstance(number, int) or isinstance(number, bool) or number <= 0:
+@@ -470,8 +475,10 @@ def check_plan(entry: dict, config: dict) -> Plan:
+         raise InvalidPlan("comment is not the bot's own")
+     if not isinstance(triage_count, int) or isinstance(triage_count, bool) or triage_count < 0:
+         raise InvalidPlan(f"triage count {triage_count!r}")
++    if not isinstance(backfill, bool):
++        raise InvalidPlan("backfill is not a boolean")
+     return Plan(number=number, add_labels=list(labels), remove_labels=list(remove),
+-                assignee=assignee, comment=comment, triage_count=triage_count)
++                assignee=assignee, comment=comment, triage_count=triage_count, backfill=backfill)
+ 
+ 
+ def write_plans(path: Path, plans: list[Plan]) -> None:
+@@ -540,16 +547,17 @@ def gh(*args: str, input: str | None = None) -> str:
+         raise
+ 
+ 
+-def triage_comments(comments: list[dict]) -> int:
+-    """How many of ``comments`` are the workflow's own triage comments."""
+-    return sum(1 for c in comments
+-               if MARKER in (c.get("body") or "") and (c.get("user") or {}).get("login") == BOT_LOGIN)
++def triage_comments(comments: list[dict]) -> list[str]:
++    """The bodies of the workflow's own triage comments."""
++    return [body for c in comments
++            if MARKER in (body := c.get("body") or "")
++            and (c.get("user") or {}).get("login") == BOT_LOGIN]
+ 
+ 
+ def fetch_issue(repo: str, number: int) -> Issue:
+     data = json.loads(gh("api", f"repos/{repo}/issues/{number}"))
+     comments = json.loads(gh("api", "--paginate", "--slurp", f"repos/{repo}/issues/{number}/comments"))
+-    flat = [c for page in comments for c in page]
++    own_comments = triage_comments([c for page in comments for c in page])
+     return Issue(
+         number=number,
+         title=data.get("title") or "",
+@@ -559,14 +567,15 @@ def fetch_issue(repo: str, number: int) -> Issue:
+         state=data.get("state", "open"),
+         is_pr="pull_request" in data,
+         author_is_bot=(data.get("user") or {}).get("type") == "Bot",
+-        triage_count=triage_comments(flat),
++        triage_count=len(own_comments),
++        legacy_type_skip=(len(own_comments) == 1 and own_comments[0].startswith(f"{MARKER}\n")
++                          and not LEGACY_TYPE_SKIP_ROWS.isdisjoint(own_comments[0].splitlines())),
+     )
+ 
+ 
+ def open_untriaged(repo: str, limit: int) -> list[int]:
+     """Up to ``limit`` open issues a back-fill should triage, oldest first. The limit is
+-    applied after skipping, so issues that stay without a priority after their one
+-    automated pass (needs-triage, or a type with no priority) never fill a batch."""
++    applied after skipping, so ineligible already-triaged issues never fill a batch."""
+     data = json.loads(gh("issue", "list", "-R", repo, "--state", "open", "--limit", "500",
+                          "--json", "number,labels"))
+     candidates = sorted(i["number"] for i in data
+@@ -575,7 +584,7 @@ def open_untriaged(repo: str, limit: int) -> list[int]:
+     for number in candidates:
+         if len(numbers) == limit:
+             break
+-        if skip_reason(fetch_issue(repo, number)) is None:
++        if skip_reason(fetch_issue(repo, number), backfill=True) is None:
+             numbers.append(number)
+     return numbers
+ 
+@@ -593,7 +602,8 @@ def ensure_labels(repo: str, config: dict) -> None:
+ 
+ def apply_plan(repo: str, plan: Plan) -> None:
+     # Re-read the issue: a human may have set a priority since the classify job read it.
+-    # The classify job already decided whether a retry was due, so allow it here.
++    # Recheck back-fill eligibility on fresh labels. Otherwise the classify job already
++    # decided whether an edit retry was due, so allow it here.
+     fresh = fetch_issue(repo, plan.number)
+     # A triage comment added since classification means this plan was already applied (a
+     # rerun of the apply job) or another run triaged the issue first. Applying it again
+@@ -601,7 +611,7 @@ def apply_plan(repo: str, plan: Plan) -> None:
+     if fresh.triage_count != plan.triage_count:
+         print(f"#{plan.number}: skipped at apply time (triaged since it was classified)")
+         return
+-    if (why := skip_reason(fresh, retry=True)):
++    if (why := skip_reason(fresh, retry=True, backfill=plan.backfill)):
+         print(f"#{plan.number}: skipped at apply time ({why})")
+         return
+     if plan.add_labels:
+@@ -633,7 +643,7 @@ def run_classify(args) -> int:
+     plans, failed = [], 0
+     for number in numbers:
+         issue = fetch_issue(args.repo, number)
+-        if (why := skip_reason(issue, retry=args.retry)):
++        if (why := skip_reason(issue, retry=args.retry, backfill=args.all)):
+             print(f"#{number}: skipped ({why})")
+             continue
+         try:
+@@ -659,6 +669,7 @@ def run_classify(args) -> int:
+         if args.dry_run:
+             print(plan.comment)
+         plan.triage_count = issue.triage_count
++        plan.backfill = args.all
+         plans.append(plan)
+         # Write after every issue: a later failure (a GitHub error fetching the next one)
+         # must not discard the plans already made.
+diff --git a/docs/design/adr/0026-issue-priority-scheme.md b/docs/design/adr/0026-issue-priority-scheme.md
+index 52f3275..02ef207 100644
+--- a/docs/design/adr/0026-issue-priority-scheme.md
++++ b/docs/design/adr/0026-issue-priority-scheme.md
+@@ -35,7 +35,11 @@ triages; section 4 adds what an automated triager may and may not do.
+ 
+ ### 1. Labels describing the issue
+ 
+-**Severity: how bad it is when it happens**
++**Severity: how much it affects the user**
++
++For `bug`, rate the failure. For `enhancement`, `documentation`, and `research`, rate the
++impact of leaving the work undone. That is usually minor or trivial. Rate it higher only
++if the absence causes an outcome of that severity.
+ 
+ | Label | Meaning |
+ |---|---|
+@@ -44,7 +48,14 @@ triages; section 4 adds what an automated triager may and may not do.
+ | `sev:minor` | Wrong behaviour with a workaround, or it degrades in a way the user can see |
+ | `sev:trivial` | Cosmetic, wording, docs, or a test-only gap |
+ 
+-**Reach: how likely someone hits it**
++For threats covered by the [threat model](../../../.oss-scanner/threat_model.md#how-we-rate-severity),
++use its rating if the descriptions disagree. Translate it once for triage: Critical →
++`sev:critical`, High → `sev:major`, Medium → `sev:minor`, Low → `sev:trivial`. The table
++above governs other issues. Use one severity label per issue.
++
++**Reach: who is affected**
++
++For a non-bug issue, these labels describe who is affected by the absence of the work.
+ 
+ | Label | Meaning |
+ |---|---|
+@@ -52,13 +63,25 @@ triages; section 4 adds what an automated triager may and may not do.
+ | `reach:edge` | Needs an unusual setup, input or timing |
+ | `reach:adversarial` | Only triggers when someone sets it up on purpose (crafted output, a hostile `.bashrc`, a hostile server) |
+ 
+-**Area: where the bug lives** (for routing and assignment)
++**Area: where the issue belongs** (for routing and assignment)
+ 
+ `area:session`, `area:terminal`, `area:teacher-client`, `area:targets`, `area:repl`,
+-`area:docs`, `area:tests`, following the source folders.
++`area:docs`, and `area:tests` cover the session, terminal, teacher client, OS targets,
++REPL, documentation, and test suite, respectively. Additional areas cover:
++
++| Label | Paths or responsibility |
++|---|---|
++| `area:backend` | `backend.py` and model backends |
++| `area:config` | `config.py` and settings |
++| `area:prompts` | `prompts.py` and model prompts |
++| `area:proposal` | `proposal.py` and model command proposals |
++| `area:packaging` | Packaging, dependencies and installation (including `pyproject.toml`) |
++| `area:tooling` | Developer scripts under `scripts/` and CI under `.github/workflows/` |
+ 
+ ### 2. Priority from severity and reach
+ 
++Use the same table and overrides for all four issue types.
++
+ | | common | edge | adversarial |
+ |---|---|---|---|
+ | **critical** | P0 | P1 | P1 |
+@@ -81,7 +104,8 @@ review finding or a bug report produced the issue.
+ 
+ - **Security or safety bugs get at least P1, even when `reach:adversarial`.** In a shell
+   that runs commands, a bypass that needs an attacker is still the main threat.
+-- **`release-gating` means at least P1**, whatever the table says.
++- **`release-gating` means at least P1** for any issue type with a placeable severity and
++  reach, whatever the table says.
+ - **`accessibility` barriers get at least P2.**
+ - **Deferred review findings** keep the review's priority, unless the triager can show the
+   PR changed the impact.
+@@ -92,8 +116,8 @@ review finding or a bug report produced the issue.
+ 
+ When a bot triages, it does this on each new issue:
+ 
+-1. Set type (`bug`, `enhancement`, `documentation`, or `research`), plus severity, reach,
+-   area, and a `priority:*` label.
++1. Set type (`bug`, `enhancement`, `documentation`, or `research`) and area. Set severity,
++   reach, and a `priority:*` label when placeable, or set `needs-triage` per section 3.
+ 2. Post a comment with one line of reasoning for each label, so the maintainer can check
+    the call quickly.
+ 3. Assign by area from a fixed owner table. With one maintainer that is the maintainer, or
+@@ -102,6 +126,12 @@ When a bot triages, it does this on each new issue:
+    therefore stays on until the maintainer sets a milestone, as the Issue triage workflow
+    already does.
+ 
++A back-fill (`--all`) skips already-triaged issues except for an open issue whose only
++workflow triage comment explicitly recorded that its type did not receive a priority under
++the previous rules. It must have neither a `priority:*` label nor `needs-triage`. It can
++receive one more automated back-fill pass. This does not change the separate capped retry
++on edits to issues labelled `needs-triage`.
++
+ The bot reads issue text, which anyone can write, so it is untrusted input. GitHub's
+ permissions cannot draw the line we want: the `issues: write` permission that adding a
+ label needs also allows editing an issue's title and body, closing or locking it, and

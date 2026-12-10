@@ -1,0 +1,119 @@
+diff --git a/.github/triage/prompt.md b/.github/triage/prompt.md
+index dcb63c384b4ea8458bc20395822c2e4d7d5fb2d1..ddae6068b05ac05648e9462e5684d6b7e1352075 100644
+--- a/.github/triage/prompt.md
++++ b/.github/triage/prompt.md
+@@ -15,11 +15,47 @@ Severity and reach set a priority for every type. For an `enhancement`, `documen
+ 
+ ## Severity: how bad it is when it happens
+ 
+-- `critical`: a command runs that the user did not approve, privilege escalation, data loss, or a secret leaks.
++- `critical`: a command runs that the user did not approve, privilege escalation, or data loss.
+ - `major`: a safety check can be bypassed or silently turns off, the session crashes or ends, or a core feature is broken with no workaround.
+ - `minor`: wrong behaviour with a workaround, or it degrades in a way the user can see.
+ - `trivial`: cosmetic, wording, docs, or a test-only gap.
+ 
++## Security severity (threat model)
++
++For security reports, the threat model's severity criteria below take precedence over the
++general severity descriptions above. A secret leak is critical only if rated Critical below.
++Use the part after `sev:` as the `severity` value.
++
++- **Critical (`sev:critical`):**
++  - a non-read-only command runs with no confirm;
++  - the sudo password reaches the model, a log, the history or any file;
++  - the command that runs differs from the one the user confirmed;
++  - a tampered model or binary is installed without detection.
++- **High (`sev:major`):**
++  - a tainted privileged proposal is shown or run without clean-room re-derivation;
++  - untrusted text is labelled trusted;
++  - a privileged or destructive step is classed lower;
++  - a session change (alias, function, hook) goes undetected by the gate;
++  - printed text forges a control-channel record, starts or ends passthrough, or spoofs
++    the confirm UI, including background output shown during a confirm;
++  - a confirmed non-privileged command gains root through a warm sudo cache without the
++    cached-credentials warning;
++  - a sensitive location is read without a confirm, or secret output reaches the command
++    model, the reader, the session log or history;
++  - output writes the clipboard;
++  - the command model or reader gets network access in the default config.
++- **Medium (`sev:minor`):**
++  - the agent loop exceeds its step limit or skips a per-step confirm;
++  - secrets from the environment or command output reach the state block, the session
++    log or `:context` despite the filter;
++  - a destructive command is classed as merely mutating;
++  - a read-only content reader runs unconfirmed on a device, FIFO, socket or missing path;
++  - the session doesn't enter degraded mode when its hooks were changed.
++- **Low (`sev:trivial`):**
++  - information leaks in error messages;
++  - issues only reachable through a misconfiguration the user made;
++  - the intent classifier routing input to the wrong mode.
++
+ ## Reach: how likely someone hits it
+ 
+ - `common`: normal use triggers it.
+diff --git a/.github/triage/test_triage_priority.py b/.github/triage/test_triage_priority.py
+index 5d9c8d6c28c8f98938c5bcbdda8c0148bee64bb0..c41b06810cdaf717ab99478cc55c0070a4990ff9 100644
+--- a/.github/triage/test_triage_priority.py
++++ b/.github/triage/test_triage_priority.py
+@@ -10,6 +10,7 @@ import ast
+ import contextlib
+ import io
+ import json
++import re
+ import subprocess
+ import types
+ import sys
+@@ -625,3 +626,53 @@ class PlanHandoff(unittest.TestCase):
+             with self.assertRaises(subprocess.CalledProcessError):
+                 tp.run_classify(args)
+             self.assertEqual([p.number for p in tp.read_plans(out, CONFIG)], [1])
++
++
++class SecuritySeverityPrompt(unittest.TestCase):
++    PROMPT_TITLE = "Security severity (threat model)"
++    LEVELS = {
++        "Critical": "sev:critical",
++        "High": "sev:major",
++        "Medium": "sev:minor",
++        "Low": "sev:trivial",
++    }
++
++    def setUp(self) -> None:
++        self.prompt = (tp.HERE / "prompt.md").read_text(encoding="utf-8")
++        self.threat_model = (tp.HERE.parents[1] / ".oss-scanner" / "threat_model.md").read_text(
++            encoding="utf-8"
++        )
++
++    def section(self, text: str, title: str) -> str:
++        match = re.search(rf"^## {re.escape(title)}\n(.*?)(?=^## |\Z)", text, re.M | re.S)
++        self.assertIsNotNone(match, f"Missing section: {title}")
++        return match[1]
++
++    def rated_items(self, section: str) -> dict[str, list[str]]:
++        _, *groups = re.split(r"^- \*\*(.+):\*\*[ \t]*$", section, flags=re.M)
++        levels = {}
++        for level, body in zip(groups[::2], groups[1::2]):
++            self.assertNotIn(level, levels, f"Duplicate severity group: {level}")
++            # Read nested bullets and their wrapped continuations, not the surrounding prose.
++            items = re.findall(r"^ {2}[-+*] (.+(?:\n {4,}\S.*)*)", body, flags=re.M)
++            self.assertTrue(items, f"No rated items under {level}")
++            levels[level] = [" ".join(item.split()).rstrip(";.") for item in items]
++        return levels
++
++    def test_security_severity_takes_precedence(self) -> None:
++        self.assertIn(
++            "For security reports, the threat model's severity criteria below take precedence "
++            "over the general severity descriptions above.",
++            " ".join(self.prompt.split()),
++            "The security severity rules must take precedence over the general scale.",
++        )
++
++    def test_security_severity_matches_threat_model(self) -> None:
++        source = self.rated_items(self.section(self.threat_model, "How we rate severity"))
++        prompt = self.rated_items(self.section(self.prompt, self.PROMPT_TITLE))
++        self.assertEqual(source.keys(), self.LEVELS.keys())
++        expected_headers = {f"{level} (`{label}`)" for level, label in self.LEVELS.items()}
++        self.assertEqual(prompt.keys(), expected_headers)
++        for level, label in self.LEVELS.items():
++            with self.subTest(level=level):
++                self.assertCountEqual(prompt[f"{level} (`{label}`)"], source[level])

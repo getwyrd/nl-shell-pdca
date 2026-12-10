@@ -1,0 +1,20 @@
+# Adversarial review — issue 182 / adr-0026-non-bug-priority (iteration 2)
+
+**Evidence re-run by me, not taken on trust.** With the patch applied at `$PDCA_TARGET`, `python3 -I -m unittest discover -s .github/triage` gives 70 tests, OK. I then put the pre-fix `triage_priority.py` (`git show HEAD:`) next to the patched tests in a scratch copy, and 15 subtests fail: the back-fill test, non-bug table priority ×3, security floor ×3, the non-bug security/override set ×4, existing-label ×1, unsure ×3. The tests call the production `build_plan`/`skip_reason`/`fetch_issue`/`run_classify`/`apply_plan`, with only `gh` and `classify_issue` mocked. Nothing re-implements the production logic. C4 being `unverifiable` (gate-logs/C4-verify.log) is the outcome the brief predicted for `.github/` and does not count as a refutation. T3 is green: 1505 passed.
+
+What I tried to refute, and could not:
+- **Security floor leaking into non-bugs through `LABEL_FLOORS`.** `.github/triage/triage_priority.py:81-84` lists only `release-gating` and `accessibility`, so an issue labelled `security` gets no label floor. Criterion 2b holds.
+- **Unsure handling.** `.github/triage/triage_priority.py:370` now runs the unsure check for every type, which matches criterion 3.
+- **A third triage comment from back-fills.** The `triage_count == 1` guard at `.github/triage/triage_priority.py:304` and the `fresh.triage_count != plan.triage_count` check in `apply_plan` together block a rerun or a second back-fill. The test covers this, including a priority label removed afterwards.
+- **Mutation checks.** I disabled the `ignore_security` assignment (`:377`) and dropped the `backfill=True` at apply time (`:615`). Both turn the suite red, so those branches are pinned by tests.
+
+Findings (all minor; none shows the fix is wrong):
+
+- NEEDS-HUMAN [impl] — The `c["body"].startswith(MARKER + "\n")` guard at `.github/triage/triage_priority.py:573` is not tested. I deleted it and all 70 tests still passed. Case the test misses: a bot comment that has the legacy row but does not start with the marker. The legacy row is the only content that guard checks. Fix: add a case to `test_only_legacy_type_exclusions_get_one_backfill_pass` (`.github/triage/test_triage_priority.py:270`) where the bot's legacy-row comment has text before the marker, and assert the issue is not chosen.
+- NEEDS-HUMAN [impl] — `retry=args.retry and not args.all` at `.github/triage/triage_priority.py:647` is also not tested. Changing it back to `retry=args.retry` leaves the suite green. The workflow never passes `--retry` together with `--all` (`.github/workflows/triage-priority.yml:158-166`), so in practice this is defensive code and today's behaviour does not change. Either add a test for it or drop the change.
+- The `:393` change also drops the model's whole `overrides` reason, including the accessibility or release-gating reasoning, whenever a non-bug carries the security flag. Only the generated notes are kept. The test pins this (`test_non_bug_security_flag_preserves_other_overrides`), and it is the safe choice, since the reason text might call the issue a "security bug". It does lose some context in the comment. There is also no row telling the maintainer that the model flagged security on a non-bug. That issue could be a bug the model typed wrongly, and the comment says nothing about it. This is a judgement call for sign-off, not a defect.
+- Scope note, not a finding against this diff: after the new areas are added, `src/` still has modules with no clear area: `agent.py`, `router.py`, `confirm.py`, `gate/`, `cli.py` and `render.py`. Criterion 5 only requires the paths #182 lists, and those are all covered. The new ADR wording "follow the source folders and their responsibilities" (`docs/design/adr/0026-issue-priority-scheme.md:69`) relies on the reader to place the rest.
+
+Verdict: I could not refute the fix. Red→green is real and goes through the production code. The two tagged items are gaps in test strength, not wrong behaviour.
+
+<!-- pdca:leaf-complete -->
