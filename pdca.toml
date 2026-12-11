@@ -374,15 +374,27 @@ interactive = false
 # Role prompt: canonical body agents/builder.md, inlined for codex / resolved via
 # `--agent builder` for claude.
 agent = "builder"
-argv = ["codex", "exec", "--sandbox", "workspace-write"]
+# Model pinned in argv (codex's `-m`) so the builder does not drift with the global
+# ~/.codex/config.toml default; `effort` maps to `-c model_reasoning_effort=…`.
+effort = "medium"
+argv = ["codex", "exec", "--sandbox", "workspace-write", "-m", "gpt-6.2-sol"]
 
-# Builder escalation ladder — optional. Stronger backends keyed on the attempt number;
-# do_build picks the entry with the highest `min_iteration` <= the current attempt. Each
-# entry inherits any field it omits from [leaves.builder]. Which backend ran each pass
-# lands in the bundle's loop-telemetry.json.
-# [[leaves.builder_escalation]]
-# min_iteration = 2          # 2nd attempt onward → a stronger model
-# argv = ["claude", "-p", "--agent", "builder", "--model", "opus", "--permission-mode", "auto", "--allowedTools", "Read,Edit,Write,Bash,Grep,Glob"]
+# Builder escalation ladder (2026-12-11) — the codex analog of wyrd-pdca's three tiers.
+# do_build picks the entry with the highest `min_iteration` <= the current attempt; each
+# entry inherits any field it omits from [leaves.builder] (family = codex, agent). The
+# model rides in argv (`-m`), NOT the `model` key — for builder entries that key is the
+# pin selector a brief names. Which backend ran each pass lands in loop-telemetry.json.
+# Tier 2 (attempts 2-4): same model, deeper effort (wyrd: opus medium -> xhigh).
+[[leaves.builder_escalation]]
+min_iteration = 2
+effort = "xhigh"
+argv = ["codex", "exec", "--sandbox", "workspace-write", "-m", "gpt-6.2-sol"]
+# Tier 3 (attempt 5 on): the strongest codex model at xhigh (wyrd: fable). No tier runs
+# at max/ultra.
+[[leaves.builder_escalation]]
+min_iteration = 5
+effort = "xhigh"
+argv = ["codex", "exec", "--sandbox", "workspace-write", "-m", "gpt-6.2-astra"]
 # Difficulty-routed builder variants — optional. Route the Do backend per bundle from the
 # brief's `Difficulty` field. Each entry's `when = {field, substring}` matches a brief
 # field; the FIRST match wins, an absent/unknown field falls back to [leaves.builder], and
