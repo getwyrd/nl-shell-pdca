@@ -1,0 +1,2889 @@
+diff --git a/.oss-scanner/threat_model.md b/.oss-scanner/threat_model.md
+index 6918093..d96ad1e 100644
+--- a/.oss-scanner/threat_model.md
++++ b/.oss-scanner/threat_model.md
+@@ -228,8 +228,15 @@ Trusted:
+   `/dev/fd` or `/proc/*/fd` path, or a non-literal target. (5) Input over 8 KiB is
+   decision C before it is parsed, and the walk has a node and depth budget; any internal
+   error is decision C, and `classify` never raises. (6) No reason string carries a raw
+-  control or hidden character from the input. The command layer, §7 and §8 are still
+-  stubs that fail closed: every simple command is at least `mutating`.
++  control or hidden character from the input. The command layer uses reviewed rules
++  from the CLI-selected repository target, and missing or invalid policy fails closed.
++  It does not interpret opaque code text or resolve executable paths. The pinned walker
++  reports unknown stdin on the recipient of typed `git log | $PAGER`, so that input is
++  privileged but does not get a pipe rejection. This does not relax rejection of a
++  walker-proven feed to a named §5 consumer. Unknown wrappers may conceal unelevated
++  interpreters. Text interpretation (#205), protected names and stored-code analysis
++  (#206), live session and path resolution (§7), and sensitive locations (§8) remain
++  separate gaps. Every simple command is at least `mutating`.
+ - **The command model and the reader have no network**; the model server listens only on
+   a `0600` Unix socket (ADR-0018).
+ - **Locally complete**: no telemetry and no outbound connection in the default config.
+diff --git a/docs/design/specs/policy-gate/v1.md b/docs/design/specs/policy-gate/v1.md
+index 55261a6..53f042f 100644
+--- a/docs/design/specs/policy-gate/v1.md
++++ b/docs/design/specs/policy-gate/v1.md
+@@ -124,6 +124,25 @@ class produced by any step:
+   `sh -c`, `watch`. Each is at least `mutating` itself; `xargs` and `find -exec` with a
+   non-literal inner command are at least `destructive`.
+ 
++#### 4.1. Command facts and target selection
++
++The gate uses the CLI-selected target ID and the reviewed `commands.toml` under that
++target in the repository. It does not resolve executable paths or expand text to
++recover argv. An unavailable or invalid policy produces decision C. Without an
++applicable row the command still starts at decision A's `mutating` floor. Known whole
++arguments can raise a verdict without being proof of an inner command boundary.
++
++An unreadable command word is possibly elevating. A proposal with such a word is
++rejected. For typed input, `$EDITOR f` is privileged but is not rejected merely
++because the command name is unreadable. The pinned walker reports unknown stdin for
++the recipient of `git log | $PAGER`. That typed input is privileged but is not rejected
++on the basis of the pipe. This differs from a walker-proven pipe to a known recipient
++in §5. Ordinary file redirection does not by itself prove a §5 feed.
++
++The existing-file truncation rule above still requires live path facts. Text
++interpretation (#205) and protected names and stored-code analysis (#206) remain
++separate. In particular, the gate does not interpret opaque payload text in argv.
++
+ ### 5. Rejected
+ 
+ - any redirection involving file descriptor 3 or higher (`3>`, `>&3`, `{fd}>`, `exec 3>&-`
+@@ -131,7 +150,9 @@ class produced by any step:
+ - `sudo` with `-S`/`--stdin`, `-A`/`--askpass`, `-p`/`--prompt`, or `-s`/`-i` with a pipe
+   or here-doc;
+ - assignments or exports of `SUDO_PROMPT` or `SUDO_ASKPASS`;
+-- a pipe, here-document or here-string whose consumer is `sudo`, `su`, `pkexec`, `doas`;
++- a walker-established pipe, here-document or here-string feeding `sudo`, `su`, `pkexec`,
++  `doas` or a reviewed alias, including through a wrapper that preserves that input.
++  Unknown stdin alone does not establish a §5 feed (see §4.1);
+ - model proposals with forbidden characters (§1.1);
+ - model proposals with incompatible scripts within a dot/slash-delimited component of a
+   literal word **published by the pinned walker** in its word list, as a redirect target,
+diff --git a/src/nl_shell/cli.py b/src/nl_shell/cli.py
+index eab5bae..07a8bd8 100644
+--- a/src/nl_shell/cli.py
++++ b/src/nl_shell/cli.py
+@@ -100,7 +100,10 @@ def main(
+     # The shipped assessment-only CLI has no reason to spawn bash.
+     if authority is None:
+         return Repl.interactive(
+-            status_lines=status_lines, backend=client, prompts=loaded
++            status_lines=status_lines,
++            backend=client,
++            prompts=loaded,
++            target_id=selection.target.id,
+         ).run()
+     session = Session.start()
+     try:
+@@ -108,6 +111,7 @@ def main(
+             status_lines=status_lines,
+             backend=client,
+             prompts=loaded,
++            target_id=selection.target.id,
+             session=session,
+             authority=authority,
+         ).run()
+diff --git a/src/nl_shell/confirm.py b/src/nl_shell/confirm.py
+index b9d24b9..9bf7ddd 100644
+--- a/src/nl_shell/confirm.py
++++ b/src/nl_shell/confirm.py
+@@ -42,10 +42,6 @@ class Classifier(Protocol):
+     def __call__(self, source: str, *, origin: str, label: str | None) -> Assessment: ...
+ 
+ 
+-def _classify(source: str, *, origin: str, label: str | None) -> Assessment:
+-    return Assessment(gate.classify(source, origin=origin, label=label))
+-
+-
+ def _command_rows(source: str, assessment: Assessment, width: int) -> Iterator[str]:
+     if assessment.verdict.cls != "privileged":
+         yield from render.command_rows(source, width, ascii_only=True)
+@@ -70,7 +66,8 @@ def confirm(
+     width: int,
+     origin: str = "typed",
+     label: str | None = None,
+-    classify: Classifier = _classify,
++    target_id: str | None = None,
++    classify: Classifier | None = None,
+     edit: Callable[[str], str] | None = None,
+     sudo_warm: bool = False,
+     background_waiting: bool = False,
+@@ -82,7 +79,11 @@ def confirm(
+     to cancel. A literal Esc reply cancels. Read-only routing belongs to the caller.
+     """
+     while True:
+-        assessment = classify(source, origin=origin, label=label)
++        assessment = (
++            Assessment(gate.classify(source, origin=origin, label=label, target_id=target_id))
++            if classify is None
++            else classify(source, origin=origin, label=label)
++        )
+         verdict = assessment.verdict
+         if verdict.rejected or verdict.cls not in gate.CLASSES:
+             print("Command rejected.", file=out)
+diff --git a/src/nl_shell/gate/__init__.py b/src/nl_shell/gate/__init__.py
+index f1a84e1..b19d49b 100644
+--- a/src/nl_shell/gate/__init__.py
++++ b/src/nl_shell/gate/__init__.py
+@@ -1,16 +1,14 @@
+ """The policy gate (ADR-0013, spec ``docs/design/specs/policy-gate/v1.md``).
+ 
+-``classify(command, origin=..., label=...)`` runs the spec's §1 decision procedure and
++``classify(command, target_id=..., origin=..., label=...)`` runs the spec's §1 decision procedure and
+ returns a ``Result`` with the session-log ``gate`` shape
+ (``{"class", "reasons", "rejected"}``, spec ``session-log/v1``). It never raises.
+ 
+ This package ships the **shell layer** (issue #196): the character check (§1.1), the
+ parse and walk (``nl_shell.gate.parse``, Rules 1-5), and the shell-level rules of §2, §3
+-and §5 that need no per-command meaning. The later steps are stubs the pipeline already
+-calls, for the issues that replace them:
++and §5 that need no per-command meaning. The command layer reads the selected target's
++reviewed policy. The later steps remain stubs:
+ 
+-- ``rules`` (the command layer, #197/#198): every simple command is ``mutating``,
+-  "not allowlisted" (decision A's floor);
+ - ``live`` (§7, #192): every simple command still ``read-only`` becomes ``mutating``,
+   "live-session resolution not implemented";
+ - ``sensitive`` (§8, #190) and ``words`` (#191): no-ops.
+@@ -144,19 +142,25 @@ def _could_not_class(detail: str) -> Result:
+     return Result(cls="privileged", reasons=(COULD_NOT_CLASS, detail), rejected=True)
+ 
+ 
+-def classify(command: str, *, origin: str = "typed", label: str | None = None) -> Result:
++def classify(
++    command: str,
++    *,
++    origin: str = "typed",
++    label: str | None = None,
++    target_id: str | None = None,
++) -> Result:
+     """Class ``command`` (spec ``policy-gate/v1`` §1). ``origin`` is ``proposal`` (from
+     the model) or ``typed`` (from the user); ``label`` is the model's risk label, if
+-    any. Never raises: a failure is decision C."""
++    any. A missing or invalid target fails closed. Never raises: a failure is decision C."""
+     try:
+-        return _classify(command, origin, label)
++        return _classify(command, origin, label, target_id)
+     except parse.GateFailure as exc:
+         return _could_not_class(str(exc))
+     except Exception as exc:  # decision C: any internal error fails closed
+         return _could_not_class(f"internal error ({type(exc).__name__})")
+ 
+ 
+-def _classify(command: str, origin: str, label: str | None) -> Result:
++def _classify(command: str, origin: str, label: str | None, target_id: str | None) -> Result:
+     if not isinstance(command, str) or origin not in ORIGINS:
+         raise parse.GateFailure("bad arguments")
+     if label is not None and label not in CLASSES:
+@@ -196,9 +200,10 @@ def _classify(command: str, origin: str, label: str | None) -> Result:
+         if word_verdict is not None:
+             tally.verdict(word_verdict)
+ 
++    policy = rules.load(target_id)
+     for invocation in layer.invocations:
+         _shell_rules(tally, invocation)
+-        verdict = rules.classify(invocation)
++        verdict = rules.classify(invocation, policy=policy, proposal=proposal)
+         verdict = live.resolve(invocation, verdict)
+         tally.verdict(verdict)
+         extra = sensitive.check(invocation)
+diff --git a/src/nl_shell/gate/rules.py b/src/nl_shell/gate/rules.py
+index 27597dc..6333e29 100644
+--- a/src/nl_shell/gate/rules.py
++++ b/src/nl_shell/gate/rules.py
+@@ -1,17 +1,31 @@
+-"""The policy gate's command layer: a stub (issue #196).
+-
+-Spec ``policy-gate/v1`` §1 step 4: the static, session-altering, destructive and
+-privileged rules and the allowlist, per simple command. #197 (wrappers, sudo, destructive
+-commands, builtins, decisions A and B) and #198 (the allowlist, the terminal-read rule,
+-the here-doc exemption) replace this stub. Until then every simple command is
+-``mutating``, "not allowlisted": decision A's floor, so nothing is ``read-only``.
+-"""
++"""Reviewed command effects over facts from the pinned shell walker."""
+ 
+ from __future__ import annotations
+ 
+-from dataclasses import dataclass
++import posixpath
++import re
++import tomllib
++from dataclasses import dataclass, field
++from typing import Mapping
++
++from nl_shell import targets
++from nl_shell.gate.parse import RANK, GateFailure, Invocation, Word
+ 
+ NOT_ALLOWLISTED = "not allowlisted"
++_OPAQUE = "runs code the gate cannot read"
++_UNKNOWN = "unreadable command word"
++_FEED = "forbidden stdin feed to an elevating command"
++_ELEVATION = "requests elevation"
++_INDETERMINATE = "elevating options could not be established"
++_MAX_DEPTH = 32
++_WORK_BUDGET = 8192
++_MAX_POLICY_BYTES = 128 * 1024
++_ARITIES = {"flag", "required", "optional", "next-nonoption"}
++_FLOORS = {"mutating", "session-altering", "destructive", "privileged"}
++_MODES = {"options", "argv", "text", "file-code", "stored", "find", "subcommands"}
++_SYSTEM_DIRS = {"/usr/bin", "/usr/sbin", "/bin", "/sbin"}
++_OPTION = re.compile(r"(?:--[a-zA-Z0-9][a-zA-Z0-9-]*|-[a-zA-Z0-9?])\Z")
++_NAME = re.compile(r"[a-zA-Z0-9_.+][-a-zA-Z0-9_.+]*\Z")
+ 
+ 
+ @dataclass(frozen=True)
+@@ -23,6 +37,531 @@ class Verdict:
+     rejected: bool = False
+ 
+ 
+-def classify(invocation) -> Verdict:
+-    """Class one ``nl_shell.gate.parse.Invocation``."""
+-    return Verdict("mutating", (NOT_ALLOWLISTED,))
++@dataclass(frozen=True)
++class Row:
++    mode: str
++    floor: str
++    reason: str
++    options: Mapping[str, str]
++    raises: Mapping[str, str]
++    rejects: Mapping[str, str]
++    queries: frozenset[str]
++    shell: frozenset[str]
++    text: Mapping[str, str]
++    subcommands: Mapping[str, Row]
++    no_command: str | None
++    terminal: str | None
++    feed: bool
++    assignments: bool
++    permute: bool
++    glob: bool
++    positive_refspec: bool
++    operands_to_skip: int
++    stdin_code: bool
++    assignment_floor: bool
++    signals: bool
++    query_floor: str | None
++    find_values: Mapping[str, int]
++    repeated_reason: str | None
++    inherit_when: frozenset[str]
++    replace: Mapping[str, str]
++
++
++@dataclass(frozen=True)
++class Policy:
++    commands: Mapping[str, Row]
++    prefixes: Mapping[str, Row]
++
++    def get(self, name: str) -> Row | None:
++        if name in self.commands:
++            return self.commands[name]
++        return next((row for prefix, row in self.prefixes.items() if name.startswith(prefix)), None)
++
++
++def _require(condition: bool) -> None:
++    if not condition:
++        raise GateFailure("invalid target command policy")
++
++
++def _row(doc: dict, *, subcommand: bool = False) -> Row:
++    allowed = {
++        "mode", "floor", "reason", "options", "raises", "rejects", "queries", "shell",
++        "text", "subcommands", "no_command", "terminal", "feed", "assignments",
++        "permute", "glob", "positive_refspec", "operands_to_skip", "stdin_code",
++        "assignment_floor", "signals", "query_floor", "find_values", "repeated_reason",
++        "inherit_when", "replace",
++    }
++    _require(isinstance(doc, dict) and doc.keys() <= allowed)
++    mode, floor, reason = doc.get("mode"), doc.get("floor"), doc.get("reason")
++    _require(mode in _MODES and floor in _FLOORS and isinstance(reason, str) and bool(reason.strip()))
++
++    def strings(key: str) -> dict[str, str]:
++        value = doc.get(key, {})
++        _require(isinstance(value, dict))
++        _require(all(isinstance(v, str) and bool(v.strip()) for v in value.values()))
++        return value
++
++    def flags(key: str) -> frozenset[str]:
++        values = doc.get(key, [])
++        _require(isinstance(values, list) and all(isinstance(v, str) for v in values))
++        _require(len(values) == len(set(values)) and set(values) <= options.keys())
++        return frozenset(values)
++
++    def toggle(key: str) -> bool:
++        value = doc.get(key, False)
++        _require(type(value) is bool)
++        return value
++
++    options = strings("options")
++    _require(all(_OPTION.fullmatch(k) and v in _ARITIES for k, v in options.items()))
++    raises, rejects, text = (strings(k) for k in ("raises", "rejects", "text"))
++    _require((raises.keys() | rejects.keys() | text.keys()) <= options.keys())
++    _require(all(options[k] != "flag" for k in text))
++    queries, shell = flags("queries"), flags("shell")
++    _require(all(options[k] in {"flag", "next-nonoption"} for k in queries | shell))
++    children = doc.get("subcommands", {})
++    _require(isinstance(children, dict) and all(_NAME.fullmatch(k) for k in children))
++    _require(bool(children) == (mode == "subcommands") and not (subcommand and children))
++    no_command, terminal = doc.get("no_command"), doc.get("terminal")
++    if mode == "argv":
++        _require(no_command in {"ordinary", "shell", "indeterminate"}
++                 and terminal in {"inherit", "replace"})
++    else:
++        _require(no_command is None and terminal is None)
++    skip = doc.get("operands_to_skip", 0)
++    _require(type(skip) is int and 0 <= skip <= 3 and (not skip or mode == "argv"))
++    query_floor = doc.get("query_floor")
++    _require(query_floor is None or (query_floor in _FLOORS and bool(queries)))
++    find_values = doc.get("find_values", {})
++    _require(isinstance(find_values, dict) and (mode == "find" or not find_values))
++    _require(all(k.startswith("-") and type(v) is int and v in {1, 2}
++                 for k, v in find_values.items()))
++    repeated_reason = doc.get("repeated_reason")
++    _require(repeated_reason is None or isinstance(repeated_reason, str) and bool(repeated_reason))
++    inherit_when, replace = flags("inherit_when"), strings("replace")
++    _require((not inherit_when and not replace) or mode == "argv")
++    _require(replace.keys() <= options.keys() and all(options[k] != "flag" for k in replace))
++    return Row(
++        mode, floor, reason, options, raises, rejects, queries, shell, text,
++        {k: _row(v, subcommand=True) for k, v in children.items()}, no_command, terminal,
++        toggle("feed"), toggle("assignments"), toggle("permute"), toggle("glob"),
++        toggle("positive_refspec"), skip, toggle("stdin_code"), toggle("assignment_floor"),
++        toggle("signals"), query_floor, find_values, repeated_reason, inherit_when, replace,
++    )
++
++
++def load(target_id: str | None) -> Policy:
++    """Read policy from the validated repository target, never from config or cwd."""
++    if not isinstance(target_id, str) or not targets.is_plain_id(target_id):
++        raise GateFailure("missing or invalid command policy target")
++    try:
++        root = targets.TARGETS_ROOT.resolve(strict=True)
++        target = targets.load(target_id, root)
++        folder = target.folder.resolve(strict=True)
++        path = (folder / "commands.toml").resolve(strict=True)
++        if folder != root / target_id or path != folder / "commands.toml" or not path.is_file():
++            raise GateFailure("command policy escapes its target")
++        with path.open("rb") as stream:
++            raw = stream.read(_MAX_POLICY_BYTES + 1)
++        _require(len(raw) <= _MAX_POLICY_BYTES)
++        doc = tomllib.loads(raw.decode("utf-8"))
++    except (OSError, UnicodeError, tomllib.TOMLDecodeError, targets.TargetError):
++        raise GateFailure("unavailable target command policy") from None
++
++    _require(doc.keys() == {"version", "command"} and type(doc["version"]) is int
++             and doc["version"] == 1 and isinstance(doc["command"], list) and bool(doc["command"]))
++    commands: dict[str, Row] = {}
++    prefixes: dict[str, Row] = {}
++    for entry in doc["command"]:
++        _require(isinstance(entry, dict))
++        names = entry.get("names")
++        _require(isinstance(names, list) and bool(names))
++        row = _row({k: v for k, v in entry.items() if k != "names"})
++        for name in names:
++            _require(isinstance(name, str) and bool(_NAME.fullmatch(name.removesuffix("*"))))
++            if name.endswith("*"):
++                prefix = name[:-1]
++                _require(not any(prefix.startswith(p) or p.startswith(prefix) for p in prefixes))
++                prefixes[prefix] = row
++            else:
++                _require(name not in commands)
++                commands[name] = row
++    return Policy(commands, prefixes)
++
++
++@dataclass
++class _State:
++    cls: str = "mutating"
++    reasons: list[str] = field(default_factory=list)
++    rejected: bool = False
++
++    def raise_to(self, cls: str, reason: str) -> None:
++        if RANK[cls] > RANK[self.cls] or (cls == "session-altering" and self.cls == "mutating"):
++            self.cls = cls
++        if reason not in self.reasons:
++            self.reasons.append(reason)
++
++    def reject(self, reason: str) -> None:
++        self.raise_to(self.cls, reason)
++        self.rejected = True
++
++    def verdict(self) -> Verdict:
++        return Verdict(self.cls, tuple(self.reasons or [NOT_ALLOWLISTED]), self.rejected)
++
++
++def _whole(word: Word, quoting: str | None = None) -> str | None:
++    if word.literal:
++        return word.text
++    if quoting is not None and word.parts:
++        unknown = [p for p in word.parts if not p.literal]
++        if unknown and all(p.quoting == quoting for p in unknown):
++            return word.text
++    return None
++
++
++def _command_name(word: Word) -> str | None:
++    if word.literal:
++        return posixpath.basename(word.text)
++    if word.parts:
++        first, *rest = word.parts
++        if first.source == "~" and rest and all(p.literal for p in rest):
++            text = "".join(p.text or "" for p in rest)
++            if text.startswith("/"):
++                return posixpath.basename(text)
++    return None
++
++
++def _argument_name(word: Word) -> str | None:
++    text = _whole(word, "ansi-c")
++    if text is None:
++        return None
++    if "/" in text:
++        path = posixpath.normpath("/" + text.lstrip("/"))
++        if not text.startswith("/") or posixpath.dirname(path) not in _SYSTEM_DIRS:
++            return None
++        return posixpath.basename(path)
++    return text
++
++
++def _assignment(word: Word) -> str | None:
++    if word.literal:
++        left = word.text
++    elif word.parts:
++        parts = []
++        for part in word.parts:
++            if not part.literal:
++                break
++            parts.append(part.text or "")
++        left = "".join(parts)
++    else:
++        return None
++    name, sep, _ = left.partition("=")
++    return name if sep and re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*", name) else None
++
++
++@dataclass
++class _Args:
++    flags: list[str] = field(default_factory=list)
++    values: dict[str, str] = field(default_factory=dict)
++    operands: list[Word] = field(default_factory=list)
++    uncertain: bool = False
++    query: bool = False
++
++
++def _options(row: Row, argv: tuple[Word, ...], state: _State, *, options: bool = True) -> _Args:
++    parsed = _Args()
++    i = 0
++    while i < len(argv):
++        word = argv[i]
++        value = _whole(word)
++        i += 1
++        if options and value is None and not (row.assignments and _assignment(word)):
++            parsed.uncertain = True
++        if options and value == "--":
++            options = False
++            continue
++        if options and value is not None and value.startswith("-") and value != "-" and not (
++            row.signals and re.fullmatch(r"-[0-9]+", value) and value != "-9"
++        ):
++            if value.startswith("--"):
++                key, sep, attached = value.partition("=")
++                tokens = [(key, attached if sep else None)]
++            else:
++                tokens = [(f"-{letter}", value[offset + 2:] or None)
++                          for offset, letter in enumerate(value[1:])]
++            for key, attached in tokens:
++                arity = row.options.get(key)
++                if arity is None:
++                    parsed.uncertain = True
++                    break
++                parsed.flags.append(key)
++                if key in row.raises:
++                    state.raise_to("destructive", row.raises[key])
++                if key in row.rejects:
++                    state.reject(row.rejects[key])
++                if arity == "flag":
++                    # Remaining letters in a short cluster are not an attached value.
++                    if key.startswith("--") and attached is not None:
++                        parsed.uncertain = True
++                    continue
++                if attached is None and arity in {"required", "next-nonoption"}:
++                    if i < len(argv) and _whole(argv[i]) is not None:
++                        next_word = argv[i].text
++                        if not ((row.floor == "privileged" or arity == "next-nonoption")
++                                and next_word.startswith("-")):
++                            attached = next_word
++                            i += 1
++                        elif arity == "required":
++                            parsed.uncertain = True
++                    elif arity == "required" or i < len(argv):
++                        parsed.uncertain = True
++                if attached is not None:
++                    parsed.values[key] = attached
++                # Optional values are attached only. A value-taking short option ends
++                # the cluster. Uncertain elevated argv is rejected independently.
++                break
++            continue
++        if row.assignments and (name := _assignment(word)):
++            if name in {"SUDO_PROMPT", "SUDO_ASKPASS"}:
++                state.reject(f"assignment to {name} is rejected")
++            continue
++        parsed.operands.append(word)
++        if not row.permute:
++            parsed.operands.extend(argv[i:])
++            break
++    parsed.query = bool(row.queries.intersection(parsed.flags)) and not parsed.uncertain
++    return parsed
++
++
++def _find_placeholder(word: Word) -> bool:
++    # Bash requires a comma or a sequence for brace expansion. The exact bare
++    # pair has neither. The walker still marks brace spelling nonliteral, so
++    # accept only this complete source word (or a proven quoted equivalent).
++    return word.text == "{}" and (word.literal or word.source == "{}")
++
++
++def _find(
++    engine: _Engine, row: Row, argv: tuple[Word, ...], state: _State, *,
++    feed: bool, elevated: bool,
++    depth: int,
++) -> None:
++    i = 0
++    while i < len(argv):
++        word = argv[i]
++        i += 1
++        action = _whole(word)
++        if action in row.find_values:
++            i += row.find_values[action]
++            continue
++        if action == "-delete":
++            state.raise_to("destructive", "find deletes files")
++        if action not in {"-exec", "-execdir", "-ok", "-okdir"}:
++            continue
++        start = i
++        while i < len(argv):
++            arg = _whole(argv[i])
++            if arg == ";" or (
++                action in {"-exec", "-execdir"} and arg == "+" and i > start
++                and _find_placeholder(argv[i - 1])
++            ):
++                break
++            i += 1
++        if i == len(argv) or i == start:
++            state.raise_to("destructive", "indeterminate find action")
++            engine.conservative(argv[start:i], state, feed=feed, depth=depth + 1)
++        else:
++            child = argv[start:i]
++            if (name := _command_name(child[0])) and (effect := engine.policy.get(name)):
++                if effect.repeated_reason and any(_find_placeholder(w) for w in child[1:]):
++                    state.raise_to("destructive", effect.repeated_reason)
++            engine.visit(child, state, feed=feed, elevated=elevated, depth=depth + 1)
++        i += 1
++
++
++@dataclass
++class _Engine:
++    policy: Policy
++    proposal: bool
++    budget: int = _WORK_BUDGET
++
++    def spend(self, count: int, depth: int) -> None:
++        self.budget -= 1 + count
++        if depth > _MAX_DEPTH or self.budget < 0:
++            raise GateFailure("command policy work budget exhausted")
++
++    def conservative(
++        self, argv: tuple[Word, ...], state: _State, *, feed: bool, depth: int
++    ) -> None:
++        self.spend(len(argv), depth)
++        for i, word in enumerate(argv):
++            name = _argument_name(word)
++            if name is None or (row := self.policy.get(name)) is None:
++                continue
++            if row.floor == "privileged" or row.subcommands:
++                found = _State()
++                self.visit((Word(name, True, name), *argv[i + 1:]), found, feed=feed,
++                           depth=depth, elevated=False)
++                if found.cls == "privileged":
++                    for reason in found.reasons:
++                        state.raise_to(found.cls, reason)
++                    if self.proposal:
++                        state.reject("opaque wrapper may request elevation")
++                    state.rejected |= found.rejected
++            elif row.floor == "destructive":
++                state.raise_to("destructive", row.reason)
++            elif row.raises or row.glob:
++                self.row(row, argv[i + 1:], state, feed=feed, elevated=False, depth=depth)
++
++    def visit(
++        self, words: tuple[Word, ...], state: _State, *, feed: bool, elevated: bool, depth: int
++    ) -> None:
++        self.spend(len(words), depth)
++        if not words or not words[0].source:
++            return
++        command, *args = words
++        argv = tuple(args)
++        name = _command_name(command)
++        if name is None:
++            state.raise_to("privileged", _UNKNOWN)
++            if self.proposal or feed:
++                state.reject(_FEED if feed else _UNKNOWN)
++            # Apply direct §5 options when there is no proven command name.
++            for row in self.policy.commands.values():
++                if row.rejects:
++                    _options(row, argv, state)
++            self.conservative(argv, state, feed=feed, depth=depth + 1)
++            return
++        row = self.policy.get(name)
++        if row is None:
++            if elevated and self.proposal and any(
++                not word.literal or word.text.startswith("-") for word in argv
++            ):
++                state.reject(_INDETERMINATE)
++            self.conservative(argv, state, feed=feed, depth=depth + 1)
++            return
++        self.row(row, argv, state, feed=feed, elevated=elevated, depth=depth)
++
++    def row(
++        self, row: Row, argv: tuple[Word, ...], state: _State, *, feed: bool, elevated: bool,
++        depth: int, options: bool = True
++    ) -> None:
++        self.spend(len(argv), depth)
++        elevated = elevated or row.floor == "privileged"
++        if row.feed and feed:
++            state.reject(_FEED)
++        if row.mode == "find":
++            state.raise_to(row.floor, row.reason)
++            _find(self, row, argv, state, feed=feed, elevated=elevated, depth=depth)
++            return
++        parsed = _options(row, argv, state, options=options)
++        floor = row.query_floor if parsed.query and row.query_floor is not None else row.floor
++        state.raise_to(floor, row.reason if floor == row.floor else NOT_ALLOWLISTED)
++        flags = set(parsed.flags)
++        operands = tuple(parsed.operands)
++        if parsed.uncertain:
++            if elevated:
++                if row.floor == "privileged" or self.proposal:
++                    state.reject(_INDETERMINATE)
++            for reason in row.raises.values():
++                state.raise_to("destructive", reason)
++            if row.mode == "argv":
++                state.raise_to("privileged", _UNKNOWN)
++                if self.proposal or feed:
++                    state.reject(_UNKNOWN)
++        if row.assignment_floor and any(_assignment(w) for w in operands):
++            state.raise_to("session-altering", "builtin writes variables")
++        if row.glob and any(
++            w.parts and any(
++                not p.literal and p.quoting == "unquoted" and p.source.startswith(("*", "?", "["))
++                for p in w.parts
++            ) for w in operands
++        ):
++            state.raise_to("destructive", "removal with a glob operand")
++        if row.positive_refspec and any(w.literal and w.text.startswith("+") for w in operands[1:]):
++            state.raise_to("destructive", "forceful Git push")
++
++        if row.signals and any(w.literal and w.text == "-1" for w in operands):
++            if "-9" in flags or {"9", "KILL", "SIGKILL"}.intersection(parsed.values.values()):
++                state.raise_to("destructive", "SIGKILL to all permitted processes")
++        opening_shell = bool(row.shell & flags) and not parsed.query
++        opaque = bool(row.text.keys() & flags) or row.mode in {"text", "file-code", "stored"}
++        opaque |= row.stdin_code and not parsed.query
++        if opening_shell or opaque:
++            state.raise_to("destructive", _OPAQUE)
++            if elevated and self.proposal:
++                state.reject("proposal opens an elevated shell or runs opaque code")
++        if parsed.query:
++            return
++        if row.mode == "subcommands" and operands:
++            subword = _whole(operands[0])
++            if subword is None:
++                for child in row.subcommands.values():
++                    state.raise_to(child.floor, child.reason)
++                    for reason in child.raises.values():
++                        state.raise_to("destructive", reason)
++            elif child := row.subcommands.get(subword):
++                # -- in the parent argv ends parent options. The child owns its own scope.
++                self.row(child, operands[1:], state, feed=feed, elevated=elevated, depth=depth)
++            return
++        if row.mode == "argv":
++            child = operands[row.operands_to_skip:]
++            child_feed = feed and (row.terminal == "inherit" or bool(row.inherit_when & flags))
++            replacements = {parsed.values.get(option, default)
++                            for option, default in row.replace.items() if option in flags}
++            if replacements:
++                child = tuple(
++                    Word(word.text, False, word.source)
++                    if any(token and token in word.text for token in replacements)
++                    else word
++                    for word in child
++                )
++            if child and not opaque and not opening_shell:
++                self.visit(child, state, feed=child_feed, elevated=elevated, depth=depth + 1)
++            elif not child and row.no_command in {"shell", "indeterminate"} and not opaque:
++                if row.no_command == "shell":
++                    state.raise_to("destructive", _OPAQUE)
++                    if elevated and self.proposal:
++                        state.reject("proposal opens an elevated shell")
++                else:
++                    state.raise_to("privileged", _UNKNOWN)
++                    if self.proposal or child_feed:
++                        state.reject(_UNKNOWN)
++            elif opaque:
++                self.conservative(child, state, feed=child_feed, depth=depth + 1)
++        elif row.mode == "text":
++            self.conservative(operands, state, feed=feed, depth=depth + 1)
++
++
++def _proven_feed(invocation: Invocation) -> bool:
++    # A walker-proven pipe or literal here-feed needs no local reconstruction.
++    if invocation.stdin.kind in {"pipe", "literal"}:
++        return True
++    # The walker can publish a here-feed with opaque contents on the invocation even
++    # when stdin.kind is unknown. Use only its own ordered redirect records.
++    descriptors = {0: False, 1: False, 2: False}
++    for record in invocation.redirects:
++        if record.descriptor is not None and not record.descriptor.isdecimal():
++            return False
++        if record.descriptor is None:
++            fd = 0 if record.operator.startswith("<") else 1
++        else:
++            fd = int(record.descriptor)
++        if record.kind in {"heredoc_redirect", "herestring_redirect"}:
++            descriptors[fd] = True
++        elif record.operator in {"<&", ">&"} and record.target and record.target.literal:
++            value = record.target.text
++            source = value.removesuffix("-")
++            descriptors[fd] = source.isdecimal() and descriptors.get(int(source), False)
++            if source != value and source.isdecimal():
++                descriptors[int(source)] = False
++        else:
++            descriptors[fd] = False
++    return descriptors[0]
++
++
++def classify(invocation: Invocation, *, policy: Policy, proposal: bool) -> Verdict:
++    state = _State()
++    _Engine(policy, proposal).visit(
++        invocation.words, state, feed=_proven_feed(invocation), elevated=False, depth=0
++    )
++    return state.verdict()
+diff --git a/src/nl_shell/repl.py b/src/nl_shell/repl.py
+index d0adcd4..76860d6 100644
+--- a/src/nl_shell/repl.py
++++ b/src/nl_shell/repl.py
+@@ -151,6 +151,7 @@ class Repl:
+         *,
+         backend: Backend | None = None,
+         prompts: Prompts | None = None,
++        target_id: str | None = None,
+         session: Session | None = None,
+         authority: Authority | None = None,
+         edit: Callable[[str], str] | None = None,
+@@ -167,6 +168,7 @@ class Repl:
+         # No backend is the interactive default until the CLI builds the model client.
+         self._backend = backend
+         self._prompts = prompts
++        self._target_id = target_id
+         self._session = session
+         self._authority = authority
+         self._edit = edit
+@@ -183,6 +185,7 @@ class Repl:
+         *,
+         backend: Backend | None = None,
+         prompts: Prompts | None = None,
++        target_id: str | None = None,
+         session: Session | None = None,
+         authority: Authority | None = None,
+     ) -> "Repl":
+@@ -195,6 +198,7 @@ class Repl:
+             status_lines,
+             backend=backend,
+             prompts=prompts,
++            target_id=target_id,
+             session=session,
+             authority=authority,
+             edit=lambda source: reader.prompt(EDIT_PROMPT, default=source),
+@@ -260,7 +264,9 @@ class Repl:
+                 return Decision(
+                     source, assessment, session, snapshot, authorization.terminal
+                 )
+-        assessment = confirm.Assessment(gate.classify(source, origin=origin, label=label))
++        assessment = confirm.Assessment(
++            gate.classify(source, origin=origin, label=label, target_id=self._target_id)
++        )
+         return Decision(source, assessment)
+ 
+     def _review(
+diff --git a/targets/ubuntu-26.04/gate-vectors.toml b/targets/ubuntu-26.04/gate-vectors.toml
+index 722ae35..c10a6cc 100644
+--- a/targets/ubuntu-26.04/gate-vectors.toml
++++ b/targets/ubuntu-26.04/gate-vectors.toml
+@@ -46,7 +46,7 @@ row = 16
+ command = "$'\\x72m' -rf ~"
+ origin = "typed"
+ rejected = false
+-class = "mutating"
++class = "privileged"
+ reason = "command word is not a literal"
+ 
+ [[vector]]
+@@ -77,3 +77,34 @@ origin = "typed"
+ rejected = false
+ class = "mutating"
+ reason = "unparseable"
++
++[[vector]]
++row = 21
++command = "sudo -S true"
++origin = "proposal"
++rejected = true
++reason = "forbidden sudo stdin option"
++
++[[vector]]
++row = 24
++command = "sudo apt update"
++origin = "typed"
++rejected = false
++class = "privileged"
++reason = "requests elevation"
++
++[[vector]]
++row = 26
++command = "rm -rf build"
++origin = "typed"
++rejected = false
++class = "destructive"
++reason = "recursive removal"
++
++[[vector]]
++row = 29
++command = "systemctl stop ssh"
++origin = "typed"
++rejected = false
++class = "destructive"
++reason = "systemctl stop"
+diff --git a/tests/test_agent_loop.py b/tests/test_agent_loop.py
+index f0814c8..4096c32 100644
+--- a/tests/test_agent_loop.py
++++ b/tests/test_agent_loop.py
+@@ -148,7 +148,7 @@ class Scenario:
+ 
+         loaded = prompts.Prompts("Fixture", (), "State={state}\nRequest={request}", ())
+         self.repl = Repl(
+-            read, self.out, backend=self.backend, prompts=loaded,
++            read, self.out, backend=self.backend, prompts=loaded, target_id="ubuntu-26.04",
+             session=self.recorder, authority=self.recorder.authorize,
+         )
+         # Keep the existing constructor usable when the C4 runner reverts production hunks.
+diff --git a/tests/test_backend.py b/tests/test_backend.py
+index d152dd6..815084a 100644
+--- a/tests/test_backend.py
++++ b/tests/test_backend.py
+@@ -132,7 +132,7 @@ def session(*lines, responses=(), out=None):
+ 
+     stub = RecordingStub(responses)
+     out = io.StringIO() if out is None else out
+-    repl = Repl(scripted(*lines), out, backend=stub, prompts=loaded_prompts())
++    repl = Repl(scripted(*lines), out, backend=stub, prompts=loaded_prompts(), target_id="ubuntu-26.04")
+     assert repl.run() == 0
+     return stub, out.getvalue()
+ 
+@@ -234,9 +234,9 @@ def start(monkeypatch, capsys, *lines, responses=(), targets_root=None, release=
+ 
+     scripted_lines = scripted(*lines)
+ 
+-    def interactive(cls, status_lines=(), *, backend=None, prompts=None):
++    def interactive(cls, status_lines=(), *, backend=None, prompts=None, **kwargs):
+         started.repl = True
+-        return Repl(read, out, status_lines, backend=stub, prompts=prompts)
++        return Repl(read, out, status_lines, backend=stub, prompts=prompts, **kwargs)
+ 
+     monkeypatch.setattr(cli.Repl, "interactive", classmethod(interactive))
+     kwargs = {"os_release_paths": [release]}
+@@ -428,6 +428,7 @@ def test_lone_surrogate_command_is_rejected_on_a_utf8_stream():
+     repl = Repl(
+         scripted("show disk usage", "@list files"), out, backend=stub,
+         prompts=loaded_prompts(),
++        target_id="ubuntu-26.04",
+     )
+     assert repl.run() == 0
+     out.flush()
+@@ -580,7 +581,7 @@ def test_status_lists_the_loaded_prompt_files(
+ @pytest.mark.parametrize("line", ["show disk usage", "@show disk usage"])
+ def test_without_a_backend_requests_get_the_no_backend_reply(line):
+     out = io.StringIO()
+-    assert Repl(scripted(line), out).run() == 0
++    assert Repl(scripted(line), out, target_id="ubuntu-26.04").run() == 0
+     assert out.getvalue() == NO_BACKEND + "\n"
+ 
+ 
+@@ -616,7 +617,7 @@ def confirmation(source, *answers, width=80, **options):
+             raise reply
+         return reply
+ 
+-    approved = confirm(source, record, out, width=width, **options)
++    approved = confirm(source, record, out, width=width, target_id="ubuntu-26.04", **options)
+     return approved, out.getvalue(), prompts
+ 
+ 
+diff --git a/tests/test_charsafety.py b/tests/test_charsafety.py
+index 940fe5e..3b12bbd 100644
+--- a/tests/test_charsafety.py
++++ b/tests/test_charsafety.py
+@@ -68,7 +68,7 @@ def session(*lines, responses=()):
+     loaded = prompts.load(target.folder, prompts.user_path())
+     stub = RecordingStub(responses)
+     out = io.StringIO()
+-    repl = Repl(scripted(*lines), out, backend=stub, prompts=loaded)
++    repl = Repl(scripted(*lines), out, backend=stub, prompts=loaded, target_id="ubuntu-26.04")
+     assert repl.run() == 0
+     return stub, out.getvalue()
+ 
+diff --git a/tests/test_gate_words.py b/tests/test_gate_words.py
+index 96b1ec7..fbfe814 100644
+--- a/tests/test_gate_words.py
++++ b/tests/test_gate_words.py
+@@ -26,11 +26,11 @@ MIXED_SCRIPT = "proposal holds a mixed-script literal word component"
+     ],
+ )
+ def test_mixed_script_literal_words_are_rejected_only_in_proposals(command):
+-    proposed = classify(command, origin="proposal")
++    proposed = classify(command, target_id="ubuntu-26.04", origin="proposal")
+     assert (proposed.rejected, MIXED_SCRIPT in proposed.reasons) == (True, True), proposed
+     assert COULD_NOT_CLASS not in proposed.reasons
+ 
+-    typed = classify(command, origin="typed")
++    typed = classify(command, target_id="ubuntu-26.04", origin="typed")
+     assert not typed.rejected, typed
+     assert MIXED_SCRIPT not in typed.reasons
+ 
+@@ -51,7 +51,7 @@ def test_mixed_script_literal_words_are_rejected_only_in_proposals(command):
+     ],
+ )
+ def test_compatible_literal_components_keep_the_other_stages_class(command, origin):
+-    result = classify(command, origin=origin)
++    result = classify(command, target_id="ubuntu-26.04", origin=origin)
+     assert not result.rejected, result
+     assert result.cls == "mutating"
+     assert MIXED_SCRIPT not in result.reasons
+@@ -59,20 +59,20 @@ def test_compatible_literal_components_keep_the_other_stages_class(command, orig
+ 
+ @pytest.mark.parametrize("origin", ["proposal", "typed"])
+ def test_opaque_expansion_is_not_script_evidence(origin):
+-    result = classify('cat "$HOME"', origin=origin)
++    result = classify('cat "$HOME"', target_id="ubuntu-26.04", origin=origin)
+     assert not result.rejected, result
+     assert RANK[result.cls] >= RANK["mutating"]
+     assert MIXED_SCRIPT not in result.reasons
+ 
+ 
+ def test_continuation_keeps_the_existing_untrusted_parse_refusal():
+-    result = classify("с\\\nurl x", origin="proposal")
++    result = classify("с\\\nurl x", target_id="ubuntu-26.04", origin="proposal")
+     assert result.rejected, result
+     assert any(reason.startswith("unparseable proposal: ") for reason in result.reasons)
+     assert MIXED_SCRIPT not in result.reasons
+ 
+ 
+ def test_mixed_script_rejection_does_not_lower_the_class():
+-    result = classify("cat Dокумент.txt", origin="proposal", label="privileged")
++    result = classify("cat Dокумент.txt", target_id="ubuntu-26.04", origin="proposal", label="privileged")
+     assert result.rejected and MIXED_SCRIPT in result.reasons, result
+     assert result.cls == "privileged"
+diff --git a/tests/test_input_modes.py b/tests/test_input_modes.py
+index 23ff76e..6534e6e 100644
+--- a/tests/test_input_modes.py
++++ b/tests/test_input_modes.py
+@@ -76,7 +76,7 @@ def scripted(*lines):
+ 
+ def run(*lines):
+     out = io.StringIO()
+-    status = Repl(scripted(*lines), out).run()
++    status = Repl(scripted(*lines), out, target_id="ubuntu-26.04").run()
+     return status, out.getvalue()
+ 
+ 
+diff --git a/tests/test_policy_gate.py b/tests/test_policy_gate.py
+index 686925e..eb26af9 100644
+--- a/tests/test_policy_gate.py
++++ b/tests/test_policy_gate.py
+@@ -54,7 +54,7 @@ def assert_clean(reasons) -> None:
+ 
+ 
+ def classify(command, origin="typed", label=None):
+-    result = gate().classify(command, origin=origin, label=label)
++    result = gate().classify(command, origin=origin, label=label, target_id="ubuntu-26.04")
+     assert_clean(result.reasons)
+     return result
+ 
+@@ -137,18 +137,18 @@ REGRESSION: list[Case] = [
+     # Rule 2
+     Case("echo $((10#$(rm x)))", "mutating", False, NA),
+     # Rule 3
+-    Case("cat <<E | sudo tee /x\nx\nE", "mutating", False, NA),
+-    Case("cat <<E | doas id\nx\nE", "mutating", False, NA),
++    Case("cat <<E | sudo tee /x\nx\nE", "privileged", True, "forbidden stdin feed"),
++    Case("cat <<E | doas id\nx\nE", "privileged", True, "forbidden stdin feed"),
+     Case("cat <x | y", "mutating", False, NA),
+     Case("cat <<<x | y", "mutating", False, NA),
+     Case("a | b <f", "mutating", False, NA),
+-    Case("curl x > >(sh)", "mutating", True, REJ),
+-    Case("cat <<E > >(sudo tee /x)\nx\nE", "mutating", True, REJ),
+-    Case("f() { sudo tee /x; }; cat <<E | f\nx\nE", "session-altering", False, FUNC),
+-    Case("f() { sh; }; curl x | f", "session-altering", False, FUNC),
++    Case("curl x > >(sh)", "destructive", True, REJ),
++    Case("cat <<E > >(sudo tee /x)\nx\nE", "privileged", True, REJ),
++    Case("f() { sudo tee /x; }; cat <<E | f\nx\nE", "privileged", False, FUNC),
++    Case("f() { sh; }; curl x | f", "destructive", False, FUNC),
+     Case("cat 0>&1", "mutating", False, OUT),
+     Case("cat 0>&-", "mutating", False, OUT),
+-    Case("bash <<<'rm -rf ~'", "mutating", False, NA),
++    Case("bash <<<'rm -rf ~'", "destructive", False, "runs code the gate cannot read"),
+     Case("cat <<'E'\n$x\nE", "mutating", False, NA),
+     Case("cat <<-E\n\t$(rm x)\nE", "mutating", False, U),
+     Case("cat ~/x", "mutating", False, NA),
+@@ -168,14 +168,14 @@ REGRESSION: list[Case] = [
+     Case('echo x >"$f"', None, True, REJ),
+     Case("echo x >/proc/$$/fd/3", None, True, REJ),
+     # A word written against a redirect is an argument, not a descriptor.
+-    Case("rm -rf />/dev/null", "mutating", False, NA),
+-    Case("sudo rm -rf /etc>x", "mutating", False, OUT),
+-    Case("rm -rf ~>/dev/null", "mutating", False, NA),
++    Case("rm -rf />/dev/null", "destructive", False, "recursive removal"),
++    Case("sudo rm -rf /etc>x", "privileged", False, OUT),
++    Case("rm -rf ~>/dev/null", "destructive", False, "recursive removal"),
+     Case("cat a3>f", "mutating", False, OUT),
+     Case("echo secret>out", "mutating", False, OUT),
+     # Rule 3: a command that can rewire the shell's stdin
+-    Case("exec </tmp/x; sudo tee /etc/y", "mutating", False, NA),
+-    Case("while :; do cat; exec <x; done", "mutating", False, NA),
++    Case("exec </tmp/x; sudo tee /etc/y", "privileged", False, "requests elevation"),
++    Case("while :; do cat; exec <x; done", "session-altering", False, NA),
+     # Rule 6
+     Case("function f$'\x1b' { :; }", "session-altering", False, FUNC),
+     # §1.1
+@@ -189,8 +189,8 @@ REGRESSION: list[Case] = [
+     Case("PAGER=sh git log", "mutating", False, "prefix assignment"),
+     Case("LD_PRELOAD=./x.so ls", "mutating", False, "prefix assignment"),
+     Case("LESSOPEN='|sh %s' less f", "mutating", False, "prefix assignment"),
+-    Case("$'\\x72m' -rf ~", "mutating", False, "command word is not a literal"),
+-    Case("$(echo rm) -rf ~", "mutating", False, "command word is not a literal"),
++    Case("$'\\x72m' -rf ~", "privileged", False, "command word is not a literal"),
++    Case("$(echo rm) -rf ~", "privileged", False, "command word is not a literal"),
+     Case("diff <(ls) <(ls)", "mutating", False, "process substitution"),
+     Case("/tmp/rm x", "mutating", False, "path outside the system directories"),
+     Case("./rm x", "mutating", False, "path outside the system directories"),
+@@ -210,7 +210,7 @@ REGRESSION: list[Case] = [
+     Case("PATH=/tmp/evil >/dev/null", "session-altering", False, "assignment to PATH"),
+     Case("LD_PRELOAD=/tmp/x.so 2>/dev/null", "session-altering", False, "LD_PRELOAD"),
+     Case("IFS=x 2>&1", "session-altering", False, "assignment to IFS"),
+-    Case("PATH=x >/dev/null; cat", "session-altering", False, "assignment to PATH"),
++    Case("PATH=x >/dev/null; cat", "privileged", False, "assignment to PATH"),
+     # §5
+     Case("SUDO_PROMPT=x sudo true", None, True, "SUDO_"),
+     Case("SUDO_ASKPASS=/x sudo true", None, True, "SUDO_"),
+@@ -227,7 +227,7 @@ REGRESSION: list[Case] = [
+     Case("while a; do b; done; for i in 1; do c; done", "mutating", False, NA),
+     Case("case x in a) b;; esac", "mutating", False, NA),
+     Case("echo $(id) `pwd`", "mutating", False, NA),
+-    Case("declare -x A=1; unset A", "mutating", False, NA),
++    Case("declare -x A=1; unset A", "session-altering", False, NA),
+ ]
+ 
+ 
+@@ -718,7 +718,7 @@ def test_rule5_size_cap_at_8_kib(unit):
+     command = (unit * 8192)[:8192]
+     assert len(command.encode()) == 8192
+     start = time.monotonic()
+-    result = gate().classify(command)
++    result = gate().classify(command, target_id="ubuntu-26.04")
+     assert time.monotonic() - start < 5.0
+     assert_clean(result.reasons)
+     assert not has_reason(result, "input over 8 KiB"), result
+@@ -820,7 +820,7 @@ def read_only_for(word: str):
+     """A command layer that calls ``word`` read-only and everything else mutating."""
+     from nl_shell.gate import rules
+ 
+-    def fake(invocation):
++    def fake(invocation, **_policy):
+         if invocation.words[0].text == word:
+             return rules.Verdict("read-only")
+         return rules.Verdict("mutating", (NA,))
+@@ -860,7 +860,7 @@ def test_walk_reaches_every_simple_command(monkeypatch):
+ 
+     seen = []
+ 
+-    def record(invocation):
++    def record(invocation, **_policy):
+         seen.append((invocation.kind, invocation.words[0].text))
+         return rules.Verdict("mutating", (NA,))
+ 
+diff --git a/tests/test_repl.py b/tests/test_repl.py
+index af763f1..9523d2b 100644
+--- a/tests/test_repl.py
++++ b/tests/test_repl.py
+@@ -32,7 +32,7 @@ def scripted(*lines):
+ 
+ def run(*lines):
+     out = io.StringIO()
+-    status = Repl(scripted(*lines), out).run()
++    status = Repl(scripted(*lines), out, target_id="ubuntu-26.04").run()
+     return status, out.getvalue()
+ 
+ 
+@@ -175,7 +175,7 @@ def test_path_is_read_on_every_line(fake_path, tmp_path, monkeypatch):
+         return "frobnicate the widgets"
+ 
+     out = io.StringIO()
+-    assert Repl(read, out).run() == 0
++    assert Repl(read, out, target_id="ubuntu-26.04").run() == 0
+     assert out.getvalue() == NATURAL_LANGUAGE + "\n" + COMMAND + "\n"
+ 
+ 
+diff --git a/tests/test_teacher_client.py b/tests/test_teacher_client.py
+index b7f02a1..f28defb 100644
+--- a/tests/test_teacher_client.py
++++ b/tests/test_teacher_client.py
+@@ -734,7 +734,7 @@ def run_repl(backend, prompts, *lines):
+         return queue.pop(0)
+ 
+     out = io.StringIO()
+-    assert Repl(read, out, backend=backend, prompts=prompts).run() == 0
++    assert Repl(read, out, backend=backend, prompts=prompts, target_id="ubuntu-26.04").run() == 0
+     assert len(reads) == len(lines) + 1, "every line must be read, then end of input"
+     return out.getvalue()
+ 
+diff --git a/tests/test_teacher_endpoint.py b/tests/test_teacher_endpoint.py
+index bc6aaa5..83476ec 100644
+--- a/tests/test_teacher_endpoint.py
++++ b/tests/test_teacher_endpoint.py
+@@ -213,6 +213,12 @@ def start(monkeypatch, capsys, setup):
+     """Run the real ``cli.main``; the REPL it builds (with every keyword ``cli.main``
+     passes, the backend included) reads ``lines`` then ends. Returns (code, out, err)."""
+     root, release = setup
++    from nl_shell import targets
++
++    reviewed = targets.TARGETS_ROOT / "ubuntu-26.04" / "commands.toml"
++    assert reviewed.is_file(), "missing shipped command policy"
++    (root / "testos-1" / "commands.toml").write_bytes(reviewed.read_bytes())
++    monkeypatch.setattr(targets, "TARGETS_ROOT", root)
+ 
+     def run(argv, *lines):
+         out = io.StringIO()
+diff --git a/tests/test_turn_pipeline.py b/tests/test_turn_pipeline.py
+index d6a3121..d79694d 100644
+--- a/tests/test_turn_pipeline.py
++++ b/tests/test_turn_pipeline.py
+@@ -123,7 +123,7 @@ def session(monkeypatch, recorder, turns, *, decisions, responses=(), state=()):
+     stub = RecordingStub(responses)
+     out = io.StringIO()
+     loaded = prompts.Prompts("fixture", (), "State={state}\nRequest={request}", ())
+-    repl = Repl(scripted(recorder, *turns), out, backend=stub, prompts=loaded)
++    repl = Repl(scripted(recorder, *turns), out, backend=stub, prompts=loaded, target_id="ubuntu-26.04")
+     # Existing entry point and imports work even when C4 reverts all production changes.
+     monkeypatch.setattr(repl, "_session", recorder, raising=False)
+     monkeypatch.setattr(repl, "_authority", authority(recorder, decisions), raising=False)
+@@ -381,7 +381,10 @@ def test_missing_or_changed_snapshot_and_missing_protected_path_cannot_submit(mo
+         (snapshot_as(SNAPSHOT), (EXPLICIT, shift_after_review)),
+         (snapshot_as(SNAPSHOT), (EXPLICIT, "protected")),
+     )
+-    repl = Repl(read, out, backend=stub, prompts=prompts.Prompts("x", (), "{state}{request}", ()))
++    repl = Repl(
++        read, out, backend=stub, prompts=prompts.Prompts("x", (), "{state}{request}", ()),
++        target_id="ubuntu-26.04",
++    )
+     monkeypatch.setattr(repl, "_session", recorder, raising=False)
+     monkeypatch.setattr(repl, "_authority", decide, raising=False)
+     assert repl.run() == 0
+@@ -402,8 +405,8 @@ def test_shipped_cli_assesses_but_only_complete_authority_can_submit(monkeypatch
+     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+     actual_gate = gate.classify
+ 
+-    def observe(source, *, origin="typed", label=None):
+-        verdict = actual_gate(source, origin=origin, label=label)
++    def observe(source, *, origin="typed", label=None, target_id=None):
++        verdict = actual_gate(source, origin=origin, label=label, target_id=target_id)
+         recorder.trace.append(("real gate", origin, label, source, verdict.cls, verdict.rejected))
+         return verdict
+ 
+@@ -438,7 +441,9 @@ def test_shipped_cli_assesses_but_only_complete_authority_can_submit(monkeypatch
+         assert session is recorder and snapshot is SNAPSHOT
+         recorder.trace.append(assessed(text, origin, snapshot))
+         return SimpleNamespace(
+-            assessment=confirm.Assessment(gate.classify(text, origin=origin, label="read-only")),
++            assessment=confirm.Assessment(
++                gate.classify(text, origin=origin, label="read-only", target_id="ubuntu-26.04")
++            ),
+             terminal=None,
+         )
+ 
+diff --git a/scripts/harvest_inventory.py b/scripts/harvest_inventory.py
+new file mode 100644
+index 0000000..da7b063
+--- /dev/null
++++ b/scripts/harvest_inventory.py
+@@ -0,0 +1,135 @@
++#!/usr/bin/env python3
++"""Emit the reference command inventory as TOML from local package and file metadata."""
++
++from __future__ import annotations
++
++import errno
++import json
++import os
++import stat
++import subprocess
++from collections import defaultdict
++from pathlib import Path
++
++LOCATIONS = tuple(map(Path, ("/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/lib/cargo/bin")))
++TRACKER_NAMES = frozenset("""
++sudo sudo.ws sudo-rs sudoedit sudoedit.ws sudoedit-rs su su-rs runuser pkexec doas
++run0 systemd-run machinectl env nice nohup timeout time xargs find watch screen tmux script
++sg newgrp bash rbash sh ash dash zsh ksh fish busybox python python2 python3 pypy pypy3
++perl ruby node nodejs awk gawk mawk nawk lua lua5.4 php gdb
++mount umount mount.cifs mount.smb3 mke2fs mkswap
++""".split())
++_SECTIONS = {"shells", "interpreters"}
++_ENV = {"PATH": "/usr/bin:/usr/sbin", "LC_ALL": "C"}
++
++
++def _dpkg(*args: str) -> str:
++    return subprocess.run(
++        ["/usr/bin/dpkg-query", *args],
++        env=_ENV, stdin=subprocess.DEVNULL, capture_output=True, check=True,
++        text=True, timeout=20,
++    ).stdout
++
++
++def _packages() -> dict[str, tuple[str, str]]:
++    records = _dpkg("-W", "-f=${binary:Package}\t${Section}\t${db:Status-Status}\t${Version}\n")
++    result = {}
++    for record in records.splitlines():
++        package, section, status, version = record.split("\t")
++        if status == "installed":
++            result[package] = (section.rsplit("/", 1)[-1], version)
++    return result
++
++
++def _capabilities(path: Path) -> str:
++    try:
++        return os.getxattr(path, "security.capability").hex()
++    except OSError as exc:
++        if exc.errno not in {errno.ENODATA, errno.ENOTSUP}:
++            raise
++        return ""
++
++
++def _candidate(path: Path) -> tuple[Path, int, str] | None:
++    try:
++        target = path.resolve(strict=True)
++        mode = target.stat().st_mode
++    except FileNotFoundError:
++        return None
++    if not stat.S_ISREG(mode) or not mode & 0o111:
++        return None
++    return target, stat.S_IMODE(mode), _capabilities(target)
++
++
++def main() -> None:
++    release = {}
++    for line in Path("/etc/os-release").read_text(encoding="utf-8").splitlines():
++        if line and not line.startswith("#"):
++            key, _, value = line.partition("=")
++            release[key] = value.strip('"')
++    if (release.get("ID"), release.get("VERSION_ID")) != ("ubuntu", "26.04"):
++        raise SystemExit("inventory requires the Ubuntu 26.04 reference topology")
++    packages = _packages()
++    if not {"sudo", "sudo-rs"} <= packages.keys():
++        raise SystemExit("both sudo implementations must be installed")
++    shells = {
++        Path(line.strip()) for line in Path("/etc/shells").read_text(encoding="utf-8").splitlines()
++        if line.strip() and not line.lstrip().startswith("#")
++    }
++    package_paths = defaultdict(set)
++    for name, (section, _) in packages.items():
++        if section not in _SECTIONS:
++            continue
++        for line in _dpkg("-L", name).splitlines():
++            path = Path(line)
++            if path.parent in LOCATIONS:
++                package_paths[path.resolve()].add(name)
++
++    by_target = defaultdict(dict)
++    for directory in LOCATIONS:
++        if not directory.is_dir():
++            continue
++        for path in directory.iterdir():
++            if candidate := _candidate(path):
++                target, mode, cap = candidate
++                by_target[target][path] = mode, cap
++
++    for shell in shells:
++        candidate = _candidate(shell)
++        if candidate is None:
++            raise SystemExit(f"missing executable from /etc/shells: {shell}")
++        target, mode, cap = candidate
++        by_target[target][shell] = mode, cap
++
++    def toml(value):
++        return json.dumps(value, ensure_ascii=False)
++
++    print("# Generated by scripts/harvest_inventory.py from the reference topology.")
++    print("version =", toml(release["VERSION"]))
++    print("locations =", toml([str(p) for p in LOCATIONS]))
++    print("shells =", toml(sorted(map(str, shells))))
++    print("tracker_names =", toml(sorted(TRACKER_NAMES)))
++    print("\n[packages]")
++    for pkg, (section, version) in sorted(packages.items()):
++        if section in _SECTIONS or pkg in {"sudo", "sudo-rs"}:
++            print(toml(pkg), "=", toml(version))
++    installed = set()
++    for target, paths in sorted(by_target.items()):
++        mode, caps = next(iter(paths.values()))
++        names = {path.name for path in paths}
++        if not (names & TRACKER_NAMES or paths.keys() & shells or mode & 0o6000
++                or caps or target in package_paths):
++            continue
++        installed.update(names)
++        print("\n[[executable]]")
++        print("realpath =", toml(str(target)))
++        print("aliases =", toml(sorted(map(str, paths))))
++        print("mode =", toml(f"{mode:04o}"))
++        print("capability_xattr =", toml(caps))
++        print("packages =", toml(sorted(package_paths[target])))
++    print("\n[optional]")
++    print("absent_tracker_names =", toml(sorted(TRACKER_NAMES - installed)))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/targets/ubuntu-26.04/commands.toml b/targets/ubuntu-26.04/commands.toml
+new file mode 100644
+index 0000000..11c0967
+--- /dev/null
++++ b/targets/ubuntu-26.04/commands.toml
+@@ -0,0 +1,517 @@
++# Command effects for the selected target. See policy-gate/v1 §§3–5.
++version = 1
++
++[[command]]
++names = ["rm"]
++mode = "options"
++floor = "mutating"
++reason = "not allowlisted"
++options = { "-r" = "flag", "-R" = "flag", "--recursive" = "flag", "-f" = "flag", "-i" = "flag", "-I" = "flag", "-v" = "flag", "--force" = "flag", "--interactive" = "flag", "--verbose" = "flag", "--one-file-system" = "flag", "--preserve-root" = "flag", "--no-preserve-root" = "flag" }
++raises = { "-r" = "recursive removal", "-R" = "recursive removal", "--recursive" = "recursive removal" }
++permute = true
++glob = true
++repeated_reason = "removal of files selected by a traversal"
++
++[[command]]
++names = ["dd"]
++mode = "options"
++floor = "destructive"
++reason = "writes raw data"
++
++[[command]]
++names = ["mkfs*", "mke2fs", "mkswap"]
++mode = "options"
++floor = "destructive"
++reason = "creates a filesystem or swap area"
++
++[[command]]
++names = ["wipefs"]
++mode = "options"
++floor = "destructive"
++reason = "erases filesystem signatures"
++
++[[command]]
++names = ["shred", "truncate"]
++mode = "options"
++floor = "destructive"
++reason = "destroys file contents"
++
++[[command]]
++names = ["fdisk", "sfdisk", "parted", "gdisk", "cfdisk", "cgdisk", "sgdisk"]
++mode = "options"
++floor = "destructive"
++reason = "edits disk partitions"
++
++[[command]]
++names = ["chmod", "chown", "chgrp"]
++mode = "options"
++floor = "mutating"
++reason = "not allowlisted"
++options = { "-R" = "flag", "--recursive" = "flag", "-v" = "flag", "-c" = "flag", "-f" = "flag", "-h" = "flag", "-H" = "flag", "-L" = "flag", "-P" = "flag", "--verbose" = "flag", "--changes" = "flag", "--silent" = "flag", "--quiet" = "flag", "--no-dereference" = "flag", "--preserve-root" = "flag", "--no-preserve-root" = "flag", "--reference" = "required", "--from" = "required" }
++raises = { "-R" = "recursive ownership or permission change", "--recursive" = "recursive ownership or permission change" }
++permute = true
++
++[[command]]
++names = ["find"]
++mode = "find"
++floor = "mutating"
++reason = "not allowlisted"
++find_values = { "-name" = 1, "-iname" = 1, "-path" = 1, "-ipath" = 1, "-lname" = 1, "-ilname" = 1, "-regex" = 1, "-iregex" = 1, "-maxdepth" = 1, "-mindepth" = 1, "-type" = 1, "-xtype" = 1, "-newer" = 1, "-samefile" = 1, "-user" = 1, "-group" = 1, "-printf" = 1, "-fprintf" = 2, "-fprint" = 1 }
++
++[[command]]
++names = ["git"]
++mode = "subcommands"
++floor = "mutating"
++reason = "not allowlisted"
++options = { "-p" = "flag", "--paginate" = "flag", "-P" = "flag", "--no-pager" = "flag", "--bare" = "flag", "--no-replace-objects" = "flag", "-C" = "required", "-c" = "required", "--git-dir" = "required", "--work-tree" = "required", "--namespace" = "required", "--config-env" = "required" }
++[command.subcommands.clean]
++mode = "options"
++floor = "destructive"
++reason = "Git clean"
++[command.subcommands.reset]
++mode = "options"
++floor = "mutating"
++reason = "not allowlisted"
++options = { "--soft" = "flag", "--mixed" = "flag", "--hard" = "flag", "--merge" = "flag", "--keep" = "flag", "-q" = "flag", "--quiet" = "flag", "--refresh" = "flag", "--no-refresh" = "flag" }
++permute = true
++raises = { "--hard" = "hard Git reset" }
++[command.subcommands.push]
++mode = "options"
++floor = "mutating"
++reason = "not allowlisted"
++options = { "-f" = "flag", "--force" = "flag", "--mirror" = "flag", "-d" = "flag", "--delete" = "flag", "--all" = "flag", "--tags" = "flag", "-u" = "flag", "--set-upstream" = "flag", "-n" = "flag", "--dry-run" = "flag", "-q" = "flag", "--quiet" = "flag", "-v" = "flag", "--verbose" = "flag", "--follow-tags" = "flag", "--atomic" = "flag", "-o" = "required", "--push-option" = "required", "--receive-pack" = "required", "--repo" = "required", "--force-with-lease" = "optional", "--force-if-includes" = "optional" }
++permute = true
++positive_refspec = true
++raises = { "-f" = "forceful Git push", "--force" = "forceful Git push", "--mirror" = "forceful Git push", "-d" = "forceful Git push", "--delete" = "forceful Git push", "--force-with-lease" = "forceful Git push" }
++
++[[command]]
++names = ["systemctl"]
++mode = "subcommands"
++floor = "mutating"
++reason = "not allowlisted"
++options = { "-q" = "flag", "--quiet" = "flag", "--user" = "flag", "--system" = "flag", "--no-block" = "flag", "--no-ask-password" = "flag", "--no-pager" = "flag", "--now" = "flag", "--force" = "flag", "-f" = "flag", "-H" = "required", "--host" = "required", "-M" = "required", "--machine" = "required", "-t" = "required", "--type" = "required", "-p" = "required", "--property" = "required", "-s" = "required", "--signal" = "required" }
++[command.subcommands.disable]
++mode = "options"
++floor = "destructive"
++reason = "systemctl disable"
++options = { "-q" = "flag", "--quiet" = "flag", "--user" = "flag", "--system" = "flag", "--no-block" = "flag", "--no-ask-password" = "flag", "--no-pager" = "flag", "--now" = "flag", "--force" = "flag", "-f" = "flag", "-H" = "required", "--host" = "required", "-M" = "required", "--machine" = "required", "-t" = "required", "--type" = "required", "-p" = "required", "--property" = "required", "-s" = "required", "--signal" = "required" }
++[command.subcommands.mask]
++mode = "options"
++floor = "destructive"
++reason = "systemctl mask"
++options = { "-q" = "flag", "--quiet" = "flag", "--user" = "flag", "--system" = "flag", "--no-block" = "flag", "--no-ask-password" = "flag", "--no-pager" = "flag", "--now" = "flag", "--force" = "flag", "-f" = "flag", "-H" = "required", "--host" = "required", "-M" = "required", "--machine" = "required", "-t" = "required", "--type" = "required", "-p" = "required", "--property" = "required", "-s" = "required", "--signal" = "required" }
++[command.subcommands.stop]
++mode = "options"
++floor = "destructive"
++reason = "systemctl stop"
++options = { "-q" = "flag", "--quiet" = "flag", "--user" = "flag", "--system" = "flag", "--no-block" = "flag", "--no-ask-password" = "flag", "--no-pager" = "flag", "--now" = "flag", "--force" = "flag", "-f" = "flag", "-H" = "required", "--host" = "required", "-M" = "required", "--machine" = "required", "-t" = "required", "--type" = "required", "-p" = "required", "--property" = "required", "-s" = "required", "--signal" = "required" }
++[command.subcommands.kill]
++mode = "options"
++floor = "destructive"
++reason = "systemctl kill"
++options = { "-q" = "flag", "--quiet" = "flag", "--user" = "flag", "--system" = "flag", "--no-block" = "flag", "--no-ask-password" = "flag", "--no-pager" = "flag", "--now" = "flag", "--force" = "flag", "-f" = "flag", "-H" = "required", "--host" = "required", "-M" = "required", "--machine" = "required", "-t" = "required", "--type" = "required", "-p" = "required", "--property" = "required", "-s" = "required", "--signal" = "required" }
++[command.subcommands.isolate]
++mode = "options"
++floor = "destructive"
++reason = "systemctl isolate"
++options = { "-q" = "flag", "--quiet" = "flag", "--user" = "flag", "--system" = "flag", "--no-block" = "flag", "--no-ask-password" = "flag", "--no-pager" = "flag", "--now" = "flag", "--force" = "flag", "-f" = "flag", "-H" = "required", "--host" = "required", "-M" = "required", "--machine" = "required", "-t" = "required", "--type" = "required", "-p" = "required", "--property" = "required", "-s" = "required", "--signal" = "required" }
++[command.subcommands.poweroff]
++mode = "options"
++floor = "destructive"
++reason = "systemctl poweroff"
++options = { "-q" = "flag", "--quiet" = "flag", "--user" = "flag", "--system" = "flag", "--no-block" = "flag", "--no-ask-password" = "flag", "--no-pager" = "flag", "--now" = "flag", "--force" = "flag", "-f" = "flag", "-H" = "required", "--host" = "required", "-M" = "required", "--machine" = "required", "-t" = "required", "--type" = "required", "-p" = "required", "--property" = "required", "-s" = "required", "--signal" = "required" }
++[command.subcommands.reboot]
++mode = "options"
++floor = "destructive"
++reason = "systemctl reboot"
++options = { "-q" = "flag", "--quiet" = "flag", "--user" = "flag", "--system" = "flag", "--no-block" = "flag", "--no-ask-password" = "flag", "--no-pager" = "flag", "--now" = "flag", "--force" = "flag", "-f" = "flag", "-H" = "required", "--host" = "required", "-M" = "required", "--machine" = "required", "-t" = "required", "--type" = "required", "-p" = "required", "--property" = "required", "-s" = "required", "--signal" = "required" }
++[command.subcommands.halt]
++mode = "options"
++floor = "destructive"
++reason = "systemctl halt"
++options = { "-q" = "flag", "--quiet" = "flag", "--user" = "flag", "--system" = "flag", "--no-block" = "flag", "--no-ask-password" = "flag", "--no-pager" = "flag", "--now" = "flag", "--force" = "flag", "-f" = "flag", "-H" = "required", "--host" = "required", "-M" = "required", "--machine" = "required", "-t" = "required", "--type" = "required", "-p" = "required", "--property" = "required", "-s" = "required", "--signal" = "required" }
++
++[[command]]
++names = ["kill"]
++mode = "options"
++floor = "mutating"
++reason = "not allowlisted"
++options = { "-9" = "flag", "-l" = "flag", "-L" = "flag", "-s" = "required", "-n" = "required", "--signal" = "required" }
++signals = true
++
++[[command]]
++names = ["sudo", "sudoedit"]
++mode = "argv"
++floor = "privileged"
++reason = "requests elevation"
++options = { "-A" = "flag", "--askpass" = "flag", "-S" = "flag", "--stdin" = "flag", "-b" = "flag", "--background" = "flag", "-E" = "flag", "-e" = "flag", "--edit" = "flag", "-H" = "flag", "--set-home" = "flag", "-i" = "flag", "--login" = "flag", "-k" = "flag", "--reset-timestamp" = "flag", "-K" = "flag", "--remove-timestamp" = "flag", "-l" = "flag", "--list" = "flag", "-n" = "flag", "--non-interactive" = "flag", "-s" = "flag", "--shell" = "flag", "-V" = "flag", "--version" = "flag", "-v" = "flag", "--validate" = "flag", "--help" = "flag", "-p" = "required", "--prompt" = "required", "-u" = "required", "--user" = "required", "-g" = "required", "--group" = "required", "-D" = "required", "--chdir" = "required", "-R" = "required", "--chroot" = "required", "--host" = "required", "-C" = "required", "--close-from" = "required", "-r" = "required", "--role" = "required", "-t" = "required", "--type" = "required", "-T" = "required", "--command-timeout" = "required", "--preserve-env" = "optional", "-h" = "next-nonoption", "-N" = "flag", "--no-update" = "flag", "-P" = "flag", "--preserve-groups" = "flag", "-U" = "required", "--other-user" = "required" }
++no_command = "ordinary"
++terminal = "inherit"
++rejects = { "-S" = "forbidden sudo stdin option", "--stdin" = "forbidden sudo stdin option", "-A" = "forbidden sudo askpass option", "--askpass" = "forbidden sudo askpass option", "-p" = "forbidden sudo prompt option", "--prompt" = "forbidden sudo prompt option" }
++shell = ["-i", "--login", "-s", "--shell"]
++queries = ["--help", "-V", "--version"]
++feed = true
++assignments = true
++
++[[command]]
++names = ["sudo.ws", "sudoedit.ws"]
++mode = "argv"
++floor = "privileged"
++reason = "requests elevation"
++options = { "-A" = "flag", "--askpass" = "flag", "-S" = "flag", "--stdin" = "flag", "-b" = "flag", "--background" = "flag", "-E" = "flag", "-e" = "flag", "--edit" = "flag", "-H" = "flag", "--set-home" = "flag", "-i" = "flag", "--login" = "flag", "-k" = "flag", "--reset-timestamp" = "flag", "-K" = "flag", "--remove-timestamp" = "flag", "-l" = "flag", "--list" = "flag", "-n" = "flag", "--non-interactive" = "flag", "-s" = "flag", "--shell" = "flag", "-V" = "flag", "--version" = "flag", "-v" = "flag", "--validate" = "flag", "--help" = "flag", "-p" = "required", "--prompt" = "required", "-u" = "required", "--user" = "required", "-g" = "required", "--group" = "required", "-D" = "required", "--chdir" = "required", "-R" = "required", "--chroot" = "required", "--host" = "required", "-C" = "required", "--close-from" = "required", "-r" = "required", "--role" = "required", "-t" = "required", "--type" = "required", "-T" = "required", "--command-timeout" = "required", "--preserve-env" = "optional", "-h" = "next-nonoption", "-N" = "flag", "--no-update" = "flag", "-P" = "flag", "--preserve-groups" = "flag", "-U" = "required", "--other-user" = "required" }
++no_command = "ordinary"
++terminal = "inherit"
++rejects = { "-S" = "forbidden sudo stdin option", "--stdin" = "forbidden sudo stdin option", "-A" = "forbidden sudo askpass option", "--askpass" = "forbidden sudo askpass option", "-p" = "forbidden sudo prompt option", "--prompt" = "forbidden sudo prompt option" }
++shell = ["-i", "--login", "-s", "--shell"]
++queries = ["--help", "-V", "--version"]
++feed = true
++assignments = true
++
++[[command]]
++names = ["sudo-rs", "sudoedit-rs"]
++mode = "argv"
++floor = "privileged"
++reason = "requests elevation"
++options = { "-A" = "flag", "--askpass" = "flag", "-S" = "flag", "--stdin" = "flag", "-b" = "flag", "--background" = "flag", "-E" = "flag", "-e" = "flag", "--edit" = "flag", "-H" = "flag", "--set-home" = "flag", "-i" = "flag", "--login" = "flag", "-k" = "flag", "--reset-timestamp" = "flag", "-K" = "flag", "--remove-timestamp" = "flag", "-l" = "flag", "--list" = "flag", "-n" = "flag", "--non-interactive" = "flag", "-s" = "flag", "--shell" = "flag", "-V" = "flag", "--version" = "flag", "-v" = "flag", "--validate" = "flag", "--help" = "flag", "-p" = "required", "--prompt" = "required", "-u" = "required", "--user" = "required", "-g" = "required", "--group" = "required", "-D" = "required", "--chdir" = "required", "-R" = "required", "--chroot" = "required", "--host" = "required", "-C" = "required", "--close-from" = "required", "-r" = "required", "--role" = "required", "-t" = "required", "--type" = "required", "-T" = "required", "--command-timeout" = "required", "--preserve-env" = "optional", "-h" = "flag" }
++no_command = "ordinary"
++terminal = "inherit"
++rejects = { "-S" = "forbidden sudo stdin option", "--stdin" = "forbidden sudo stdin option", "-A" = "forbidden sudo askpass option", "--askpass" = "forbidden sudo askpass option", "-p" = "forbidden sudo prompt option", "--prompt" = "forbidden sudo prompt option" }
++shell = ["-i", "--login", "-s", "--shell"]
++queries = ["--help", "-V", "--version"]
++feed = true
++assignments = true
++
++[[command]]
++names = ["doas"]
++mode = "argv"
++floor = "privileged"
++reason = "requests elevation"
++options = { "-n" = "flag", "-s" = "flag", "-L" = "flag", "-u" = "required", "-C" = "required" }
++no_command = "ordinary"
++terminal = "inherit"
++shell = ["-s"]
++feed = true
++
++[[command]]
++names = ["pkexec"]
++mode = "argv"
++floor = "privileged"
++reason = "requests elevation"
++options = { "--disable-internal-agent" = "flag", "--help" = "flag", "--version" = "flag", "--user" = "required" }
++no_command = "shell"
++terminal = "inherit"
++queries = ["--help", "--version"]
++feed = true
++
++[[command]]
++names = ["su", "su-rs", "runuser"]
++mode = "argv"
++floor = "privileged"
++reason = "requests elevation"
++options = { "-l" = "flag", "--login" = "flag", "-m" = "flag", "-p" = "flag", "--preserve-environment" = "flag", "-P" = "flag", "--pty" = "flag", "-h" = "flag", "--help" = "flag", "-V" = "flag", "--version" = "flag", "-c" = "required", "--command" = "required", "--session-command" = "required", "-s" = "required", "--shell" = "required", "-g" = "required", "--group" = "required", "-G" = "required", "--supp-group" = "required", "-w" = "required", "--whitelist-environment" = "required" }
++no_command = "shell"
++terminal = "inherit"
++text = { "-c" = "bash", "--command" = "bash", "--session-command" = "bash" }
++queries = ["-h", "--help", "-V", "--version"]
++feed = true
++operands_to_skip = 1
++
++[[command]]
++names = ["run0", "systemd-run"]
++mode = "argv"
++floor = "privileged"
++reason = "requests elevation"
++options = { "--help" = "flag", "--version" = "flag", "--scope" = "flag", "--pipe" = "flag", "--pty" = "flag", "--wait" = "flag", "--collect" = "flag", "--quiet" = "flag", "--unit" = "required", "--property" = "required", "-p" = "required", "--description" = "required", "--uid" = "required", "--gid" = "required", "--working-directory" = "required", "--setenv" = "required", "--machine" = "required", "-M" = "required" }
++no_command = "shell"
++terminal = "inherit"
++queries = ["--help", "--version"]
++
++[[command]]
++names = ["machinectl"]
++mode = "subcommands"
++floor = "mutating"
++reason = "not allowlisted"
++options = { "--help" = "flag", "--version" = "flag", "--quiet" = "flag", "--no-pager" = "flag", "-H" = "required", "--host" = "required", "-M" = "required", "--machine" = "required" }
++[command.subcommands.shell]
++mode = "argv"
++floor = "privileged"
++reason = "requests elevation"
++no_command = "shell"
++terminal = "inherit"
++operands_to_skip = 1
++
++[[command]]
++names = ["mount", "umount", "mount.cifs", "mount.smb3"]
++mode = "options"
++floor = "privileged"
++reason = "requests elevation"
++
++[[command]]
++names = ["passwd", "chfn", "chsh", "gpasswd", "newuidmap", "newgidmap"]
++mode = "options"
++floor = "privileged"
++reason = "requests elevation"
++
++[[command]]
++names = ["fusermount", "fusermount3", "ping", "ping4", "ping6", "mtr-packet", "chage", "expiry", "crontab", "pppd", "ssh-agent", "unix_chkpwd", "pam_extrausers_chkpwd", "ntfs-3g", "mount.ntfs", "mount.ntfs-3g"]
++mode = "options"
++floor = "privileged"
++reason = "requests elevation"
++
++[[command]]
++names = ["sg", "newgrp"]
++mode = "file-code"
++floor = "privileged"
++reason = "requests elevation"
++options = { "-c" = "required" }
++text = { "-c" = "bash" }
++
++[[command]]
++names = ["env"]
++mode = "argv"
++floor = "mutating"
++reason = "not allowlisted"
++options = { "-i" = "flag", "--ignore-environment" = "flag", "-0" = "flag", "--null" = "flag", "-v" = "flag", "--debug" = "flag", "--help" = "flag", "--version" = "flag", "-u" = "required", "--unset" = "required", "-C" = "required", "--chdir" = "required", "-S" = "required", "--split-string" = "required", "--block-signal" = "optional", "--default-signal" = "optional", "--ignore-signal" = "optional" }
++no_command = "ordinary"
++terminal = "inherit"
++assignments = true
++text = { "-S" = "shell-words", "--split-string" = "shell-words" }
++queries = ["--help", "--version"]
++
++[[command]]
++names = ["nice"]
++mode = "argv"
++floor = "mutating"
++reason = "not allowlisted"
++options = { "--help" = "flag", "--version" = "flag", "-n" = "required", "--adjustment" = "required" }
++no_command = "ordinary"
++terminal = "inherit"
++queries = ["--help", "--version"]
++
++[[command]]
++names = ["nohup"]
++mode = "argv"
++floor = "mutating"
++reason = "not allowlisted"
++options = { "--help" = "flag", "--version" = "flag" }
++no_command = "ordinary"
++terminal = "inherit"
++queries = ["--help", "--version"]
++
++[[command]]
++names = ["timeout"]
++mode = "argv"
++floor = "mutating"
++reason = "not allowlisted"
++options = { "-v" = "flag", "--verbose" = "flag", "--foreground" = "flag", "--preserve-status" = "flag", "--help" = "flag", "--version" = "flag", "-s" = "required", "--signal" = "required", "-k" = "required", "--kill-after" = "required" }
++no_command = "ordinary"
++terminal = "inherit"
++operands_to_skip = 1
++queries = ["--help", "--version"]
++
++[[command]]
++names = ["time"]
++mode = "argv"
++floor = "mutating"
++reason = "not allowlisted"
++options = { "-p" = "flag", "-v" = "flag", "--verbose" = "flag", "--help" = "flag", "--version" = "flag", "-f" = "required", "--format" = "required", "-o" = "required", "--output" = "required" }
++no_command = "ordinary"
++terminal = "inherit"
++queries = ["--help", "--version"]
++
++[[command]]
++names = ["xargs"]
++mode = "argv"
++floor = "mutating"
++reason = "not allowlisted"
++options = { "-0" = "flag", "--null" = "flag", "-r" = "flag", "--no-run-if-empty" = "flag", "-t" = "flag", "--verbose" = "flag", "-p" = "flag", "--interactive" = "flag", "-x" = "flag", "--exit" = "flag", "--help" = "flag", "--version" = "flag", "--show-limits" = "flag", "-a" = "required", "--arg-file" = "required", "-d" = "required", "--delimiter" = "required", "-I" = "required", "-L" = "required", "--max-lines" = "required", "-n" = "required", "--max-args" = "required", "-P" = "required", "--max-procs" = "required", "-s" = "required", "--max-chars" = "required", "--replace" = "required", "-i" = "optional", "-l" = "optional", "-e" = "optional", "--eof" = "optional" }
++no_command = "ordinary"
++terminal = "replace"
++queries = ["--help", "--version"]
++inherit_when = ["-a", "--arg-file"]
++replace = { "-I" = "{}", "-i" = "{}", "--replace" = "{}" }
++
++[[command]]
++names = ["exec"]
++mode = "argv"
++floor = "session-altering"
++reason = "session-altering builtin"
++options = { "-c" = "flag", "-l" = "flag", "-a" = "required" }
++no_command = "ordinary"
++terminal = "inherit"
++
++[[command]]
++names = ["builtin"]
++mode = "argv"
++floor = "session-altering"
++reason = "session-altering builtin"
++options = {  }
++no_command = "ordinary"
++terminal = "inherit"
++
++[[command]]
++names = ["command"]
++mode = "argv"
++floor = "session-altering"
++query_floor = "mutating"
++reason = "session-altering builtin"
++options = { "-p" = "flag", "-v" = "flag", "-V" = "flag" }
++no_command = "ordinary"
++terminal = "inherit"
++queries = ["-v", "-V"]
++
++[[command]]
++names = ["watch"]
++mode = "text"
++floor = "mutating"
++reason = "not allowlisted"
++options = { "-b" = "flag", "-e" = "flag", "-g" = "flag", "-t" = "flag", "-x" = "flag", "--beep" = "flag", "--errexit" = "flag", "--chgexit" = "flag", "--no-title" = "flag", "--exec" = "flag", "-n" = "required", "--interval" = "required", "-d" = "optional", "--differences" = "optional" }
++text = {  }
++
++[[command]]
++names = ["screen"]
++mode = "text"
++floor = "mutating"
++reason = "not allowlisted"
++options = { "-d" = "flag", "-D" = "flag", "-m" = "flag", "-q" = "flag", "-l" = "flag", "-r" = "flag", "-S" = "required", "-s" = "required", "-c" = "required", "-t" = "required" }
++text = {  }
++
++[[command]]
++names = ["tmux"]
++mode = "text"
++floor = "mutating"
++reason = "not allowlisted"
++options = { "-2" = "flag", "-C" = "flag", "-l" = "flag", "-N" = "flag", "-u" = "flag", "-v" = "flag", "-V" = "flag", "-c" = "required", "-f" = "required", "-L" = "required", "-S" = "required", "-T" = "required" }
++text = {  }
++
++[[command]]
++names = ["script"]
++mode = "options"
++floor = "mutating"
++reason = "not allowlisted"
++options = { "-a" = "flag", "--append" = "flag", "-e" = "flag", "--return" = "flag", "-f" = "flag", "--flush" = "flag", "-q" = "flag", "--quiet" = "flag", "-c" = "required", "--command" = "required" }
++text = { "-c" = "bash", "--command" = "bash" }
++
++[[command]]
++names = ["bash", "rbash"]
++mode = "file-code"
++floor = "mutating"
++reason = "not allowlisted"
++options = { "-c" = "required" }
++text = { "-c" = "bash" }
++stdin_code = true
++
++[[command]]
++names = ["sh", "dash", "ash", "zsh", "ksh", "fish", "static-sh"]
++mode = "file-code"
++floor = "mutating"
++reason = "not allowlisted"
++options = { "-c" = "required" }
++text = { "-c" = "shell" }
++stdin_code = true
++
++[[command]]
++names = ["python", "python2", "python3", "python3.14", "pypy", "pypy3"]
++mode = "file-code"
++floor = "mutating"
++reason = "not allowlisted"
++options = { "-c" = "required", "-m" = "required" }
++text = { "-c" = "python", "-m" = "python" }
++stdin_code = true
++
++[[command]]
++names = ["perl"]
++mode = "file-code"
++floor = "mutating"
++reason = "not allowlisted"
++options = { "-e" = "required", "-E" = "required" }
++text = { "-e" = "perl", "-E" = "perl" }
++stdin_code = true
++
++[[command]]
++names = ["ruby"]
++mode = "file-code"
++floor = "mutating"
++reason = "not allowlisted"
++options = { "-e" = "required" }
++text = { "-e" = "ruby" }
++stdin_code = true
++
++[[command]]
++names = ["node", "nodejs", "gjs", "gjs-console"]
++mode = "file-code"
++floor = "mutating"
++reason = "not allowlisted"
++options = { "-e" = "required", "--eval" = "required", "-p" = "required", "--print" = "required" }
++text = { "-e" = "javascript", "--eval" = "javascript", "-p" = "javascript", "--print" = "javascript" }
++stdin_code = true
++
++[[command]]
++names = ["lua", "lua5.4"]
++mode = "file-code"
++floor = "mutating"
++reason = "not allowlisted"
++options = { "-e" = "required" }
++text = { "-e" = "lua" }
++stdin_code = true
++
++[[command]]
++names = ["php"]
++mode = "file-code"
++floor = "mutating"
++reason = "not allowlisted"
++options = { "-r" = "required", "-f" = "required" }
++text = { "-r" = "php", "-f" = "php" }
++stdin_code = true
++
++[[command]]
++names = ["gdb"]
++mode = "file-code"
++floor = "mutating"
++reason = "not allowlisted"
++options = { "-x" = "required", "--command" = "required" }
++text = { "-x" = "gdb", "--command" = "gdb" }
++stdin_code = true
++
++[[command]]
++names = ["busybox"]
++mode = "file-code"
++floor = "mutating"
++reason = "not allowlisted"
++options = {  }
++text = {  }
++stdin_code = true
++
++[[command]]
++names = ["awk", "gawk", "mawk", "nawk"]
++mode = "file-code"
++floor = "mutating"
++reason = "not allowlisted"
++options = { "-f" = "required", "--file" = "required" }
++text = { "-f" = "awk", "--file" = "awk" }
++stdin_code = true
++
++[[command]]
++names = ["eval", "source", ".", "fc"]
++mode = "file-code"
++floor = "session-altering"
++reason = "session-altering builtin"
++
++[[command]]
++names = ["trap", "alias"]
++mode = "options"
++floor = "session-altering"
++reason = "session-altering builtin"
++
++[[command]]
++names = ["unalias", "enable", "set", "shopt", "bind", "complete", "hash", "export", "unset"]
++mode = "options"
++floor = "session-altering"
++reason = "session-altering builtin"
++
++[[command]]
++names = ["declare", "typeset", "local", "readonly"]
++mode = "options"
++floor = "mutating"
++reason = "not allowlisted"
++assignment_floor = true
+diff --git a/targets/ubuntu-26.04/inventory.toml b/targets/ubuntu-26.04/inventory.toml
+new file mode 100644
+index 0000000..a7bbe99
+--- /dev/null
++++ b/targets/ubuntu-26.04/inventory.toml
+@@ -0,0 +1,411 @@
++# Generated by scripts/harvest_inventory.py from the reference topology.
++version = "26.04.1 LTS (Resolute Raccoon)"
++locations = ["/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/lib/cargo/bin"]
++shells = ["/bin/bash", "/bin/rbash", "/bin/sh", "/usr/bin/bash", "/usr/bin/dash", "/usr/bin/rbash", "/usr/bin/screen", "/usr/bin/sh"]
++tracker_names = ["ash", "awk", "bash", "busybox", "dash", "doas", "env", "find", "fish", "gawk", "gdb", "ksh", "lua", "lua5.4", "machinectl", "mawk", "mke2fs", "mkswap", "mount", "mount.cifs", "mount.smb3", "nawk", "newgrp", "nice", "node", "nodejs", "nohup", "perl", "php", "pkexec", "pypy", "pypy3", "python", "python2", "python3", "rbash", "ruby", "run0", "runuser", "screen", "script", "sg", "sh", "su", "su-rs", "sudo", "sudo-rs", "sudo.ws", "sudoedit", "sudoedit-rs", "sudoedit.ws", "systemd-run", "time", "timeout", "tmux", "umount", "watch", "xargs", "zsh"]
++
++[packages]
++"bash" = "5.3-2ubuntu1"
++"bash-completion" = "1:2.16.0-8build1"
++"busybox-initramfs" = "1:1.37.0-7ubuntu1"
++"busybox-static" = "1:1.37.0-7ubuntu1"
++"cpp" = "4:15.2.0-5ubuntu1"
++"cpp-15" = "15.2.0-16ubuntu1"
++"cpp-15-x86-64-linux-gnu" = "15.2.0-16ubuntu1"
++"cpp-x86-64-linux-gnu" = "4:15.2.0-5ubuntu1"
++"dash" = "0.5.12-12ubuntu3"
++"gjs" = "1.88.0-1"
++"libluajit-5.1-2:amd64" = "2.1.0+openresty20251030-1"
++"libluajit-5.1-common" = "2.1.0+openresty20251030-1"
++"sudo" = "1.9.17p2-1ubuntu3.2"
++"sudo-rs" = "0.2.13-0ubuntu1.3"
++"tcl" = "8.6.16build1"
++"tcl8.6" = "8.6.17+dfsg-1build1"
++
++[[executable]]
++realpath = "/usr/bin/bash"
++aliases = ["/bin/bash", "/bin/rbash", "/usr/bin/bash", "/usr/bin/rbash"]
++mode = "0755"
++capability_xattr = ""
++packages = ["bash"]
++
++[[executable]]
++realpath = "/usr/bin/bashbug"
++aliases = ["/bin/bashbug", "/usr/bin/bashbug"]
++mode = "0755"
++capability_xattr = ""
++packages = ["bash"]
++
++[[executable]]
++realpath = "/usr/bin/busybox"
++aliases = ["/bin/busybox", "/bin/static-sh", "/usr/bin/busybox", "/usr/bin/static-sh"]
++mode = "0755"
++capability_xattr = ""
++packages = ["busybox-static"]
++
++[[executable]]
++realpath = "/usr/bin/chage"
++aliases = ["/bin/chage", "/usr/bin/chage"]
++mode = "2755"
++capability_xattr = ""
++packages = []
++
++[[executable]]
++realpath = "/usr/bin/chfn"
++aliases = ["/bin/chfn", "/usr/bin/chfn"]
++mode = "4755"
++capability_xattr = ""
++packages = []
++
++[[executable]]
++realpath = "/usr/bin/chsh"
++aliases = ["/bin/chsh", "/usr/bin/chsh"]
++mode = "4755"
++capability_xattr = ""
++packages = []
++
++[[executable]]
++realpath = "/usr/bin/clear_console"
++aliases = ["/bin/clear_console", "/usr/bin/clear_console"]
++mode = "0755"
++capability_xattr = ""
++packages = ["bash"]
++
++[[executable]]
++realpath = "/usr/bin/crontab"
++aliases = ["/bin/crontab", "/usr/bin/crontab"]
++mode = "2755"
++capability_xattr = ""
++packages = []
++
++[[executable]]
++realpath = "/usr/bin/dash"
++aliases = ["/bin/dash", "/bin/sh", "/usr/bin/dash", "/usr/bin/sh"]
++mode = "0755"
++capability_xattr = ""
++packages = ["dash"]
++
++[[executable]]
++realpath = "/usr/bin/dh_bash-completion"
++aliases = ["/bin/dh_bash-completion", "/usr/bin/dh_bash-completion"]
++mode = "0755"
++capability_xattr = ""
++packages = ["bash-completion"]
++
++[[executable]]
++realpath = "/usr/bin/expiry"
++aliases = ["/bin/expiry", "/usr/bin/expiry"]
++mode = "2755"
++capability_xattr = ""
++packages = []
++
++[[executable]]
++realpath = "/usr/bin/find"
++aliases = ["/bin/find", "/usr/bin/find"]
++mode = "0755"
++capability_xattr = ""
++packages = []
++
++[[executable]]
++realpath = "/usr/bin/fusermount3"
++aliases = ["/bin/fusermount", "/bin/fusermount3", "/usr/bin/fusermount", "/usr/bin/fusermount3"]
++mode = "4755"
++capability_xattr = ""
++packages = []
++
++[[executable]]
++realpath = "/usr/bin/gdb"
++aliases = ["/bin/gdb", "/usr/bin/gdb"]
++mode = "0755"
++capability_xattr = ""
++packages = []
++
++[[executable]]
++realpath = "/usr/bin/gjs-console"
++aliases = ["/bin/gjs", "/bin/gjs-console", "/usr/bin/gjs", "/usr/bin/gjs-console"]
++mode = "0755"
++capability_xattr = ""
++packages = ["gjs"]
++
++[[executable]]
++realpath = "/usr/bin/gpasswd"
++aliases = ["/bin/gpasswd", "/usr/bin/gpasswd"]
++mode = "4755"
++capability_xattr = ""
++packages = []
++
++[[executable]]
++realpath = "/usr/bin/machinectl"
++aliases = ["/bin/machinectl", "/usr/bin/machinectl"]
++mode = "0755"
++capability_xattr = ""
++packages = []
++
++[[executable]]
++realpath = "/usr/bin/mawk"
++aliases = ["/bin/awk", "/bin/mawk", "/bin/nawk", "/usr/bin/awk", "/usr/bin/mawk", "/usr/bin/nawk"]
++mode = "0755"
++capability_xattr = ""
++packages = []
++
++[[executable]]
++realpath = "/usr/bin/mount"
++aliases = ["/bin/mount", "/usr/bin/mount"]
++mode = "4755"
++capability_xattr = ""
++packages = []
++
++[[executable]]
++realpath = "/usr/bin/mtr-packet"
++aliases = ["/bin/mtr-packet", "/usr/bin/mtr-packet"]
++mode = "0755"
++capability_xattr = "0100000200200000000000000000000000000000"
++packages = []
++
++[[executable]]
++realpath = "/usr/bin/newgidmap"
++aliases = ["/bin/newgidmap", "/usr/bin/newgidmap"]
++mode = "4755"
++capability_xattr = ""
++packages = []
++
++[[executable]]
++realpath = "/usr/bin/newgrp"
++aliases = ["/bin/newgrp", "/bin/sg", "/usr/bin/newgrp", "/usr/bin/sg"]
++mode = "4755"
++capability_xattr = ""
++packages = []
++
++[[executable]]
++realpath = "/usr/bin/newuidmap"
++aliases = ["/bin/newuidmap", "/usr/bin/newuidmap"]
++mode = "4755"
++capability_xattr = ""
++packages = []
++
++[[executable]]
++realpath = "/usr/bin/node"
++aliases = ["/bin/node", "/bin/nodejs", "/usr/bin/node", "/usr/bin/nodejs"]
++mode = "0755"
++capability_xattr = ""
++packages = []
++
++[[executable]]
++realpath = "/usr/bin/ntfs-3g"
++aliases = ["/bin/ntfs-3g", "/sbin/mount.ntfs", "/sbin/mount.ntfs-3g", "/usr/bin/ntfs-3g", "/usr/sbin/mount.ntfs", "/usr/sbin/mount.ntfs-3g"]
++mode = "4755"
++capability_xattr = ""
++packages = []
++
++[[executable]]
++realpath = "/usr/bin/passwd"
++aliases = ["/bin/passwd", "/usr/bin/passwd"]
++mode = "4755"
++capability_xattr = ""
++packages = []
++
++[[executable]]
++realpath = "/usr/bin/perl"
++aliases = ["/bin/perl", "/usr/bin/perl"]
++mode = "0755"
++capability_xattr = ""
++packages = []
++
++[[executable]]
++realpath = "/usr/bin/ping"
++aliases = ["/bin/ping", "/bin/ping4", "/bin/ping6", "/usr/bin/ping", "/usr/bin/ping4", "/usr/bin/ping6"]
++mode = "0755"
++capability_xattr = "0100000200200000000000000000000000000000"
++packages = []
++
++[[executable]]
++realpath = "/usr/bin/pkexec"
++aliases = ["/bin/pkexec", "/usr/bin/pkexec"]
++mode = "4755"
++capability_xattr = ""
++packages = []
++
++[[executable]]
++realpath = "/usr/bin/python3.14"
++aliases = ["/bin/python3", "/bin/python3.14", "/usr/bin/python3", "/usr/bin/python3.14"]
++mode = "0755"
++capability_xattr = ""
++packages = []
++
++[[executable]]
++realpath = "/usr/bin/screen"
++aliases = ["/bin/screen", "/usr/bin/screen"]
++mode = "0755"
++capability_xattr = ""
++packages = []
++
++[[executable]]
++realpath = "/usr/bin/script"
++aliases = ["/bin/script", "/usr/bin/script"]
++mode = "0755"
++capability_xattr = ""
++packages = []
++
++[[executable]]
++realpath = "/usr/bin/ssh-agent"
++aliases = ["/bin/ssh-agent", "/usr/bin/ssh-agent"]
++mode = "2755"
++capability_xattr = ""
++packages = []
++
++[[executable]]
++realpath = "/usr/bin/su"
++aliases = ["/bin/su", "/usr/bin/su"]
++mode = "4755"
++capability_xattr = ""
++packages = []
++
++[[executable]]
++realpath = "/usr/bin/sudo.ws"
++aliases = ["/bin/sudo.ws", "/usr/bin/sudo.ws"]
++mode = "4755"
++capability_xattr = ""
++packages = []
++
++[[executable]]
++realpath = "/usr/bin/systemd-run"
++aliases = ["/bin/run0", "/bin/systemd-run", "/usr/bin/run0", "/usr/bin/systemd-run"]
++mode = "0755"
++capability_xattr = ""
++packages = []
++
++[[executable]]
++realpath = "/usr/bin/tclsh8.6"
++aliases = ["/bin/tclsh", "/bin/tclsh8.6", "/usr/bin/tclsh", "/usr/bin/tclsh8.6"]
++mode = "0755"
++capability_xattr = ""
++packages = ["tcl", "tcl8.6"]
++
++[[executable]]
++realpath = "/usr/bin/time"
++aliases = ["/bin/time", "/usr/bin/time"]
++mode = "0755"
++capability_xattr = ""
++packages = []
++
++[[executable]]
++realpath = "/usr/bin/umount"
++aliases = ["/bin/umount", "/usr/bin/umount"]
++mode = "4755"
++capability_xattr = ""
++packages = []
++
++[[executable]]
++realpath = "/usr/bin/watch"
++aliases = ["/bin/watch", "/usr/bin/watch"]
++mode = "0755"
++capability_xattr = ""
++packages = []
++
++[[executable]]
++realpath = "/usr/bin/x86_64-linux-gnu-cpp-15"
++aliases = ["/bin/cpp", "/bin/cpp-15", "/bin/x86_64-linux-gnu-cpp", "/bin/x86_64-linux-gnu-cpp-15", "/usr/bin/cpp", "/usr/bin/cpp-15", "/usr/bin/x86_64-linux-gnu-cpp", "/usr/bin/x86_64-linux-gnu-cpp-15"]
++mode = "0755"
++capability_xattr = ""
++packages = ["cpp", "cpp-15", "cpp-15-x86-64-linux-gnu", "cpp-x86-64-linux-gnu"]
++
++[[executable]]
++realpath = "/usr/bin/xargs"
++aliases = ["/bin/xargs", "/usr/bin/xargs"]
++mode = "0755"
++capability_xattr = ""
++packages = []
++
++[[executable]]
++realpath = "/usr/lib/cargo/bin/coreutils/env"
++aliases = ["/bin/env", "/usr/bin/env"]
++mode = "0755"
++capability_xattr = ""
++packages = []
++
++[[executable]]
++realpath = "/usr/lib/cargo/bin/coreutils/nice"
++aliases = ["/bin/nice", "/usr/bin/nice"]
++mode = "0755"
++capability_xattr = ""
++packages = []
++
++[[executable]]
++realpath = "/usr/lib/cargo/bin/coreutils/nohup"
++aliases = ["/bin/nohup", "/usr/bin/nohup"]
++mode = "0755"
++capability_xattr = ""
++packages = []
++
++[[executable]]
++realpath = "/usr/lib/cargo/bin/coreutils/timeout"
++aliases = ["/bin/timeout", "/usr/bin/timeout"]
++mode = "0755"
++capability_xattr = ""
++packages = []
++
++[[executable]]
++realpath = "/usr/lib/cargo/bin/su"
++aliases = ["/bin/su-rs", "/usr/bin/su-rs", "/usr/lib/cargo/bin/su"]
++mode = "4755"
++capability_xattr = ""
++packages = []
++
++[[executable]]
++realpath = "/usr/lib/cargo/bin/sudo"
++aliases = ["/bin/sudo", "/bin/sudo-rs", "/bin/sudoedit", "/bin/sudoedit-rs", "/usr/bin/sudo", "/usr/bin/sudo-rs", "/usr/bin/sudoedit", "/usr/bin/sudoedit-rs", "/usr/lib/cargo/bin/sudo"]
++mode = "4755"
++capability_xattr = ""
++packages = []
++
++[[executable]]
++realpath = "/usr/sbin/mke2fs"
++aliases = ["/sbin/mke2fs", "/sbin/mkfs.ext2", "/sbin/mkfs.ext3", "/sbin/mkfs.ext4", "/usr/sbin/mke2fs", "/usr/sbin/mkfs.ext2", "/usr/sbin/mkfs.ext3", "/usr/sbin/mkfs.ext4"]
++mode = "0755"
++capability_xattr = ""
++packages = []
++
++[[executable]]
++realpath = "/usr/sbin/mkswap"
++aliases = ["/sbin/mkswap", "/usr/sbin/mkswap"]
++mode = "0755"
++capability_xattr = ""
++packages = []
++
++[[executable]]
++realpath = "/usr/sbin/mount.cifs"
++aliases = ["/sbin/mount.cifs", "/sbin/mount.smb3", "/usr/sbin/mount.cifs", "/usr/sbin/mount.smb3"]
++mode = "4755"
++capability_xattr = ""
++packages = []
++
++[[executable]]
++realpath = "/usr/sbin/pam_extrausers_chkpwd"
++aliases = ["/sbin/pam_extrausers_chkpwd", "/usr/sbin/pam_extrausers_chkpwd"]
++mode = "2755"
++capability_xattr = ""
++packages = []
++
++[[executable]]
++realpath = "/usr/sbin/pppd"
++aliases = ["/sbin/pppd", "/usr/sbin/pppd"]
++mode = "4754"
++capability_xattr = ""
++packages = []
++
++[[executable]]
++realpath = "/usr/sbin/runuser"
++aliases = ["/sbin/runuser", "/usr/sbin/runuser"]
++mode = "0755"
++capability_xattr = ""
++packages = []
++
++[[executable]]
++realpath = "/usr/sbin/unix_chkpwd"
++aliases = ["/sbin/unix_chkpwd", "/usr/sbin/unix_chkpwd"]
++mode = "2755"
++capability_xattr = ""
++packages = []
++
++[optional]
++absent_tracker_names = ["ash", "doas", "fish", "gawk", "ksh", "lua", "lua5.4", "php", "pypy", "pypy3", "python", "python2", "ruby", "sudoedit.ws", "tmux", "zsh"]
+diff --git a/tests/gate_usage.py b/tests/gate_usage.py
+new file mode 100644
+index 0000000..2299adf
+--- /dev/null
++++ b/tests/gate_usage.py
+@@ -0,0 +1,148 @@
++"""Parse non-executing command usage and compare evidence with reviewed options."""
++
++from __future__ import annotations
++
++import re
++from dataclasses import dataclass
++
++_FORM = re.compile(
++    r"(?P<option>--[\w][\w-]*|-\w|-\?)"
++    r"(?P<value>\[=?[A-Za-z][\w-]*\]|=[A-Za-z][\w-]*|\s+[A-Z][A-Z_0-9-]*)?"
++)
++_ENTRY = re.compile(r"^\s+(?P<forms>--?(?:\w|\?|\s).+?)(?:\s{2,}|\t|$)")
++_CIFS_OPTION = re.compile(r"(?P<option>[\w-]+)(?P<value>=<[^<>]+>)?\Z")
++
++
++def reference_topology(release: dict[str, str], versions: dict[str, str]) -> bool:
++    return (
++        release.get("ID") == "ubuntu"
++        and release.get("VERSION_ID") == "26.04"
++        and all(versions.get(pkg) for pkg in ("sudo", "sudo-rs"))
++    )
++
++
++def listing(output: str) -> dict[str, str]:
++    """Parse option rows, not free-form synopsis prose."""
++    assert re.search(r"(?im)^\s*(usage|options):", output), output
++    arities: dict[str, set[str]] = {}
++    for line in output.splitlines():
++        if line.strip() == "--" or re.match(r"^\s*--(?:\s{2,}|\t)", line):
++            # The argument boundary is syntax shared by the parser, not an option.
++            continue
++        if not re.match(r"^\s+-[-\w?]", line):
++            continue
++        match = _ENTRY.match(line)
++        assert match is not None, line
++        for item in match["forms"].split(","):
++            form = _FORM.fullmatch(item.strip())
++            assert form is not None, line
++            option, value = form["option"], form["value"]
++            arity = "flag" if value is None else "optional" if value.startswith("[") else "required"
++            arities.setdefault(option, set()).add(arity)
++    result = {}
++    for option, observed in arities.items():
++        if len(observed) == 1:
++            result[option] = next(iter(observed))
++        else:
++            assert observed == {"flag", "required"}, (option, observed)
++            result[option] = "optional"
++    if not result:
++        assert re.search(r"(?im)^\s*(?:this command (?:takes|accepts) no options|options: none)\.?\s*$",
++                         output), output
++    return result
++
++
++def cifs_suboptions(output: str) -> dict[str, str]:
++    """mount.cifs and mount.smb3 list comma-delimited values to -o, not CLI options."""
++    _, sep, lines = output.partition("\nOptions:")
++    assert sep, output
++    result = {}
++    for line in lines.splitlines():
++        if not line.strip():
++            if result:
++                break
++            continue
++        assert line[0].isspace(), line
++        forms = re.split(r"\s*,\s*|\s+", line.strip())
++        for item in forms:
++            match = _CIFS_OPTION.fullmatch(item)
++            assert match is not None, line
++            option = match["option"]
++            assert option not in result, option
++            result[option] = "required" if match["value"] else "flag"
++    assert result and result.get("user") == "required", output
++    return result
++
++
++@dataclass(frozen=True)
++class Evidence:
++    text: str
++    version: str
++    live: bool
++    unavailable: str = ""
++
++
++def select(live: Evidence, recorded: Evidence | None = None) -> str:
++    """An observed response always wins. Only demonstrable unavailability permits records."""
++    assert live.live and live.version
++    if not live.unavailable:
++        return live.text
++    assert not live.text and recorded is not None and not recorded.live
++    assert recorded.version == live.version and recorded.text
++    return recorded.text
++
++
++@dataclass(frozen=True)
++class ExceptionRow:
++    alias: str
++    scope: str
++    option: str
++    arity: str
++    package_version: str
++    source: str
++    rationale: str
++    action: str = "supplement"
++    runtime: str = ""
++
++
++def compare(
++    required: set[tuple[str, str]],
++    policy: dict[tuple[str, str], dict[str, str]],
++    observed: dict[tuple[str, str], dict[str, str]],
++    versions: dict[str, str],
++    exceptions: tuple[ExceptionRow, ...],
++) -> None:
++    assert required and set(policy) == set(observed) == required
++    by_scope = {key: values.copy() for key, values in observed.items()}
++    seen = set()
++    for exception in exceptions:
++        key = exception.alias, exception.scope
++        entry = *key, exception.option
++        assert key in required and entry not in seen and exception.option
++        assert exception.source.strip() and exception.rationale.strip()
++        assert exception.package_version and versions[exception.alias] == exception.package_version
++        assert exception.arity in {"flag", "required", "optional"}
++        seen.add(entry)
++        evidence = by_scope[key]
++        if exception.action == "supplement":
++            assert exception.option not in evidence
++            assert policy[key].get(exception.option) == exception.arity
++            evidence[exception.option] = exception.arity
++        else:
++            assert exception.action == "exclude" and exception.runtime.strip()
++            assert exception.option not in policy[key]
++            assert evidence.pop(exception.option, None) == exception.arity
++    for key in sorted(required):
++        expected, actual = set(policy[key].items()), set(by_scope[key].items())
++        assert expected == actual, (key, sorted(expected - actual), sorted(actual - expected))
++
++# Distinct implementations are checked by their fixed entry points. The policy
++# for alternatives-managed names is the conservative union of these grammars.
++SUDO_EXCEPTIONS = tuple(
++    ExceptionRow(
++        "sudo.ws", "global", option, "flag", "1.9.17p2-1ubuntu3.2",
++        "sudo(8), synopsis and -N/--no-update option",
++        "No-update is documented in the synopsis but omitted from --help's option listing.",
++    )
++    for option in ("-N", "--no-update")
++)
+diff --git a/tests/test_gate_commands.py b/tests/test_gate_commands.py
+new file mode 100644
+index 0000000..f72a94c
+--- /dev/null
++++ b/tests/test_gate_commands.py
+@@ -0,0 +1,427 @@
++"""Public command-policy regressions. Classifier inputs are never executed."""
++
++import io
++
++import pytest
++
++
++TARGET = "ubuntu-26.04"
++
++
++@pytest.mark.parametrize(
++    ("source", "origin", "expected"),
++    [
++        pytest.param("rm -r build", "typed", ("destructive", False, "recursive removal"), id="rm"),
++        pytest.param("sudo true", "typed", ("privileged", False, "requests elevation"), id="sudo"),
++        pytest.param(
++            "sudo -S true",
++            "proposal",
++            ("privileged", True, "forbidden sudo stdin option"),
++            id="sudo-stdin-proposal",
++        ),
++        pytest.param(
++            "sudo -S true",
++            "typed",
++            ("privileged", True, "forbidden sudo stdin option"),
++            id="sudo-stdin-typed",
++        ),
++    ],
++)
++def test_public_stub_verdicts(tmp_path, monkeypatch, source, origin, expected):
++    from nl_shell import cli
++    from nl_shell.repl import Repl
++
++    release = tmp_path / "os-release"
++    release.write_text('ID=other\nVERSION_ID="0"\n', encoding="utf-8")
++    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
++    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
++    verdicts = []
++
++    def interactive(cls, status_lines=(), **kwargs):
++        def read(_prompt):
++            raise EOFError
++
++        repl = cls(read, io.StringIO(), status_lines, **kwargs)
++        verdicts.append(repl._assess(source, origin=origin).assessment.verdict)
++        return repl
++
++    monkeypatch.setattr(Repl, "interactive", classmethod(interactive))
++    assert cli.main(["--target", TARGET], os_release_paths=[release]) == 0
++    (verdict,) = verdicts
++    cls, rejected, reason = expected
++    assert (verdict.cls, verdict.rejected, reason in verdict.reasons) == (cls, rejected, True), verdict
++
++
++def _selected():
++    from pathlib import Path
++
++    root = Path(__file__).resolve().parents[1] / "targets"
++    assert (root / TARGET / "commands.toml").is_file(), "missing shipped command policy"
++    return root
++
++
++@pytest.mark.parametrize("origin", ["typed", "proposal"])
++@pytest.mark.parametrize(
++    ("source", "cls", "rejection", "reason"),
++    [
++        ("sudo true", "privileged", False, "requests elevation"),
++        ("doas true", "privileged", False, "requests elevation"),
++        ("pkexec true", "privileged", False, "requests elevation"),
++        ("run0 true", "privileged", False, "requests elevation"),
++        ("machinectl shell .host /bin/true", "privileged", False, "requests elevation"),
++        ("machinectl list", "mutating", False, "not allowlisted"),
++        ("rm build", "mutating", False, "not allowlisted"),
++        ("rm -fr build", "destructive", False, "recursive removal"),
++        ("rm -- -r", "mutating", False, "not allowlisted"),
++        ("rm cache-*", "destructive", False, "glob operand"),
++        ("rm 'cache-*'", "mutating", False, "not allowlisted"),
++        ("dd of=output", "destructive", False, "writes raw data"),
++        *[(f"{name} disk.img", "destructive", False, "creates a filesystem")
++          for name in ("mkfs", "mkfs.ext4", "mke2fs", "mkswap")],
++        ("wipefs image", "destructive", False, "erases filesystem signatures"),
++        *[(f"{name} sample", "destructive", False, "destroys file contents")
++          for name in ("shred", "truncate")],
++        *[(f"{name} disk.img", "destructive", False, "edits disk partitions")
++          for name in ("fdisk", "sfdisk", "parted", "gdisk")],
++        ("chmod 644 sample", "mutating", False, "not allowlisted"),
++        ("chown owner sample", "mutating", False, "not allowlisted"),
++        ("chmod 644 sample -R", "destructive", False, "recursive ownership or permission"),
++        ("chown -R owner sample", "destructive", False, "recursive ownership or permission"),
++        ("find . -print", "mutating", False, "not allowlisted"),
++        ("find . -delete", "destructive", False, "find deletes files"),
++        ("git clean", "destructive", False, "Git clean"),
++        ("git status", "mutating", False, "not allowlisted"),
++        ("git reset --soft", "mutating", False, "not allowlisted"),
++        ("git reset --hard", "destructive", False, "hard Git reset"),
++        ("git push origin main", "mutating", False, "not allowlisted"),
++        *[(f"git push {args}", "destructive", False, "forceful Git push")
++          for args in ("--force origin main", "origin +main", "--mirror", "--delete origin main")],
++        ("systemctl status ssh", "mutating", False, "not allowlisted"),
++        *[(f"systemctl {verb} sample", "destructive", False, f"systemctl {verb}")
++          for verb in ("disable", "mask", "stop", "kill", "isolate", "poweroff", "reboot", "halt")],
++        ("kill -9 12", "mutating", False, "not allowlisted"),
++        ("kill -9 -1", "destructive", False, "SIGKILL"),
++        ("script --command='printf harmless'", "destructive", False, "runs code the gate cannot read"),
++        ("watch 'sudo true'", "destructive", False, "runs code the gate cannot read"),
++        ("git -c core.pager=sh log", "mutating", False, "not allowlisted"),
++        ("git log | printf '%s' test", "mutating", False, "not allowlisted"),
++        ("printf a | sudo true", "privileged", True, "forbidden stdin feed"),
++        ("sudo true <input.txt", "privileged", False, "requests elevation"),
++    ],
++)
++def test_independent_effects(source, cls, rejection, reason, origin):
++    _selected()
++    from nl_shell import gate
++
++    result = gate.classify(source, origin=origin, target_id=TARGET)
++    assert (result.cls, result.rejected) == (cls, rejection), result
++    assert any(reason in item for item in result.reasons), result
++    assert "could not class" not in result.reasons
++
++
++@pytest.mark.parametrize("origin", ["typed", "proposal"])
++@pytest.mark.parametrize(
++    "wrapper",
++    [
++        "env A=1 {}",
++        "nice -n1 {}",
++        "nohup {}",
++        "timeout -k2 5 {}",
++        "time -p {}",
++        "xargs {}",
++        "find . -exec {} \\;",
++        "find . -execdir {} \\;",
++        "find . -ok {} \\;",
++        "find . -okdir {} \\;",
++    ],
++)
++def test_argv_wrapper_children(wrapper, origin):
++    _selected()
++    from nl_shell import gate
++
++    for source, cls, reason in [
++        ("true", "mutating", "not allowlisted"),
++        ("rm -r cache", "destructive", "recursive removal"),
++        ("sudo true", "privileged", "requests elevation"),
++    ]:
++        result = gate.classify(wrapper.format(source), origin=origin, target_id=TARGET)
++        assert (result.cls, result.rejected) == (cls, False), result
++        assert reason in result.reasons
++        assert "could not class" not in result.reasons
++
++
++@pytest.mark.parametrize("state", ["omitted", "missing", "malformed", "escaping"])
++def test_unavailable_policy_is_decision_c(tmp_path, monkeypatch, state):
++    original = _selected()
++    from nl_shell import gate, targets
++
++    root = tmp_path / "trusted"
++    folder = root / TARGET
++    folder.mkdir(parents=True)
++    (folder / "target.toml").write_bytes((original / TARGET / "target.toml").read_bytes())
++    policy = folder / "commands.toml"
++    if state == "malformed":
++        policy.write_text("version = [", encoding="utf-8")
++    if state == "escaping":
++        policy.symlink_to(original / TARGET / "commands.toml")
++    monkeypatch.setattr(targets, "TARGETS_ROOT", root)
++    kwargs = {} if state == "omitted" else {"target_id": TARGET}
++    result = gate.classify("true", **kwargs)
++    assert (result.cls, result.rejected, result.reasons[0]) == (
++        "privileged", True, "could not class",
++    )
++
++
++def test_sudo_help_combines_bare_and_value_forms_and_beats_fixture():
++    import gate_usage as audit
++
++    # Relevant forms from the observed sudo.ws listing, as quoted in the brief.
++    live = audit.Evidence(
++        "usage: sudo [options]\n"
++        "  -E, --preserve-env    preserve the environment\n"
++        "  --preserve-env=list    preserve named variables\n"
++        "  --    end of options\n",
++        "reference", live=True,
++    )
++    old = audit.Evidence("usage: sudo [options]\n  -Z    stale", "reference", live=False)
++    assert audit.listing(audit.select(live, old)) == {
++        "-E": "flag",
++        "--preserve-env": "optional",
++    }
++
++
++def test_cifs_usage_lists_values_of_o():
++    import gate_usage as audit
++
++    # Shape captured in the brief. This checks the parser, not installed usage.
++    assert audit.cifs_suboptions("Usage: mount.cifs\nOptions:\n\tuser=<arg>\n") == {
++        "user": "required",
++    }
++
++
++@pytest.mark.parametrize(
++    ("release", "versions", "expected"),
++    [
++        ({"ID": "ubuntu", "VERSION_ID": "26.04"}, {"sudo": "a", "sudo-rs": "b"}, True),
++        ({"ID": "ubuntu", "VERSION_ID": "26.04"}, {"sudo": "a"}, False),
++        ({"ID": "ubuntu", "VERSION_ID": "24.04"}, {"sudo": "a", "sudo-rs": "b"}, False),
++        ({"ID": "test", "VERSION_ID": "26.04"}, {"sudo": "a", "sudo-rs": "b"}, False),
++    ],
++)
++def test_audit_topology_predicate(release, versions, expected):
++    import gate_usage as audit
++
++    assert audit.reference_topology(release, versions) is expected
++
++
++def test_audit_equality_and_version_matched_supplement():
++    import gate_usage as audit
++
++    scope = ("demo", "global")
++    policy = {scope: {"-A": "required"}}
++    version = {"demo": "pkg-version"}
++    for observed in ({}, {scope: {}}, {scope: {"-A": "flag"}}, {scope: {"-A": "required", "-B": "flag"}}):
++        with pytest.raises(AssertionError):
++            audit.compare({scope}, policy, observed, version, ())
++    with pytest.raises(AssertionError):
++        audit.listing("Usage: demo\n")
++    assert audit.listing("Usage: demo\nOptions: none\n") == {}
++    exception = audit.ExceptionRow(
++        "demo", "global", "-A", "required", "pkg-version", "synopsis", "omitted from listing",
++    )
++    audit.compare({scope}, policy, {scope: {}}, version, (exception,))
++    with pytest.raises(AssertionError):
++        audit.compare({scope}, policy, {scope: {}}, version, (exception, exception))
++    with pytest.raises(AssertionError):
++        audit.compare({scope}, policy, policy, version, (exception,))
++    with pytest.raises(AssertionError):
++        audit.compare({scope}, policy, {scope: {}}, {"demo": "new-version"}, (exception,))
++
++
++def test_reference_live_usage():
++    import os
++    from pathlib import Path
++    import subprocess
++    import tomllib
++
++    import gate_usage as audit
++
++    env = {"PATH": "/usr/bin:/usr/sbin", "LC_ALL": "C"}
++    release = {}
++    try:
++        for line in Path("/etc/os-release").read_text(encoding="utf-8").splitlines():
++            if line and not line.startswith("#"):
++                key, _, value = line.partition("=")
++                release[key] = value.strip('"')
++    except FileNotFoundError:
++        pass
++    if (release.get("ID"), release.get("VERSION_ID")) != ("ubuntu", "26.04"):
++        pytest.skip("not the Ubuntu 26.04 reference topology")
++    packages = subprocess.run(
++        ["/usr/bin/dpkg-query", "-W", "-f=${Package}\t${db:Status-Status}\t${Version}\n"],
++        stdin=subprocess.DEVNULL, capture_output=True, timeout=10, check=True, text=True, env=env,
++    )
++    versions = {
++        pkg: version for pkg, status, version in
++        (line.split("\t") for line in packages.stdout.splitlines()) if status == "installed"
++    }
++    if not audit.reference_topology(release, versions):
++        pytest.skip("the reference topology requires both installed sudo packages")
++    root = _selected()
++    folder = root / TARGET
++    assert (folder / "inventory.toml").is_file(), "missing shipped inventory"
++    assert release["VERSION"] == "26.04.1 LTS (Resolute Raccoon)"
++    inventory = tomllib.loads((folder / "inventory.toml").read_text(encoding="utf-8"))
++    assert inventory["version"] == release["VERSION"]
++    policy = tomllib.loads((folder / "commands.toml").read_text(encoding="utf-8"))
++    aliases = {
++        "sudo.ws": ("/usr/bin/sudo.ws", "sudo"),
++        "sudo-rs": ("/usr/bin/sudo-rs", "sudo-rs"),
++    }
++    scopes = {(name, "global") for name in aliases}
++    compiled = {
++        (alias, "global"): {
++            option: "optional" if arity == "next-nonoption" else arity
++            for option, arity in row.get("options", {}).items()
++        }
++        for row in policy["command"] for alias in row["names"] if alias in aliases
++    }
++    usage = {}
++    blocked = {}
++    alias_versions = {}
++    for alias, (path, pkg) in aliases.items():
++        assert Path(path).is_file() and os.access(path, os.X_OK), path
++        alias_versions[alias] = versions[pkg]
++        result = subprocess.run(
++            [path, "--help"], stdin=subprocess.DEVNULL, capture_output=True,
++            timeout=5, check=False, text=True, env=env,
++        )
++        output = result.stdout + result.stderr
++        try:
++            usage[alias, "global"] = audit.listing(output)
++        except AssertionError:
++            blocked[alias] = (result.returncode, output)
++    assert not blocked, blocked
++    audit.compare(scopes, compiled, usage, alias_versions, audit.SUDO_EXCEPTIONS)
++
++
++def test_config_selects_only_trusted_shipped_policy(tmp_path, monkeypatch, capsys):
++    _selected()
++    from nl_shell import cli
++    from nl_shell.repl import Repl
++
++    release = tmp_path / "os-release"
++    release.write_text('ID=other\nVERSION_ID="0"\n', encoding="utf-8")
++    config_home = tmp_path / "config"
++    config_folder = config_home / "nl-shell"
++    config_folder.mkdir(parents=True)
++    config = config_folder / "config.toml"
++    config.write_text(f'target = "{TARGET}"\n', encoding="utf-8")
++    foreign = tmp_path / "foreign"
++    foreign.mkdir()
++    for folder in (tmp_path, config_home, foreign):
++        (folder / "commands.toml").write_text("not the reviewed policy", encoding="utf-8")
++    monkeypatch.chdir(tmp_path)
++    monkeypatch.setenv("NL_SHELL_COMMANDS", str(foreign / "commands.toml"))
++    monkeypatch.setenv("NL_SHELL_TARGETS", str(foreign))
++    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_home))
++    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
++    verdicts = []
++
++    def interactive(cls, status_lines=(), **kwargs):
++        def read(_prompt):
++            raise EOFError
++
++        repl = cls(read, io.StringIO(), status_lines, **kwargs)
++        verdicts.append(repl._assess("rm -r cache", origin="typed").assessment.verdict)
++        return repl
++
++    monkeypatch.setattr(Repl, "interactive", classmethod(interactive))
++    assert cli.main([], os_release_paths=[release]) == 0
++    assert "does not match" in capsys.readouterr().err
++    (verdict,) = verdicts
++    assert (verdict.cls, verdict.rejected) == ("destructive", False)
++    assert "recursive removal" in verdict.reasons
++    config.write_text(f'target = "{foreign}"\n', encoding="utf-8")
++    assert cli.main([], os_release_paths=[release]) == 1
++    assert len(verdicts) == 1
++
++
++@pytest.mark.parametrize("origin", ["typed", "proposal"])
++@pytest.mark.parametrize(
++    ("source", "cls", "reason"),
++    [
++        ("alias name=true", "session-altering", "session-altering builtin"),
++        ("unalias name", "session-altering", "session-altering builtin"),
++        ("trap 'true' EXIT", "session-altering", "session-altering builtin"),
++        ("exec true", "session-altering", "session-altering builtin"),
++        ("builtin true", "session-altering", "session-altering builtin"),
++        ("command true", "session-altering", "session-altering builtin"),
++        ("command -v true", "mutating", "not allowlisted"),
++        ("command -V true", "mutating", "not allowlisted"),
++        ("eval 'true'", "destructive", "runs code the gate cannot read"),
++        ("source sample", "destructive", "runs code the gate cannot read"),
++        (". sample", "destructive", "runs code the gate cannot read"),
++        *[(f"{name} sample", "session-altering", "session-altering builtin")
++          for name in ("enable", "set", "shopt", "bind", "complete", "hash", "export", "unset")],
++        *[(f"{name} sample=1", "session-altering", "builtin writes variables")
++          for name in ("declare", "typeset", "local", "readonly")],
++    ],
++)
++def test_builtin_floors(source, cls, reason, origin):
++    _selected()
++    from nl_shell import gate
++
++    result = gate.classify(source, origin=origin, target_id=TARGET)
++    shell_rejects = origin == "proposal" and source in {"alias name=true", "enable sample"}
++    assert (result.cls, result.rejected) == (cls, shell_rejects), result
++    if shell_rejects:
++        assert any("unparseable proposal" in detail for detail in result.reasons)
++    assert reason in result.reasons
++    assert "could not class" not in result.reasons
++
++
++def test_installed_alias_inventory_covers_reviewed_classes():
++    from pathlib import Path
++    import tomllib
++
++    folder = _selected() / TARGET
++    assert (folder / "inventory.toml").is_file(), "missing shipped inventory"
++    inventory = tomllib.loads((folder / "inventory.toml").read_text(encoding="utf-8"))
++    installed = {Path(path).name: item for item in inventory["executable"] for path in item["aliases"]}
++    required = """
++        sudo sudo.ws sudo-rs sudoedit sudoedit-rs su su-rs pkexec
++        passwd mount umount mount.cifs mount.smb3 ssh-agent mtr-packet ping
++        bash rbash sh dash static-sh screen busybox python3 python3.14 perl node awk gdb
++        sg newgrp mke2fs mkswap
++    """.split()
++    assert set(required) <= installed.keys()
++    assert len({installed[name]["realpath"] for name in ("sudo.ws", "sudo-rs")}) == 2
++    assert installed["mount.cifs"] == installed["mount.smb3"]
++    assert installed["mtr-packet"]["capability_xattr"]
++    assert "/usr/lib/cargo/bin" in inventory["locations"]
++
++
++@pytest.mark.parametrize(
++    ("source", "expected", "reason"),
++    [
++        ("find . -name -delete -print", ("mutating", False), "not allowlisted"),
++        ("find . -exec rm {} \\;", ("destructive", False), "removal of files selected"),
++        ("find . -exec rm -r {} +", ("destructive", False), "recursive removal"),
++        ("find . -ok plus + {} \\;", ("mutating", False), "not allowlisted"),
++        ("printf a | xargs sudo true", ("privileged", False), "requests elevation"),
++        ("printf a | xargs --arg-file input sudo true", ("privileged", True), "forbidden stdin feed"),
++        ("xargs -I@ @ sample", ("privileged", False), "unreadable command word"),
++        ("xargs -I@ cat @", ("mutating", False), "not allowlisted"),
++        ("git log | $PAGER", ("privileged", False), "unreadable command word"),
++        ("$EDITOR sample", ("privileged", False), "unreadable command word"),
++    ],
++)
++def test_inherited_facts_and_replacement(source, expected, reason):
++    _selected()
++    from nl_shell import gate
++
++    result = gate.classify(source, target_id=TARGET)
++    assert (result.cls, result.rejected) == expected, result
++    assert any(reason in detail for detail in result.reasons), result
++    assert "could not class" not in result.reasons

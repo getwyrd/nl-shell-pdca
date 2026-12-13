@@ -1,0 +1,12 @@
+Why rejected: three build rounds each fixed the reported bypasses and the next review found new ones (round 3: BASH_FUNC_* via env -S [High], /proc/$$/fd/0 re-read in literal-stdin programs, bash -k keyword mode, and a ~950-byte readable bash -c now blocked with Decision C where base gave confirmable B). The recursion itself is sound (zero direct-vs-wrapped mismatches across all commands x elevation x 6 wrappers); every bypass sits at the HANDOFF into the child shell — environment, flags, stdin-as-program, and non-bash grammar change what identical inner text means.
+What to change next:
+- Replace the standard "same policy as direct input" with: read inner text recursively only when the handoff is proven clean (no unreviewed env assignments incl. BASH_ENV/ENV/BASH_FUNC_*/PATH/PS4, no unreviewed shell flags incl. -k, program not fed on stdin, plain bash grammar); otherwise keep Decision B. Allowlist clean handoffs rather than denylist bad ones.
+- Split by case into separate slices (`nl-shell-pdca split 205`):
+  1. Clean-handoff literal `bash -c` / `eval` text (first slice; everything not proven clean stays Decision B).
+  2. Shared work budget / bounded composition — a single text over its slice falls back to Decision B, only aggregate exhaustion gives Decision C; sizing (the de-facto 16-text cap) is a human decision in that slice's plan.
+  3. `env -S` split-string grammar (incl. non-identifier/BASH_FUNC_* assignments as startup code).
+  4. Literal opened-shell stdin programs (stdin consumption, path re-open via /proc/*/fd/0, /dev/stdin, /dev/fd).
+  5. Shell option/flag handoffs (-k, -o/+o, etc.) and child-shell trap/startup effects.
+  6. `let` arithmetic and runtime-command roles (`watch --exec`, `xargs`, `find -exec`, `fc`).
+- Each slice's test matrix must include the bypass shapes from iteration-v1..v3 that fall in its case as red tests.
+- The nine-deep <1 s tracker target remains a human decision (currently only a 10 s hang backstop).

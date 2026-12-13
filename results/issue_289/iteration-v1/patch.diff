@@ -1,0 +1,49 @@
+diff --git a/docs/design/adr/0029-bashwalker-for-the-gates-walk.md b/docs/design/adr/0029-bashwalker-for-the-gates-walk.md
+index 5e5864a..0cb4c5b 100644
+--- a/docs/design/adr/0029-bashwalker-for-the-gates-walk.md
++++ b/docs/design/adr/0029-bashwalker-for-the-gates-walk.md
+@@ -58,7 +58,7 @@ the STOP guard uses and lose the fixes from bashwalker's review.
+   lists them; the loosenings are lines main misread (`3&>f`, where bash takes no
+   descriptor before `&>`, and redirects whose target tree-sitter-bash runs on into the
+   following words). Moving to bashwalker 0.2.0 also changed verdicts, as listed in the
+-  PR for #280.
++  PR for #280. Moving to bashwalker 0.2.1 also changed verdicts, as listed in the PR for #289.
+ - `policy-gate/v1` §1 step 2 names bashwalker as the parser layer.
+ - Reversing this means taking the walker back into nl-shell at a pinned bashwalker
+   version, which the shared history makes straightforward.
+diff --git a/pyproject.toml b/pyproject.toml
+index 5f159ce..f47df8a 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -17,7 +17,7 @@ dependencies = [
+     # The policy gate's parser and walker (spec policy-gate/v1 §1.2, ADR-0029): pinned
+     # exactly, because the gate's rules depend on how they read bash. The tree-sitter pins
+     # MUST equal the ones this bashwalker version requires.
+-    "bashwalker==0.2.0",
++    "bashwalker==0.2.1",
+     "tree-sitter==0.27.0",
+     "tree-sitter-bash==0.25.1",
+ ]
+diff --git a/tests/test_bashwalker_pin.py b/tests/test_bashwalker_pin.py
+index 7d1cb2e..d0062c0 100644
+--- a/tests/test_bashwalker_pin.py
++++ b/tests/test_bashwalker_pin.py
+@@ -31,4 +31,4 @@ def test_bashwalker_and_tree_sitter_pins_match_installed_requirements():
+         assert pin(dependencies, name) == f"=={version(name)}", name
+     for name in grammar_packages:
+         assert pin(dependencies, name) == pin(walker_requirements, name), name
+-    assert pin(dependencies, "bashwalker") == "==0.2.0"
++    assert pin(dependencies, "bashwalker") == "==0.2.1"
+diff --git a/tests/test_policy_gate.py b/tests/test_policy_gate.py
+index 8e6e529..b698d92 100644
+--- a/tests/test_policy_gate.py
++++ b/tests/test_policy_gate.py
+@@ -334,6 +334,8 @@ def test_rule1_untrusted_redirects():
+ 
+ def _tree_counts(command: str) -> tuple[int, set[str]]:
+     parse = shell()
++    # Bash removes unescaped backslash-newlines before parsing. Keep escaped backslashes.
++    command = re.sub(r"(\\\\)|\\\n", r"\1", command)
+     tree = parse.parse_source(command.encode("utf-8", "surrogatepass"))
+     count, kinds, stack = 0, set(), [tree.root_node]
+     while stack:

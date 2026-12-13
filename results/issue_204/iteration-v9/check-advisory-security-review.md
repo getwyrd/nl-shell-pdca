@@ -1,0 +1,33 @@
+# Advisory security review — issue 204 / gate-command-table-engine (iteration 9)
+
+**Attacker-reachable inputs this diff touches:** the model's proposal (threat model input 5), and typed input whose command word or argv comes from session state such as `$x` or `$PAGER` set by a sourced script or `~/.bashrc` (input 4). All of it goes through `nl_shell.gate.classify` → `rules.classify` (`src/nl_shell/gate/__init__.py:199-201`), which uses the new table `targets/ubuntu-26.04/commands.toml` and the engine `src/nl_shell/gate/rules.py`. Rubric: `.oss-scanner/threat_model.md` and its severity scale. AGENTS.md has no reviewer protocol. The scope questions held over from the iteration-8 sign-off (env `SUDO_PROMPT=`, git bisect/submodule, D on unreadable option words, docker/lxd) are not raised again.
+
+## Findings
+
+- NEEDS-HUMAN [impl] — **High** (a privileged or destructive step is classed lower). Location: `targets/ubuntu-26.04/commands.toml:213-221` (the `watch` row). Input: a model proposal. Without `-x`, procps `watch` runs its arguments as text through `sh -c` (`man watch`: "-x, --exec  Pass command to exec(2) instead of sh -c"). The row models every form as argv: the inner tail, with no `runs-text` effect when `-x` is absent. A quoted single word therefore becomes an inner command word with no row, and the opaque path gives `mutating`. This goes past decision B as well as decision A/elevation, because a text effect should be at least `destructive`. Reproduced through the public `classify(..., origin="proposal")` on the patched target:
+  - `watch "sudo -i"` gives `mutating`, `rejected=False`, with only the reason "not allowlisted".
+  - `watch -n1 "sudo -S true"` gives `mutating`, `rejected=False`. The `-S` rejection does not fire. Typed input gives the same result.
+  - `watch "rm -rf ~"` and `watch "ls;sudo -i"` give `mutating`, `rejected=False`.
+
+  By comparison, `tmux` and `screen` (`commands.toml:557-563`, `:548-554`) correctly carry `runs-text`. The spec edit narrows the wrapper bullet from `watch` to `watch -x` (`docs/design/specs/policy-gate/v1.md:143`) without saying what plain `watch` is. Fix: give `watch` a `runs-text` (grammar `sh`) effect when `-x`/`--exec` is absent, which at least makes it decision B. Under elevation this also rejects (`sudo watch "id"`). Add `watch "sudo -i"` and `watch "rm -rf ~"` to the decision-B tests (`tests/test_gate_commands.py`). The current wrapper test `"watch id"` (`:179`) only covers the friendly argv case.
+
+- NEEDS-HUMAN [human] — **Medium** (it breaks a "What must hold" sentence and brief rule D.3; no password leak shown). Location: `src/nl_shell/gate/rules.py:199-202`, with the new gap text at `.oss-scanner/threat_model.md:274-276`. Input: typed input whose command word is unreadable (`$x`, `$PAGER`), where the value comes from session state. Known rows treat walker stdin `unknown` as `possible-feed` (`rules.py:283`). `unreadable()` passes the raw `unknown` to `feed()`, so the §5 pipe and here-doc rejection never fires for a D command word.
+
+  Reproduced with typed input: `echo x | $x tee /x`, `git log | $PAGER` and `cat <<E | $x tee /x⏎x⏎E` each give `privileged` with `rejected=False`. These are exactly the three C4/T3 failures (`gate-logs/C4-verify.log`, `test_feed_erased_by_walker`). The brief (D.3, "for every origin … a pipe, here-doc or here-string feeding it") and the patched spec (`v1.md:154`, "The same §5 pipe … rejections … apply to every origin") both promise the rejection. Instead of meeting it, the patch adds a new Known gap to the threat model (":274-276", "Decision D cannot apply the typed pipe rejection"). That moves the trust boundary by documentation, and the patch's own spec still says the opposite.
+
+  This needs a human for two reasons. First, the walker's `unknown` fact cannot tell `$x -i` alone (brief: typed, not rejected) from `echo | $x` (brief: rejected). Second, closing the gap needs layer-level evidence: whether the line has a pipeline or here-doc, or more than one invocation. Per the brief's scope, `__init__.py` may pass only `origin` and invocation facts. A human must choose one of:
+  - (a) let the gate pass that line-level fact;
+  - (b) accept the gap and fix the spec at `v1.md:154` and the failing test;
+  - (c) reject every typed D word with unknown stdin.
+
+- NEEDS-HUMAN [human] — **Low** (it misstates the gate's guarantee; there is no runtime effect beyond the finding above). Location: `docs/design/specs/policy-gate/v1.md:154-155` contradicts `.oss-scanner/threat_model.md:274-276`. Both are in this diff. Whichever way the item above is decided, the spec and the threat model must say the same thing. Today the spec overclaims a rejection that the code does not make. The threat model asks that it "describe what the code does today" (`threat_model.md:7`).
+
+## Checked, no finding
+
+- **The three iteration-8 sign-off fixes hold.**
+  - The `systemd-run` short options match `systemd-run --help` on this host (`-d` is a flag; there is no `-D`). `systemd-run -t -d bash`, `-d bash`, `-d python3`, `-tdq sh`, `-t -E A=1 bash` and `--pty --same-dir -- bash` are all privileged and rejected.
+  - The `machinectl` options match `machinectl --help`. `-E X=1 shell`, `--setenv X=1 shell`, `--uid 0 shell`, `--max-addresses 1 shell`, `-qE`, `-P x`, `--kill-whom=all`, `-n1`, `--runner nspawn`, and an unknown option (`--bogus`, `-Z`) before the verb are all privileged and rejected (`rules.py:318`). `machinectl $v` is rejected.
+  - The `watch -x` feed is fixed. `printf x | watch -x sudo|doas|sudo.ws tee …` is rejected with the feed reason for both proposal and typed input, including `-n1`, `-d`, `--` and `-cx` (bundled).
+- **Wrappers around `sudo -i` as proposals:** `timeout --foreground`, `timeout -k 1 5`, `nice --adjustment=5`, `env -u/-C/--chdir`, `exec -c`, `command [-p]`, `time -p`, `nohup`, `stdbuf -oL`, `setsid -w`, `flock -n`, `find -execdir/-ok`, `xargs -0 sudo`, `xargs -r -n1 sudo -s`, `busybox su`, `x-terminal-emulator -e`, `flatpak-spawn --host`, `chroot /`, `run0 --user=root bash` and `doas -u root sh` are all privileged and rejected. `flock -c 'sudo -i'`, `env -S 'sudo -i'` and `busybox sh` are destructive and not rejected. That is the recorded #205 text gap, so it is not raised here.
+- **Loader:** it uses the fixed `TARGETS_ROOT / TARGET_ID` path (`src/nl_shell/gate/command_table.py:143`), with no environment or cwd selection. T3's `test_no_os_name_in_package_code` failure (`command_table.py:10`) conflicts with the brief's required constant. It is a conformance issue, not a security one, and is out of this lens.
+<!-- pdca:leaf-complete -->

@@ -1,0 +1,29 @@
+Classify commands from reviewed per-target policy in the gate
+
+Until now the gate's command layer returned "mutating, not allowlisted"
+for every command. `rm -r build` was not marked destructive, `sudo true`
+was not marked as requesting elevation, and `sudo -S true` was not
+rejected, so the confirmation a user sees did not reflect what the
+command would do.
+
+The gate now reads the selected target's reviewed commands.toml and
+classifies each command from it. Recursive removal is destructive, sudo
+and similar tools are privileged, and the forbidden sudo stdin, prompt
+and askpass options are rejected, for typed input as well as proposals.
+Wrappers, interpreters, find, xargs and Git/systemctl subcommands are
+handled by the same rules, and an unknown command behind a wrapper keeps
+any elevation or destructive effect it can be shown to carry. Unreadable
+or invalid policy is "could not class", never a silent downgrade.
+
+classify() takes a keyword-only target_id, which the CLI passes to both
+REPL startup paths and to the standalone confirmation default. Existing
+callers and tests select the shipped ubuntu-26.04 target.
+
+Ubuntu 26.04 gets commands.toml, an inventory of its privileged and
+interpreter executables with a script to regenerate it, and conformance
+vectors. The policy-gate spec (new section 4.1) and the threat model
+describe the command layer and the gaps that remain: executable text
+(#205), protected names and stored code (#206), live-session resolution
+and sensitive paths.
+
+Fixes #204

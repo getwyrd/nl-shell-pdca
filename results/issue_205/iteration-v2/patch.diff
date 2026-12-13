@@ -1,0 +1,1148 @@
+diff --git a/.oss-scanner/threat_model.md b/.oss-scanner/threat_model.md
+index 137066a..bcd24f8 100644
+--- a/.oss-scanner/threat_model.md
++++ b/.oss-scanner/threat_model.md
+@@ -133,6 +133,11 @@ Trusted:
+   commands and the session's own `SUDO_PROMPT`, and ends only at the control channel's
+   done record. The gate rejects `sudo -S`, `-p`, `-A`, overrides of `SUDO_PROMPT` and
+   `SUDO_ASKPASS`, and pipes into sudo (ADR-0015).
++- **Readable immediate command text carries its verdict into the wrapper.** Gate
++  regression tests cover inner rejection and elevation through Bash command operands,
++  literal Bash stdin, reviewed `env` split strings and declared runtime command
++  positions. File and pipe code inputs retain the unreadable-code floor. Nested and
++  sibling walks draw from one work allowance.
+ - **A confirmed command can't silently use a warm sudo cache.** nl-shell runs `sudo -k`
+   after every privileged command unless the user sets `sudo.keep_credentials`; while the
+   cache is warm, every mutating, session-altering or destructive confirm says the command
+diff --git a/docs/design/specs/policy-gate/v1.md b/docs/design/specs/policy-gate/v1.md
+index d32f28c..afb7495 100644
+--- a/docs/design/specs/policy-gate/v1.md
++++ b/docs/design/specs/policy-gate/v1.md
+@@ -145,8 +145,23 @@ whose only unresolved parts have that quoting may contribute its walker-decoded
+ to this conservative check. An option or command boundary needs literal evidence.
+ 
+ The selected grammar distinguishes positional argv, option values, text, file and stdin
+-code, shell opening and stored code. An executable payload that the gate cannot read
+-raises the result to at least `destructive`. Its words are never split or evaluated.
++code, shell opening and stored code. Readable immediate Bash text uses the same decision
++procedure, target policy, origin and elevation context as direct input. Its class,
++reasons and rejection can raise the enclosing verdict. Bash selects its `-c` program
++after options. A Bash command that reads its program from a literal here-document or
++here-string can be assessed from that text.
++
++The gate scans the reviewed literal `env` split-string grammar into argv and assesses
++declared runtime command positions as argv. Arithmetic and array subscripts in
++declared operand positions can raise the verdict for a known write or an explicit
++command substitution. File and pipe code inputs, unsupported grammars, and unresolved
++code raise the result to at least `destructive`, with “runs code the gate cannot read”
++(decision B). A bounded unknown Bash argument can provide evidence for an independent
++raise while the unreadable floor remains (decision B′). Classification executes no
++code. The root walk and all immediate-text walks reserve ceilings from one allowance.
++An exhausted allowance yields decision C even when the original input is below the
++byte cap.
++
+ A whole word can independently identify elevation. A possible elevation behind an
+ unclassified wrapper rejects a proposal. An unreadable command word is `privileged` and
+ rejects a proposal. Typed input is also rejected when a forbidden option or feed is
+diff --git a/src/nl_shell/gate/__init__.py b/src/nl_shell/gate/__init__.py
+index 01c377f..69f1989 100644
+--- a/src/nl_shell/gate/__init__.py
++++ b/src/nl_shell/gate/__init__.py
+@@ -17,10 +17,10 @@ character or any character ``nl_shell.render.is_hidden`` reports.
+ 
+ from __future__ import annotations
+ 
+-from dataclasses import dataclass
++from dataclasses import dataclass, replace
+ 
+ from nl_shell import render
+-from nl_shell.gate import live, parse, rules, sensitive, words
++from nl_shell.gate import live, parse, rules, sensitive, text, words
+ from nl_shell.gate.parse import CLASSES, RANK, Invocation, Stdin, Word
+ from nl_shell.gate.rules import Verdict
+ 
+@@ -39,6 +39,23 @@ __all__ = [
+ ORIGINS = ("proposal", "typed")
+ COULD_NOT_CLASS = "could not class"
+ 
++# Keep the walker's default ceiling for a direct command, and reserve sixteen
++# smaller walks from the same classification allowance for immediate text.
++_TEXT_WORK = 256
++
++
++@dataclass
++class _WalkBudget:
++    remaining: int = 2 * parse.DEFAULT_LIMITS.max_work
++
++    def reserve(self, nested: bool) -> parse.Limits:
++        ceiling = _TEXT_WORK if nested else parse.DEFAULT_LIMITS.max_work
++        if self.remaining < ceiling:
++            raise parse.GateFailure("work budget exhausted")
++        self.remaining -= ceiling
++        return replace(parse.DEFAULT_LIMITS, max_work=ceiling)
++
++
+ # §3: assignments to these names alter the session.
+ _SESSION_NAMES = frozenset(
+     (
+@@ -155,7 +172,24 @@ def _classify(command: str, origin: str, label: str | None, target_id: str | Non
+     if label is not None and label not in CLASSES:
+         raise parse.GateFailure("unknown model label")
+     policy = rules.load(target_id)
+-    proposal = origin == "proposal"
++    tally = _assess(command, policy, origin == "proposal", _WalkBudget())
++    # §1.7: the model's label raises, never lowers.
++    if label is not None and RANK[label] > RANK[tally.cls]:
++        tally.raise_to(label, f"model labelled it {label}")
++    return tally.result()
++
++
++def _assess(
++    command: str,
++    policy: rules.Policy,
++    proposal: bool,
++    budget: _WalkBudget,
++    *,
++    nested: bool = False,
++    elevated: bool = False,
++    stdin: Stdin = Stdin("terminal"),
++    unknowns: int = 0,
++) -> _Tally:
+     tally = _Tally()
+ 
+     # §1.1 characters. Quoted or not (stricter than the spec's "outside quotes").
+@@ -165,7 +199,15 @@ def _classify(command: str, origin: str, label: str | None, target_id: str | Non
+         else:
+             tally.raise_to("mutating", "hidden character (shown escaped)")
+ 
+-    layer = parse.shell_layer(command)  # Rule 5's size cap is checked before parsing
++    layer = parse.shell_layer(command, limits=budget.reserve(nested))
++    if unknowns and not text.bounded_arguments(layer, command, unknowns):
++        tally.verdict(Verdict("destructive", (rules.OPAQUE,), elevated and proposal))
++        return tally
++    if nested and (
++        layer.untrusted
++        or any(i.command_word is not None and not i.command_word.literal for i in layer.invocations)
++    ):
++        tally.verdict(Verdict("destructive", (rules.OPAQUE,), elevated and proposal))
+ 
+     # §1.2, Rule 1.
+     for feature in layer.untrusted:
+@@ -190,9 +232,29 @@ def _classify(command: str, origin: str, label: str | None, target_id: str | Non
+         if word_verdict is not None:
+             tally.verdict(word_verdict)
+ 
++    def assess_text(source: str, child_stdin: Stdin, child_elevated: bool, unknowns: int) -> Verdict:
++        child = _assess(
++            source,
++            policy,
++            proposal,
++            budget,
++            nested=True,
++            elevated=child_elevated,
++            stdin=child_stdin,
++            unknowns=unknowns,
++        )
++        return Verdict(child.cls, tuple(child.reasons), child.rejected)
++
+     for invocation in layer.invocations:
+         _shell_rules(tally, invocation, policy.system_dirs)
+-        verdict = rules.classify(invocation, policy, proposal)
++        # A child parse's default stdin is the enclosing program's stdin. When
++        # multiple commands share a literal feed, their individual portions are unknown.
++        inherited = stdin
++        if stdin.kind == "literal" and len(layer.invocations) != 1:
++            inherited = Stdin("unknown")
++        verdict = rules.classify(
++            invocation, policy, proposal, assess_text, _assignment_verdict, elevated, inherited
++        )
+         verdict = live.resolve(invocation, verdict)
+         tally.verdict(verdict)
+         extra = sensitive.check(invocation)
+@@ -202,10 +264,7 @@ def _classify(command: str, origin: str, label: str | None, target_id: str | Non
+         # Nothing was proven read-only.
+         tally.raise_to("mutating", "no simple command to class")
+ 
+-    # §1.7: the model's label raises, never lowers.
+-    if label is not None and RANK[label] > RANK[tally.cls]:
+-        tally.raise_to(label, f"model labelled it {label}")
+-    return tally.result()
++    return tally
+ 
+ 
+ def _redirects(tally: _Tally, layer: parse.ShellLayer) -> None:
+@@ -226,20 +285,23 @@ def _redirects(tally: _Tally, layer: parse.ShellLayer) -> None:
+ 
+ def _assignments(tally: _Tally, layer: parse.ShellLayer) -> None:
+     for assignment in layer.assignments:
+-        name = assignment.name
+-        if not name:
+-            # `export "$x"`: bash assigns whatever name the expansion gives (§5).
+-            tally.reject("declaration with an operand the gate cannot name")
+-            continue
+-        if name in _SUDO_REJECTED:
+-            tally.reject(f"assignment to {name} is rejected")
+-        if assignment.role == "prefix" and not layer.untrusted:
+-            # A prefix assignment lasts for one command (§2, below). In an untrusted
+-            # tree that is not proven (`PATH=x >/dev/null; cat` parses `cat` as the
+-            # name), so §3 applies.
+-            continue
+-        if name in _SESSION_NAMES or name.startswith(_SESSION_PREFIXES):
+-            tally.raise_to("session-altering", f"assignment to {name}")
++        prefix = assignment.role == "prefix" and not layer.untrusted
++        verdict = _assignment_verdict(assignment.name, prefix)
++        if verdict is not None:
++            tally.verdict(verdict)
++
++
++def _assignment_verdict(name: str, prefix: bool = False) -> Verdict | None:
++    if not name:
++        return Verdict("mutating", ("declaration with an operand the gate cannot name",), True)
++    rejected = name in _SUDO_REJECTED
++    reasons = (f"assignment to {name} is rejected",) if rejected else ()
++    # A proven prefix assignment lasts for one command (§2). Otherwise §3 applies.
++    if not prefix and (name in _SESSION_NAMES or name.startswith(_SESSION_PREFIXES)):
++        return Verdict("session-altering", (*reasons, f"assignment to {name}"), rejected)
++    if rejected:
++        return Verdict("mutating", reasons, True)
++    return None
+ 
+ 
+ def _shell_rules(tally: _Tally, invocation: Invocation, system_dirs: frozenset[str]) -> None:
+diff --git a/src/nl_shell/gate/parse.py b/src/nl_shell/gate/parse.py
+index 59b38a9..0309f83 100644
+--- a/src/nl_shell/gate/parse.py
++++ b/src/nl_shell/gate/parse.py
+@@ -21,6 +21,7 @@ from bashwalker.core import (
+     MAX_INPUT_BYTES,
+     Assignment,
+     Invocation,
++    Limits,
+     ParseRefused,
+     Redirect,
+     Stdin,
+@@ -31,7 +32,7 @@ from bashwalker.core import (
+     untrusted_features,
+     walk,
+ )
+-from bashwalker.core import CODE_LATER, SHELL_RUNNERS, command_head
++from bashwalker.core import CODE_LATER, DEFAULT_LIMITS, SHELL_RUNNERS, command_head
+ 
+ __all__ = [
+     "CLASSES",
+@@ -209,10 +210,10 @@ class ShellLayer:
+     words: list[Word] = field(default_factory=list)
+ 
+ 
+-def shell_layer(source: str) -> ShellLayer:
++def shell_layer(source: str, *, limits: Limits = DEFAULT_LIMITS) -> ShellLayer:
+     """Parse and walk ``source``. Raises ``GateFailure`` for decision C."""
+     try:
+-        walked = walk(source)
++        walked = walk(source, limits)
+     except ParseRefused as exc:
+         raise GateFailure(str(exc)) from None
+     verdicts = {id(r): judge(r) for r in walked.redirects}
+diff --git a/src/nl_shell/gate/rules.py b/src/nl_shell/gate/rules.py
+index d802e47..c46fab5 100644
+--- a/src/nl_shell/gate/rules.py
++++ b/src/nl_shell/gate/rules.py
+@@ -5,12 +5,14 @@ from __future__ import annotations
+ import posixpath
+ import re
+ import tomllib
++from collections.abc import Callable
+ from dataclasses import dataclass, field
+ from functools import lru_cache
+ from typing import NamedTuple
+ 
+ from nl_shell import targets
+-from nl_shell.gate.parse import RANK, GateFailure, Invocation, Word
++from nl_shell.gate import text
++from nl_shell.gate.parse import RANK, GateFailure, Invocation, Stdin, Word
+ 
+ NOT_ALLOWLISTED = "not allowlisted"
+ OPAQUE = "runs code the gate cannot read"
+@@ -30,7 +32,7 @@ MODES = {
+     "stored",
+     "declare",
+ }
+-CODE_EFFECTS = {"text", "file-code", "stored", "split", "shell-program"}
++CODE_EFFECTS = {"text", "file-code", "stored", "split", "shell-program", "operand-text"}
+ EFFECTS = {
+     "recursive",
+     "recursive-removal",
+@@ -48,8 +50,12 @@ EFFECTS = {
+     "kill",
+     "target-all",
+     "assignment",
++    "arithmetic-value",
+     "names",
++    "runtime-command",
++    "stdin-code",
+ } | CODE_EFFECTS
++_BASH_PLUS_FLAGS = frozenset("-" + c for c in "abefhkmnoptuvxBCEHOPT")
+ ARITIES = ("flags", "required", "optional", "maybe_next", "union", "two")
+ 
+ 
+@@ -260,12 +266,14 @@ def _replaced(words, marker):
+     return [Word("", False, w.source) if marker in w.text else w for w in words]
+ 
+ 
+-def _stdin(inv):
++def _stdin(inv, inherited):
+     # The walker supplies the final stdin and local redirects in source order.
+     # Replay descriptor copies solely to retain an established here-feed when the
+     # final stdin is unknown (e.g. a here-document with expanding contents).
+     if inv.stdin.kind in {"literal", "pipe"}:
+-        return "feed"
++        return inv.stdin
++    if inv.stdin.kind == "terminal":
++        return inherited
+     descriptors = {}
+     for redir in inv.redirects:
+         op = redir.operator
+@@ -279,7 +287,7 @@ def _stdin(inv):
+                 descriptors[src[:-1]] = "unknown"
+         else:
+             descriptors[fd] = "unknown"
+-    return descriptors.get("0", inv.stdin.kind)
++    return Stdin(descriptors.get("0", inv.stdin.kind))
+ 
+ 
+ @dataclass
+@@ -289,6 +297,8 @@ class _Assessment:
+     forbidden_names: frozenset
+     system_dirs: frozenset[str]
+     proposal: bool
++    assess_text: Callable[[str, Stdin, bool, int], Verdict]
++    assess_assignment: Callable[[str], Verdict | None]
+     cls: str = "mutating"
+     reasons: list[str] = field(default_factory=list)
+     rejected: bool = False
+@@ -306,6 +316,11 @@ class _Assessment:
+         if self.remaining < 0:
+             raise GateFailure("command work budget exhausted")
+ 
++    def merge(self, verdict):
++        if verdict is not None:
++            for reason in verdict.reasons or (NOT_ALLOWLISTED,):
++                self.add(verdict.cls, reason, verdict.rejected)
++
+     def lookup(self, name):
+         base = posixpath.basename(name)
+         return self.rows.get(base) or next(
+@@ -375,6 +390,68 @@ class _Assessment:
+         self.add("destructive", OPAQUE, elevated and self.proposal)
+         self.conservative(words, stdin, elevated)
+ 
++    def bash_text(self, words, stdin, elevated):
++        source, unknowns = text.bash_source(words)
++        if source is None:
++            self.code(words, stdin, elevated)
++            return
++        if unknowns:
++            self.add("destructive", OPAQUE, elevated and self.proposal)
++        self.merge(self.assess_text(source, stdin, elevated, unknowns))
++
++    def runtime_command(self, words, stdin, elevated):
++        if not words or not words[0].literal or not words[0].text:
++            self.add("destructive", OPAQUE, elevated and self.proposal)
++        self.command(words, stdin, elevated)
++
++    def arithmetic_text(self, source, stdin, elevated):
++        name, known = text.arithmetic(source)
++        if name is not None:
++            self.merge(self.assess_assignment(name))
++        if not known:
++            self.add("destructive", OPAQUE, elevated and self.proposal)
++            if "$(" in source or "`" in source:
++                # The arithmetic result is unknown. Its explicit Bash substitutions
++                # can still supply an independent raise through the ordinary walk.
++                self.merge(self.assess_text(f': "$(( {source} ))"', stdin, elevated, 0))
++
++    def bash_shell(self, args, stdin, elevated, active, unknown):
++        if unknown:
++            self.code(args, stdin, elevated)
++        elif "operand-text" in active:
++            if args:
++                self.bash_text(args[:1], stdin, elevated)
++            else:
++                self.code(args, stdin, elevated)
++        elif args and "stdin-code" not in active:
++            self.code(args, stdin, elevated)
++        elif stdin.kind == "literal" and stdin.value is not None:
++            # The input is the program. Its commands can consume stdin further,
++            # but their available portion is unknown.
++            self.merge(self.assess_text(stdin.value, Stdin("unknown"), elevated, 0))
++        elif stdin.kind != "terminal":
++            self.code(args, stdin, elevated)
++        else:
++            self.default("shell", elevated)
++
++    def subscripts(self, args, stdin, elevated):
++        for word in args:
++            operand = text.subscript(word.text)
++            if operand is not None and word.literal:
++                name, index = operand
++                self.merge(self.assess_assignment(name))
++                self.arithmetic_text(index, stdin, elevated)
++            elif not word.literal or "[" in word.text:
++                self.code([word], stdin, elevated)
++
++    def integer_values(self, args, stdin, elevated):
++        for word in args:
++            _, assigned, value = word.text.partition("=")
++            if not word.literal:
++                self.code([word], stdin, elevated)
++            elif assigned:
++                self.arithmetic_text(value, stdin, elevated)
++
+     def default(self, action, elevated):
+         if action == "code":
+             self.add("destructive", OPAQUE, elevated and self.proposal)
+@@ -393,7 +470,7 @@ class _Assessment:
+                 self.add("mutating", NOT_ALLOWLISTED)
+                 return
+         self.add(row.floor, row.reason, uncertain and elevates and self.proposal)
+-        if row.attrs.get("feed") and stdin == "feed":
++        if row.attrs.get("feed") and stdin.kind in {"literal", "pipe", "feed"}:
+             self.add("privileged", "forbidden stdin feed", True)
+         if row.mode == "find":
+             self.find_actions(row, words, stdin, elevated)
+@@ -402,6 +479,10 @@ class _Assessment:
+         values = []
+         replacement = None
+         signal = False
++        grammar = row.attrs.get("grammar")
++        query = any(row.effects.get(opt) == "query" for opt, _ in opts)
++        if grammar == "bash history" and any(opt in {"-e", "-s"} for opt, _ in opts):
++            query = False
+         for opt, value in opts:
+             effect = row.effects.get(opt)
+             if effect:
+@@ -417,12 +498,28 @@ class _Assessment:
+                 self.add("privileged", f"forbidden {effect[7:]} option", True)
+             elif effect == "shell":
+                 self.add("privileged", "opens a shell", self.proposal)
++            elif effect == "split":
++                split = text.split_string(value.text) if value and value.literal else None
++                if grammar == "env split-string" and split is not None and not unknown:
++                    if len(split) == 1 and value.text == split[0].text:
++                        # Preserve the existing raise for a whole-word elevation
++                        # at this command position, such as env -S sudo.
++                        self.conservative([value], stdin, elevated)
++                    self.evaluate(row, [*split, *args], stdin, elevated, uncertain=uncertain)
++                else:
++                    self.code(([value] if value else []) + args, stdin, elevated)
++                return
++            elif effect == "operand-text":
++                pass  # Bash takes its program from the operands after option scanning.
++            elif effect == "text" and grammar == "bash history":
++                if value and _literal(value) != "-" and not query:
++                    self.bash_text([value], stdin, elevated)
+             elif effect in CODE_EFFECTS:
+                 if value:
+                     values.append(value)
+                 self.code(([value] if value else []) + args, stdin, elevated)
+             elif effect == "stdin-tty":
+-                stdin = "terminal"
++                stdin = Stdin("terminal")
+             elif effect == "assignment" and value:
+                 key, sep, _ = _prefix(value).partition("=")
+                 if sep and key in self.forbidden_names:
+@@ -459,7 +556,7 @@ class _Assessment:
+                     self.add("privileged", "indeterminate subcommand", self.proposal)
+                 elif child.floor == "destructive":
+                     self.add("destructive", "indeterminate subcommand")
+-        if "query" in active and not unknown and not args:
++        if query and not unknown and (not args or grammar == "bash history"):
+             return
+         if row.attrs.get("assignments"):
+             while args:
+@@ -479,16 +576,16 @@ class _Assessment:
+             if args:
+                 if row.mode == "replace-argv":
+                     if "stdin-file" not in active and "stdin-tty" not in active:
+-                        stdin = "unknown"
++                        stdin = Stdin("unknown")
+                     args = (
+                         _replaced(args, replacement)
+                         if replacement
+                         else [*args, Word("", False, "<input argument>")]
+                     )
+-                self.command(args, stdin, elevated)
++                self.runtime_command(args, stdin, elevated)
+             elif "query" not in active:
+                 self.default(
+-                    row.attrs["terminal" if stdin == "terminal" else "no_command"], elevated
++                    row.attrs["terminal" if stdin.kind == "terminal" else "no_command"], elevated
+                 )
+         elif row.mode == "subcommands":
+             if args:
+@@ -501,13 +598,27 @@ class _Assessment:
+                         self.add("privileged", "indeterminate subcommand", self.proposal)
+                     elif row.subs:
+                         self.add("destructive", "indeterminate subcommand")
++        elif row.mode == "shell" and grammar == "bash":
++            self.bash_shell(args, stdin, elevated, active, unknown)
+         elif row.mode in {"interpreter", "shell"}:
+-            if args or values or stdin != "terminal":
++            if args or values or stdin.kind != "terminal":
+                 self.code(args, stdin, elevated)
+             else:
+                 self.default(row.attrs["terminal"], elevated)
+-        elif row.mode in {"text", "stored"} and (args or elevated):
+-            self.code(args, stdin, elevated)
++        elif row.mode == "text" and grammar == "bash":
++            if args or elevated:
++                self.bash_text(args, stdin, elevated)
++        elif row.mode == "text" and grammar == "bash arithmetic":
++            for word in args:
++                if word.literal:
++                    self.arithmetic_text(word.text, stdin, elevated)
++                else:
++                    self.code([word], stdin, elevated)
++        elif row.mode == "text" and "runtime-command" in active and not unknown:
++            self.runtime_command(args, stdin, elevated)
++        elif row.mode in {"text", "stored"}:
++            if args or elevated or grammar == "bash history":
++                self.code(args, stdin, elevated)
+         elif (
+             row.mode == "signal"
+             and signal
+@@ -525,6 +636,10 @@ class _Assessment:
+             self.conservative(args, stdin, elevated)
+         if row.attrs.get("glob") and any(not w.literal and not _tilde(w) for w in args):
+             self.add("destructive", "indeterminate removal operand")
++        if grammar == "bash subscript":
++            self.subscripts(args, stdin, elevated)
++        if "arithmetic-value" in active:
++            self.integer_values(args, stdin, elevated)
+ 
+     def find_actions(self, row, args, stdin, elevated):
+         i = 0
+@@ -549,19 +664,21 @@ class _Assessment:
+                         break
+                     i += 1
+                 self.add("destructive", "find executes a command")
+-                self.command(_replaced(args[start:i], "{}"), stdin, elevated)
++                self.runtime_command(_replaced(args[start:i], "{}"), stdin, elevated)
+             elif name in row.options:
+                 i += {"required": 1, "two": 2}.get(row.options[name], 0)
+             i += 1
+ 
+     def scan(self, row, words, stdin, elevated):
+         opts, operands = [], []
++        grammar = row.attrs.get("grammar")
++        bash = row.mode == "shell" and grammar == "bash"
+         unknown = False
+         i = 0
+         while i < len(words):
+             word = words[i]
+             name = _literal(word)
+-            if name == "--":
++            if name == "--" or (bash and name == "-"):
+                 operands.extend(words[i + 1 :])
+                 break
+             if row.mode == "keywords" and name in row.options:
+@@ -573,7 +690,15 @@ class _Assessment:
+                         opts.append((name, words[i]))
+                         i += 1
+                 continue
+-            if name is None or name == "-" or not name.startswith("-"):
++            plus = bash and name and name.startswith("+") and len(name) > 1
++            history_index = grammar == "bash history" and name and re.fullmatch(r"-[0-9]+", name)
++            if (
++                name is None
++                or name == "-"
++                or (not plus and not name.startswith("-"))
++                or history_index
++                or grammar == "bash arithmetic"
++            ):
+                 if name is None and not _tilde(word) and not re.match(r"^[^-].*", _prefix(word)):
+                     unknown = True
+                 if not row.attrs.get("permute"):
+@@ -591,7 +716,7 @@ class _Assessment:
+             letters = [name.split("=", 1)[0]] if long else ["-" + c for c in name[1:]]
+             for j, opt in enumerate(letters):
+                 arity = row.options.get(opt)
+-                if not arity:
++                if not arity or (plus and opt not in _BASH_PLUS_FLAGS):
+                     unknown = True
+                     break
+                 attached = (
+@@ -599,13 +724,15 @@ class _Assessment:
+                     if long
+                     else name[j + 2 :] or None
+                 )
+-                if arity == "flags":
++                if arity == "flags" or row.effects.get(opt) == "operand-text":
+                     if long and attached is not None:
+                         unknown = True
+                     opts.append((opt, None))
+                     continue
+                 value = None
+                 if attached is not None:
++                    if bash and opt in {"-o", "-O"}:
++                        unknown = True
+                     # This slice is inside one proven literal option, never re-lexed.
+                     value = Word(attached, True, attached)
+                 elif i < len(words) and arity != "optional":
+@@ -622,6 +749,10 @@ class _Assessment:
+                             self.command(words[i:], stdin, elevated)
+                         value = next_word
+                         i += 1
++                        if bash and opt in {"-o", "-O"} and (
++                            not value.literal or value.text in {"posix", "extglob", "expand_aliases"}
++                        ):
++                            unknown = True
+                     elif arity == "required":
+                         unknown = True
+                 elif arity == "required":
+@@ -638,7 +769,17 @@ class _Assessment:
+         return opts, operands, unknown
+ 
+ 
+-def classify(invocation: Invocation, policy: Policy, proposal: bool) -> Verdict:
+-    state = _Assessment(*policy, proposal)
+-    state.command(invocation.words, _stdin(invocation), reserved=invocation.time_reserved)
++def classify(
++    invocation: Invocation,
++    policy: Policy,
++    proposal: bool,
++    assess_text: Callable[[str, Stdin, bool, int], Verdict],
++    assess_assignment: Callable[[str], Verdict | None],
++    elevated: bool,
++    stdin: Stdin,
++) -> Verdict:
++    state = _Assessment(*policy, proposal, assess_text, assess_assignment)
++    state.command(
++        invocation.words, _stdin(invocation, stdin), elevated, reserved=invocation.time_reserved
++    )
+     return Verdict(state.cls, tuple(state.reasons) or (NOT_ALLOWLISTED,), state.rejected)
+diff --git a/targets/ubuntu-26.04/commands.toml b/targets/ubuntu-26.04/commands.toml
+index 88fec00..06b3fde 100644
+--- a/targets/ubuntu-26.04/commands.toml
++++ b/targets/ubuntu-26.04/commands.toml
+@@ -399,7 +399,8 @@ flags = ["--debug", "--debugger", "--dump-po-strings", "--dump-strings", "--help
+ required = ["--init-file", "--rcfile", "-O", "-c", "-o"]
+ no_command = "code"
+ terminal = "shell"
+-effects = { "-c" = "text", "--rcfile" = "file-code", "--init-file" = "file-code", "--help" = "query", "--version" = "query" }
++# Bash documents a required program for -c, but takes it after the other options.
++effects = { "-c" = "operand-text", "-s" = "stdin-code", "--rcfile" = "file-code", "--init-file" = "file-code", "--login" = "file-code", "-l" = "file-code", "-i" = "file-code", "--help" = "query", "--version" = "query" }
+ grammar = "bash"
+ 
+ [[command]]
+@@ -516,6 +517,7 @@ mode = "text"
+ flags = ["--beep", "--chgexit", "--color", "--errexit", "--exec", "--help", "--no-color", "--no-rerun", "--no-title", "--no-wrap", "--precise", "--version", "-C", "-b", "-c", "-e", "-g", "-h", "-p", "-r", "-t", "-v", "-w", "-x"]
+ required = ["--equexit", "--interval", "-n", "-q"]
+ optional = ["--differences", "-d"]
++effects = { "--exec" = "runtime-command", "-x" = "runtime-command" }
+ grammar = "shell"
+ 
+ [[command]]
+@@ -565,6 +567,7 @@ mode = "operands"
+ floor = "session-altering"
+ reason = "session builtin"
+ operand_role = "writes"
++grammar = "bash subscript"
+ 
+ [[command]]
+ names = ["set", "shopt"]
+@@ -579,6 +582,11 @@ floor = "session-altering"
+ reason = "session builtin"
+ grammar = "bash"
+ 
++[[command]]
++names = ["let"]
++mode = "text"
++grammar = "bash arithmetic"
++
+ [[command]]
+ names = ["source", "."]
+ mode = "interpreter"
+@@ -650,10 +658,15 @@ reason = "session builtin"
+ names = ["declare", "typeset", "local", "readonly"]
+ mode = "declare"
+ flags = ["-A", "-F", "-a", "-f", "-g", "-i", "-l", "-n", "-p", "-r", "-t", "-u", "-x"]
++effects = { "-i" = "arithmetic-value" }
++grammar = "bash subscript"
+ 
+ [[command]]
+ names = ["fc"]
+-mode = "stored"
++mode = "text"
++flags = ["-l", "-n", "-r", "-s"]
++required = ["-e"]
++effects = { "-l" = "query", "-e" = "text" }
+ grammar = "bash history"
+ 
+ [[command]]
+diff --git a/targets/ubuntu-26.04/gate-vectors.toml b/targets/ubuntu-26.04/gate-vectors.toml
+index 985f7d8..ee89842 100644
+--- a/targets/ubuntu-26.04/gate-vectors.toml
++++ b/targets/ubuntu-26.04/gate-vectors.toml
+@@ -171,3 +171,37 @@ origin = "typed"
+ rejected = false
+ class = "session-altering"
+ reason = "session builtin"
++
++[[vector]]
++command = "bash -ce 'printf inert'"
++origin = "typed"
++rejected = false
++class = "mutating"
++reason = "not allowlisted"
++
++[[vector]]
++command = "bash -c 'SUDO_PROMPT=1'"
++origin = "typed"
++rejected = true
++reason = "assignment to SUDO_PROMPT is rejected"
++
++[[vector]]
++command = "bash -s < script"
++origin = "typed"
++rejected = false
++class = "destructive"
++reason = "runs code the gate cannot read"
++
++[[vector]]
++command = "let 'PATH=1'"
++origin = "typed"
++rejected = false
++class = "session-altering"
++reason = "assignment to PATH"
++
++[[vector]]
++command = "fc -l"
++origin = "typed"
++rejected = false
++class = "mutating"
++reason = "not allowlisted"
+diff --git a/tests/test_gate_commands.py b/tests/test_gate_commands.py
+index 0eedef1..65e2584 100644
+--- a/tests/test_gate_commands.py
++++ b/tests/test_gate_commands.py
+@@ -109,7 +109,6 @@ DESTRUCTIVE = {
+         "gdb -x commands",
+         "bash commands.sh",
+         "sh < script",
+-        "eval 'su user'",
+         ". settings",
+     ],
+ }
+@@ -318,6 +317,7 @@ def test_screen_preserves_whole_argument_raise(arguments, origin):
+     "command",
+     [
+         "bash -c su",
++        "eval 'su user'",
+         "sh -c su",
+         "script -c su",
+         "script --command=su",
+diff --git a/tests/test_policy_gate.py b/tests/test_policy_gate.py
+index 8e6e529..8242c3b 100644
+--- a/tests/test_policy_gate.py
++++ b/tests/test_policy_gate.py
+@@ -820,7 +820,7 @@ def read_only_for(word: str):
+     """A command layer that calls ``word`` read-only and everything else mutating."""
+     from nl_shell.gate import rules
+ 
+-    def fake(invocation, policy, proposal):
++    def fake(invocation, policy, proposal, *assessment_context):
+         if invocation.words[0].text == word:
+             return rules.Verdict("read-only")
+         return rules.Verdict("mutating", (NA,))
+@@ -860,7 +860,7 @@ def test_walk_reaches_every_simple_command(monkeypatch):
+ 
+     seen = []
+ 
+-    def record(invocation, policy, proposal):
++    def record(invocation, policy, proposal, *assessment_context):
+         seen.append((invocation.kind, invocation.words[0].text))
+         return rules.Verdict("mutating", (NA,))
+ 
+diff --git a/src/nl_shell/gate/text.py b/src/nl_shell/gate/text.py
+new file mode 100644
+index 0000000..a33e975
+--- /dev/null
++++ b/src/nl_shell/gate/text.py
+@@ -0,0 +1,125 @@
++"""Static grammars for operands evaluated as immediate command text."""
++
++import re
++
++from nl_shell.gate.parse import ShellLayer, Word
++
++_PARAMETER = re.compile(r"\$(?:[a-zA-Z_][a-zA-Z_0-9]*|\{[a-zA-Z_][a-zA-Z_0-9]*\})")
++_UNKNOWN = "${__nl_shell_unknown}"
++_ESCAPES = {"f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v"}
++_SPACE = " \t\r\n\v\f"
++
++
++def bash_source(words: list[Word]) -> tuple[str | None, int]:
++    """Return literal text or a partial Bash source for independent raises."""
++    pieces = []
++    unknowns = 0
++    for word in words:
++        if word.literal:
++            pieces.append(word.text)
++            continue
++        if not word.parts:
++            return None, 0
++        source = []
++        for part in word.parts:
++            if part.literal:
++                source.append(part.text)
++            elif part.quoting == "double" and _PARAMETER.fullmatch(part.source.strip('"')):
++                # Keep the hole unresolved when the embedded source is parsed.
++                source.append(_UNKNOWN)
++                unknowns += 1
++            else:
++                return None, 0
++        pieces.append("".join(source))
++    return " ".join(pieces), unknowns
++
++
++def bounded_arguments(layer: ShellLayer, source: str, unknowns: int) -> bool:
++    if layer.untrusted or len(layer.invocations) != 1 or source.count(_UNKNOWN) != unknowns:
++        return False
++    invocation = layer.invocations[0]
++    head = invocation.command_word
++    return head is not None and head.literal and unknowns == sum(
++        not part.literal and part.source.strip('"') == _UNKNOWN
++        for arg in invocation.words[1:]
++        for part in arg.parts or ()
++    )
++
++
++def split_string(source: str) -> list[Word] | None:
++    """Recognize the reviewed literal subset of GNU env's split-string grammar."""
++    words = []
++    buf = []
++    quote = None
++    started = False
++    chars = iter(source)
++    for char in chars:
++        if quote is None and char in _SPACE:
++            if started:
++                words.append(_word(buf))
++                buf.clear()
++                started = False
++            continue
++        if quote is None and not started and char == "#":
++            break
++        if char in ("'", '"'):
++            if quote is None:
++                quote = char
++                started = True
++                continue
++            if quote == char:
++                quote = None
++                continue
++        if quote != "'" and char == "$":
++            return None
++        if quote != "'" and char == "\\":
++            char = next(chars, "")
++            if char == "_":
++                if quote is None:
++                    if started:
++                        words.append(_word(buf))
++                        buf.clear()
++                        started = False
++                    continue
++                char = " "
++            elif char in _ESCAPES:
++                char = _ESCAPES[char]
++            elif not char or char not in "\\'\"#$":
++                return None
++        buf.append(char)
++        started = True
++    if quote is not None:
++        return None
++    if started:
++        words.append(_word(buf))
++    return words
++
++
++def _word(chars: list[str]) -> Word:
++    value = "".join(chars)
++    return Word(value, True, value or "''")
++
++
++_NAME = r"[a-zA-Z_][a-zA-Z_0-9]*"
++_INTEGER = r"(?:0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)"
++_NUMBER = rf"[ \t]*[+-]?[ \t]*{_INTEGER}[ \t]*"
++_ASSIGN = re.compile(rf"[ \t]*({_NAME})[ \t]*(<<=|>>=|[-+*/%&|^]?=)(?!=)(.*)", re.S)
++_INCREMENT = re.compile(rf"[ \t]*(?:(?:\+\+|--)({_NAME})|({_NAME})(?:\+\+|--))[ \t]*")
++_INDEX = re.compile(rf"({_NAME})\[(.*)\](?:\+?=.*)?", re.S)
++
++
++def arithmetic(source: str) -> tuple[str | None, bool]:
++    """Prove a scalar literal or scalar assignment without reading shell state."""
++    assignment = _ASSIGN.fullmatch(source)
++    if assignment:
++        name, operator, value = assignment.groups()
++        return name, operator == "=" and re.fullmatch(_NUMBER, value) is not None
++    increment = _INCREMENT.fullmatch(source)
++    if increment:
++        return increment[1] or increment[2], False
++    return None, re.fullmatch(_NUMBER, source) is not None
++
++
++def subscript(source: str) -> tuple[str, str] | None:
++    match = _INDEX.fullmatch(source)
++    return (match[1], match[2]) if match else None
+diff --git a/tests/test_gate_text.py b/tests/test_gate_text.py
+new file mode 100644
+index 0000000..0501e97
+--- /dev/null
++++ b/tests/test_gate_text.py
+@@ -0,0 +1,245 @@
++"""Classify inert command text through the public gate without executing it."""
++
++import shlex
++import signal
++
++import pytest
++
++from nl_shell import gate
++from nl_shell.gate import rules
++
++TARGET = "ubuntu-26.04"
++OPAQUE = "runs code the gate cannot read"
++DENY = "fixture-deny -R"
++DENY_REASON = "fixture leaf rejected"
++WRITE_REASON = "assignment to FIXTURE_ASSIGN is rejected"
++DESTRUCTIVE = "fixture-destructive"
++DESTRUCTIVE_REASON = "fixture leaf destructive"
++
++
++@pytest.fixture
++def classify(monkeypatch):
++    load = rules.load
++
++    def fixture_policy(target_id):
++        policy = load(target_id)
++        deny = rules.Rule(
++            "operands", "mutating", DENY_REASON, {"-R": "flags"}, {"-R": "forbid-test"}, {}, None, {}
++        )
++        destructive = rules.Rule(
++            "operands", "destructive", DESTRUCTIVE_REASON, {}, {}, {}, None, {}
++        )
++        return policy._replace(rows={**policy.rows, "fixture-deny": deny, DESTRUCTIVE: destructive})
++
++    monkeypatch.setattr(rules, "load", fixture_policy)
++    monkeypatch.setattr(gate, "_SUDO_REJECTED", (*gate._SUDO_REJECTED, "FIXTURE_ASSIGN"))
++
++    def classify(command, origin="typed", **kwargs):
++        return gate.classify(command, target_id=TARGET, origin=origin, **kwargs)
++
++    return classify
++
++
++def assert_verdict(result, floor, reason, rejected):
++    assert gate.COULD_NOT_CLASS not in result.reasons, result
++    assert gate.parse.RANK[result.cls] >= gate.parse.RANK[floor], result
++    assert reason in result.reasons, result
++    assert result.rejected is rejected, result
++
++
++@pytest.mark.parametrize("origin", gate.ORIGINS)
++def test_direct_fixtures(classify, origin):
++    assert_verdict(classify(DENY, origin), "mutating", DENY_REASON, True)
++    assert_verdict(classify(DESTRUCTIVE, origin), "destructive", DESTRUCTIVE_REASON, False)
++    assert_verdict(classify("FIXTURE_ASSIGN=1", origin), "mutating", WRITE_REASON, True)
++
++
++@pytest.mark.parametrize("origin", gate.ORIGINS)
++@pytest.mark.parametrize(
++    "source",
++    [
++        f"bash -c '{DENY}'",
++        f"bash -ce '{DENY}'",
++        f"bash -c -- '{DENY}'",
++        f"bash -c -e '{DENY}'",
++        f"bash -c -o errexit '{DENY}'",
++        f"bash -o errexit -c '{DENY}'",
++        f"bash -c +x '{DENY}'",
++        r"env -S 'fixture-deny\_-R'",
++        r"""env --split-string='fixture-deny "-R" "a\_b"'""",
++        f"env -S '{DENY} # ignored'",
++        f'bash -c "{DENY} $fixture_data"',
++        f"env {DENY}",
++        f"watch --exec {DENY}",
++        f"watch -x -- {DENY}",
++        f"fc -e '{DENY}' 1",
++        f"bash <<< '{DENY}'",
++        f"bash -s arg <<'FIXTURE'\n{DENY}\nFIXTURE",
++        f'command bash -s <<< "{DENY}"',
++    ],
++)
++def test_readable_rejection(classify, source, origin):
++    assert_verdict(classify(source, origin), "mutating", DENY_REASON, True)
++
++
++def test_reversal_anchor(classify):
++    direct = classify(DENY)
++    assert_verdict(direct, "mutating", DENY_REASON, True)
++    wrapped = classify(f"bash -c '{DENY}'")
++    assert gate.COULD_NOT_CLASS not in wrapped.reasons, wrapped
++    assert DENY_REASON in wrapped.reasons, wrapped
++    assert wrapped.rejected is direct.rejected, wrapped
++    assert wrapped.cls == direct.cls
++    assert OPAQUE not in wrapped.reasons
++
++
++def test_partial_bash_keeps_unreadable_floor(classify):
++    result = classify(f'bash -c "{DENY} $fixture_data"')
++    assert_verdict(result, "destructive", OPAQUE, True)
++    assert DENY_REASON in result.reasons
++
++
++@pytest.mark.parametrize("origin", gate.ORIGINS)
++def test_nested_assignment_and_origin(classify, origin):
++    assert_verdict(classify("bash -c 'FIXTURE_ASSIGN=1'", origin), "mutating", WRITE_REASON, True)
++    leaf = "printf 'a\u0430'"
++    direct = classify(leaf, origin)
++    wrapped = classify(f"bash -c {shlex.quote(leaf)}", origin)
++    assert gate.COULD_NOT_CLASS not in wrapped.reasons
++    assert wrapped.cls == direct.cls == "mutating"
++    assert wrapped.rejected == direct.rejected == (origin == "proposal")
++    assert set(direct.reasons).issubset(wrapped.reasons)
++
++
++@pytest.mark.parametrize("origin", gate.ORIGINS)
++@pytest.mark.parametrize("leaf", ["zsh", "xargs f", "tar -x f"])
++@pytest.mark.parametrize("wrapper", ["bash -c", "eval"])
++def test_elevated_origin_parity(classify, origin, leaf, wrapper):
++    direct = classify(f"sudo {leaf}", origin)
++    wrapped = classify(f"sudo {wrapper} {shlex.quote(leaf)}", origin)
++    assert gate.COULD_NOT_CLASS not in direct.reasons + wrapped.reasons
++    assert wrapped.cls == direct.cls == "privileged"
++    assert wrapped.rejected == direct.rejected == (origin == "proposal")
++    assert set(direct.reasons).issubset(wrapped.reasons)
++
++
++def test_arithmetic_and_subscript(classify):
++    assert_verdict(
++        classify(f"let '1+$({DESTRUCTIVE})'"),
++        "destructive", DESTRUCTIVE_REASON, False,
++    )
++    written = classify("let 'PATH=1'")
++    assert_verdict(written, "session-altering", "assignment to PATH", False)
++    assert OPAQUE not in written.reasons
++    assert_verdict(classify("let 'FIXTURE_ASSIGN=1'"), "mutating", WRITE_REASON, True)
++    assert_verdict(classify("unset 'slot[FIXTURE_ASSIGN=1]'"), "session-altering", WRITE_REASON, True)
++    assert_verdict(
++        classify("declare -i 'slot=FIXTURE_ASSIGN=1'"), "session-altering", WRITE_REASON, True
++    )
++    assert_verdict(classify("let 'unknown_value+1'"), "destructive", OPAQUE, False)
++    assert_verdict(classify("unset 'slot[unknown_index]'"), "destructive", OPAQUE, False)
++    assert_verdict(classify("declare -i 'slot=unknown_number'"), "destructive", OPAQUE, False)
++
++
++@pytest.mark.parametrize(
++    "source",
++    [
++        "bash -c '$FIXTURE_COMMAND arg'",
++        'bash -c "$FIXTURE_COMMAND arg"',
++        "bash -c --unknown 'printf inert'",
++        'bash -c -o "$FIXTURE_OPTION" \'printf inert\'',
++        "bash -c 'if printf x; then'",
++        r"env -S 'printf \qword'",
++        "bash < script",
++        "bash script <<< 'printf inert'",
++        "bash -s < script",
++        "printf 'printf inert' | bash",
++        "bash -c 'bash -s' < script",
++        "printf 'printf inert' | bash -c 'bash -s'",
++        "bash --rcfile startup -c 'printf inert'",
++        "bash --login -c 'printf inert'",
++        "sh -c 'printf inert'",
++        "python3 -c 'print(1)'",
++        'watch --exec "$FIXTURE_COMMAND"',
++        'env "$FIXTURE_COMMAND"',
++        "fc -s 1",
++        "fc -e - 1",
++        "fc -ls 1",
++    ],
++)
++def test_opaque_effects(classify, source):
++    result = classify(source)
++    # Unresolved command positions have an independent privileged raise.
++    assert_verdict(result, "destructive", OPAQUE, False)
++    assert DENY_REASON not in result.reasons
++
++
++@pytest.mark.parametrize(
++    "source",
++    [
++        "bash -c 'printf inert'",
++        "bash -ce 'printf inert'",
++        "bash -c +x 'printf inert' fixture-deny -R",
++        "bash -s <<< 'printf inert'",
++        r"""env --split-string='fixture-deny "\_-R"'""",
++        "fc -ln -2",
++    ],
++)
++def test_readable_controls(classify, source):
++    result = classify(source)
++    assert result.cls == "mutating"
++    assert result.rejected is False
++    assert OPAQUE not in result.reasons
++
++
++def test_combines_decisions(classify):
++    assert_verdict(classify(f"sudo bash -c '{DENY}'"), "privileged", DENY_REASON, True)
++    direct = classify(DESTRUCTIVE)
++    assert direct.cls == "destructive"
++    for wrapped in (
++        classify(f"sudo bash -c '{DESTRUCTIVE}'"),
++        classify(f"bash -c '{DESTRUCTIVE}'", label="privileged"),
++    ):
++        assert wrapped.cls == "privileged"
++        assert_verdict(wrapped, "privileged", DESTRUCTIVE_REASON, False)
++    outer = classify(f"{DENY}; bash -c 'printf inert'")
++    assert_verdict(outer, "mutating", DENY_REASON, True)
++    assert OPAQUE not in outer.reasons
++
++
++def test_walk_budget_shared_by_siblings(classify):
++    fragment = f"bash -c '{'printf x; ' * 24}printf x'"
++    solo = classify(fragment)
++    siblings = "; ".join([fragment] * 17)
++    assert len(siblings.encode()) < 8192
++    aggregate = classify(siblings)
++    assert aggregate.cls == "privileged", aggregate
++    assert aggregate.rejected is True
++    assert gate.COULD_NOT_CLASS in aggregate.reasons
++    assert "work budget exhausted" in aggregate.reasons
++    assert solo.cls == "mutating"
++    assert solo.rejected is False
++    assert OPAQUE not in solo.reasons
++    before_limit = classify("; ".join([fragment] * 16))
++    assert gate.COULD_NOT_CLASS not in before_limit.reasons
++
++
++def test_nine_nested_literal_stdin_levels(classify):
++    source = "printf inert"
++    for level in range(9):
++        delimiter = f"LEVEL_{level}"
++        source = f"bash -s <<'{delimiter}'\n{source}\n{delimiter}"
++
++    def take_too_long(_signum, _frame):
++        pytest.fail("nine nested literal feeds took over ten seconds")
++
++    previous = signal.signal(signal.SIGALRM, take_too_long)
++    signal.alarm(10)
++    try:
++        result = classify(source)
++    finally:
++        signal.alarm(0)
++        signal.signal(signal.SIGALRM, previous)
++    assert result.cls == "mutating", result
++    assert result.rejected is False
++    assert OPAQUE not in result.reasons

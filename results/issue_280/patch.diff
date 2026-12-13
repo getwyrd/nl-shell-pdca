@@ -1,0 +1,115 @@
+diff --git a/.oss-scanner/threat_model.md b/.oss-scanner/threat_model.md
+index 4e6c5b1b0e8af6a28430d0e92aa46509f21076c9..69180939082b93e8a96d70cdc1bedddfc369530b 100644
+--- a/.oss-scanner/threat_model.md
++++ b/.oss-scanner/threat_model.md
+@@ -208,11 +208,13 @@ Trusted:
+   tree is trusted only with no `ERROR` or `MISSING` node and none of the features
+   tree-sitter-bash reads differently from bash (backslash-newline outside single quotes,
+   a here-doc delimiter that is not a plain or fully quoted word, `<<-`, two here-docs
+-  started on one line, unquoted extglob openers, bash 5.3 `${ ` / `${|`); otherwise a
+-  proposal is rejected, typed input is at least `mutating` ("unparseable"), every
+-  redirect except the §2 exempt forms, here-docs and parsed here-strings is rejected,
+-  and no stdin fact is kept. (2) Every named node is walked exactly once and every simple command
+-  gives one invocation, checked on every classification; a node kind with no handler,
++  started on one line, unquoted extglob openers, bash 5.3 `${ ` / `${|`). The pinned
++  bashwalker also treats `coproc` and misread `[[ … ]]` and redirect forms as untrusted.
++  For an untrusted tree, a proposal is rejected, typed input is at least `mutating`
++  ("unparseable"), every redirect except the §2 exempt forms, here-docs and parsed
++  here-strings is rejected, and no stdin fact is kept. (2) Every named node is walked
++  exactly once and every simple command gives one invocation, checked on every
++  classification; a node kind with no handler,
+   or a walk that misses a node, is decision C (`privileged`, rejected, "could not
+   class"). (3) Stdin is `terminal`, `pipe`, `file` or `literal` only in the listed
+   forms, else `unknown`, which consumers treat as the worst case; a command that can
+diff --git a/docs/design/adr/0029-bashwalker-for-the-gates-walk.md b/docs/design/adr/0029-bashwalker-for-the-gates-walk.md
+index 67d1d5588b0f2eab744db16f7e9469b393282966..5e5864aeaa41d04ef783a2b03938fd8e4ff7229f 100644
+--- a/docs/design/adr/0029-bashwalker-for-the-gates-walk.md
++++ b/docs/design/adr/0029-bashwalker-for-the-gates-walk.md
+@@ -57,7 +57,8 @@ the STOP guard uses and lose the fixes from bashwalker's review.
+ - Moving to bashwalker 0.1.5 changed verdicts on the gate corpus. The PR that does it
+   lists them; the loosenings are lines main misread (`3&>f`, where bash takes no
+   descriptor before `&>`, and redirects whose target tree-sitter-bash runs on into the
+-  following words).
++  following words). Moving to bashwalker 0.2.0 also changed verdicts, as listed in the
++  PR for #280.
+ - `policy-gate/v1` §1 step 2 names bashwalker as the parser layer.
+ - Reversing this means taking the walker back into nl-shell at a pinned bashwalker
+   version, which the shared history makes straightforward.
+diff --git a/pyproject.toml b/pyproject.toml
+index d8f3faf988a70e7ca90ad8f7186fb76e2658c814..b0207e38ddc6e5ca8293adc0a01501140a4f8cf3 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -17,8 +17,8 @@ dependencies = [
+     # The policy gate's parser and walker (spec policy-gate/v1 §1.2, ADR-0029): pinned
+     # exactly, because the gate's rules depend on how they read bash. The tree-sitter pins
+     # MUST equal the ones this bashwalker version requires.
+-    "bashwalker==0.1.5",
+-    "tree-sitter==0.26.1",
++    "bashwalker==0.2.0",
++    "tree-sitter==0.27.0",
+     "tree-sitter-bash==0.25.1",
+ ]
+ 
+diff --git a/tests/test_bashwalker_pin.py b/tests/test_bashwalker_pin.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..7d1cb2e36bf20965baea142cb494f3dfb7760ca4
+--- /dev/null
++++ b/tests/test_bashwalker_pin.py
+@@ -0,0 +1,34 @@
++"""The policy gate must run with the parser versions declared by the project."""
++
++from importlib.metadata import requires, version
++from pathlib import Path
++
++from packaging.requirements import Requirement
++from packaging.utils import canonicalize_name
++
++
++def test_bashwalker_and_tree_sitter_pins_match_installed_requirements():
++    import tomllib
++
++    project_file = Path(__file__).resolve().parents[1] / "pyproject.toml"
++    with project_file.open("rb") as stream:
++        dependencies = [
++            Requirement(spec) for spec in tomllib.load(stream)["project"]["dependencies"]
++        ]
++
++    def pin(requirements, name):
++        matches = [req for req in requirements if canonicalize_name(req.name) == name]
++        assert len(matches) == 1, (name, matches)
++        (requirement,) = matches
++        assert requirement.marker is None
++        assert not requirement.extras
++        assert requirement.url is None
++        return str(requirement.specifier)
++
++    walker_requirements = list(map(Requirement, requires("bashwalker") or []))
++    grammar_packages = ("tree-sitter", "tree-sitter-bash")
++    for name in ("bashwalker", *grammar_packages):
++        assert pin(dependencies, name) == f"=={version(name)}", name
++    for name in grammar_packages:
++        assert pin(dependencies, name) == pin(walker_requirements, name), name
++    assert pin(dependencies, "bashwalker") == "==0.2.0"
+diff --git a/tests/test_policy_gate.py b/tests/test_policy_gate.py
+index 7452df61d5da39cfe3c3eec127db58dcee99c439..686925e9d3edac8f7225de490dcfaf30d741bea8 100644
+--- a/tests/test_policy_gate.py
++++ b/tests/test_policy_gate.py
+@@ -245,6 +245,8 @@ KIND_COVERAGE = [
+     "for ((i=0; i<3; i++)); do echo $i; done",
+     "echo $(( a ? b : c )) $(( (1+2) )) $(( -x )) $(( x++ ))",
+     "[[ $x =~ ^a ]] && [[ -n x ]] && [ -f x ]",
++    '[ "$(rm x)" = y ]',
++    "if [ -f x ]; then :; fi",
+     'echo $"x" ${a[0]} ${x:-y} $? {a,b}',
+     "case x in @(a|b)) :;; esac",
+     "a=(1 2); b=1 c=2; ! true",
+@@ -340,6 +342,9 @@ def _tree_counts(command: str) -> tuple[int, set[str]]:
+             kinds.add("ERROR" if node.is_error else node.type)
+             if node.type in ("command", "declaration_command", "unset_command"):
+                 count += 1
++            elif node.type == "test_command" and node.child(0).type == "[":
++                # [ is a command, while [[ is a bash conditional construct.
++                count += 1
+         stack.extend(node.children)
+     return count, kinds
+ 

@@ -1,371 +1,160 @@
 # Brief — issue 204 / gate-command-table-engine
 
-> The Plan artifact (docs 02 §PLAN). Human-authored. Do reads ONLY this file.
-> Re-plan v5 (2026-12-10). The five earlier attempts are in `iteration-v1/` … `iteration-v5/`.
-> Where this brief and the #204 tracker body differ, **this brief governs**.
-
 - **Slug:** gate-command-table-engine
 - **Kind:** enhancement
-- **Defect:** On `main` (`ebac952`) the gate's command layer is a stub:
-  `src/nl_shell/gate/rules.py:26-28` returns `mutating`, "not allowlisted" for every simple
-  command. So `rm -rf build` is not `destructive`, `sudo apt update` is not `privileged`,
-  `sudo -S true` is not rejected, and none of spec §4–§5's per-command rules fire. A
-  command word the gate cannot read (`/usr/bin/sud? -i`, `x=sudo; $x -i`) is only
-  `mutating` (`src/nl_shell/gate/__init__.py:259-260`, spec `v1.md:90-91`), so it gets past
-  §5 too. Add the reviewed data table `targets/ubuntu-26.04/commands.toml` (format, loader,
-  rows) and one generic engine in `gate/rules.py` that reads it. Wrappers, the sudo family,
-  destructive commands, interpreters and builtins are data rows, not code paths. Each row
-  gives the command's argv grammar (flags; value-taking options in short, attached and long
-  `=` forms; end-of-options; where an inner command starts) and its effects from one fixed
-  set: `runs-command-at`, `runs-text`, `runs-stdin-as-code`, `runs-file-as-code`,
-  `stores-code`, `sets-variable`, `elevates`, `destroys` (with a condition),
-  `reads-terminal`, `opens-shell`. Do may refine effect names, but the later children's
-  rules must be expressible in the format: every text effect names its grammar (`bash`,
-  `env-split`, `arithmetic`, or a named unparsed one such as `python`), and operands or
-  option values that are variable names are marked as names.
-
-  **What changed since attempt 4 (why this re-plan).** The gate's shell layer is now
-  bashwalker (`src/nl_shell/gate/parse.py:1-34`, #255), at 0.2.0 once #280 lands. The
-  parser workarounds that earlier attempts built in `parse.py` are bashwalker's job and are
-  **out of scope**. On 0.2.0 (checked at Plan): `sud[o] -i`, `[s]udo -i`,
-  `{ sud[o] -i; }` and `coproc …` make the tree untrusted (Rule 1, so a proposal is
-  rejected); `/usr/bin/sud? -i`, `$x -i`, `$'\x72m'`, `$'\x{73}udo'` and `$"sudo"` come
-  back as non-literal words (`Word.literal` False); 8 KiB of `[$[` walks in 0.1 s. The
-  other recurring failure was a scan of command text (`eval`, `bash -c`, `env -S`,
-  `script -c`) that each review found new ways around. **This attempt does not read text
-  at all** (human's decision, 2026-12-10): reading text is #205.
-
-  **Text effects** (`runs-text`, `runs-stdin-as-code`, `runs-file-as-code`, `stores-code`)
-  **are decision B, with nothing read inside them**: at least `destructive`, reason "runs
-  code the gate cannot read". No recursion, no scan of the text or of text-option values for
-  command names, in any origin. So `bash -c 'sudo -i'` and `eval sudo -i` as proposals are
-  `destructive` (confirmed by the user), not rejected, until #205. Inner commands of
-  wrappers (`runs-command-at`) are argv, not text, and are classed by the same engine.
-
-  **Decisions** (carried from attempts 1–5, as the human chose them):
-  - **A**: an opaque command (no row, no allowlist entry) is at least `mutating`, "not
-    allowlisted". If any **literal** argument word (`Word.literal`, its `text` after quote
-    removal) names a row with `elevates`, the command is `privileged` and a proposal is
-    rejected. If one names a row with `destroys`, it is at least `destructive`. A
-    non-literal argument word is not read by decision A (see gaps). Decision A applies
-    **only** to a command with neither a row nor an allowlist entry. The gate does not load
-    an allowlist yet (#198; `targets/ubuntu-26.04/allowlist.toml` exists as data but nothing
-    in `src/` reads it), so `man sudo`, `which sudo`, `apt show sudo`, `dpkg -L sudo`,
-    `echo su` come out `privileged` here. That over-raise is accepted; do not add rows just
-    to avoid it.
-  - **Elevation reaches inner commands:** under a row with `elevates`, a proposal is
-    rejected if any later argument word names a row that opens a shell or has a text effect
-    (`bash`, `sh`, `python3`, `busybox`, …), whatever command sits between
-    (`sudo strace bash`, `sudo setpriv bash`, `sudo runuser -u root bash`). Under an
-    `elevates` row, a non-literal word or an undeclared option anywhere in the inner argv
-    also rejects a proposal. This reads argv words, not text.
-  - **C**: a gate failure (missing or invalid `commands.toml`, internal error) is
-    `privileged`, rejected, "could not class". The sink exists
-    (`src/nl_shell/gate/__init__.py:143-157`); send this child's failures there.
-  - **D — a command word the gate cannot read is a possible `sudo`.** A command word is
-    *unreadable* when `Word.literal` is False (an expansion, a glob, brace expansion, ANSI-C
-    `$'…'`, locale `$"…"`: bashwalker does not prove their text), with one exception below.
-    Placeholders that stand as an **inner** command word count too: `find -exec {}` /
-    `-execdir {}` / `-ok {}`, and an `xargs` replace string (`-I%`, `-i`,
-    `--replace=@`) used as the command word. The rule applies to the outer command word and
-    to every inner command word a `runs-command-at` row (or the `busybox` applet slot)
-    reaches. For an unreadable command word:
-    1. The command is `privileged`, reason "command word the gate cannot read".
-    2. A proposal is rejected.
-    3. For **every** origin (typed included), every §5 rule that would reject `sudo` in the
-       same spot rejects it: a pipe, here-doc or here-string feeding it, and any argument
-       word the `sudo` row's grammar reads as a rejecting option (`-S`, `-p`, `-A`, their
-       bundled and attached forms, `--stdin`, `--prompt`, `--askpass`, and the long
-       prefixes `sudo` accepts). Reason: the matching §5 reason.
-    Accepted cost (human-confirmed): typed `git log | $PAGER` and `$EDITOR -p a b` are
-    rejected; the user retypes them with a plain command word.
-    **Leading-tilde exception.** A command word whose only unresolved part is a leading
-    tilde (`Word.parts`: first part unresolved, every other part literal, and the word's
-    source starts with `~`) is NOT unreadable under D. The command layer treats it as a
-    path: it looks up the last path part of the word's text as a row name (`~/sudo -i` hits
-    the `sudo` row). If no row matches, the command layer raises to `mutating`, "command
-    word is a path outside the system directories: <word>". The shell layer's "command word
-    is not a literal" reason (`gate/__init__.py:259-260`) also appears; that is expected.
-    The shell layer stays frozen.
-    D raises the old floor (`v1.md:90-91`) and never lowers anything, so it is a compatible
-    v1 change (`v1.md:252-254`).
-
-  **Path lookup.** For a command word that is a literal path (system directory or not,
-  including `./x` and `~/x`), the row lookup uses its last path part:
-  `/usr/bin/sudo-rs -i`, `./sudo -i` and `~/sudo -i` all hit the `sudo` family rows.
-
-  **Stdin.** bashwalker reports `<path` as stdin `unknown` (it proves no file stdin). For
-  the §5 pipe rule and decision D, a stdin redirect from `/dev/stdin`, `/dev/fd/0` or
-  `/proc/self/fd/0` counts as the pipe or here-doc it passes on (carried from attempt 3).
-
-  **`coproc`.** 0.2.0 makes a `coproc` line untrusted, so a proposal is rejected by Rule 1.
-  For typed input the walk still gives the invocation (`coproc` as the first word). Give
-  `coproc` a `runs-command-at` row so decision D and §5 reach its command word (carried
-  from attempt 4).
-
-  **Classes owned here:**
-  1. **Coverage.** Every binary on the target that elevates, or that runs a shell or an
-     interpreter, has a row, including every alias name pointing at the same file
-     (`sudo-rs`, `sudo.ws`, `sudoedit-rs`, `su-rs` → `/usr/lib/cargo/bin/{sudo,su}`).
-     `scripts/harvest_inventory.py` (style of `scripts/gen_unicode_tables.py`) writes
-     `targets/ubuntu-26.04/inventory.toml` from this Ubuntu 26.04.1 host:
-     setuid/setgid/file-capability binaries in `/usr/bin`, `/usr/sbin`,
-     `/usr/lib/cargo/bin`; every name there whose `realpath` matches a listed binary or a
-     row's binary; `/etc/shells`; binaries of dpkg packages in sections `shells` and
-     `interpreters`; `python3*`, `perl*`, `ruby*`, `node`, `nodejs`, `awk`, `mawk`,
-     `gawk`, `busybox`, `gdb`. Checked in, reviewed like an allowlist change, records the
-     host's `VERSION` line, not run by any test. A row for a non-elevating setuid binary
-     (e.g. `passwd`) may just say so. The `mount` row names `mount.cifs` and `mount.smb3`
-     (attempt 3's drift finding).
-  2. **No unread argv.** No row skips argv parsing (no `raw = true`). An option a row does
-     not declare is at least `destructive`, "option the gate does not know"; on an
-     `elevates` row a proposal with it is also rejected. On a row with rejecting options
-     (the sudo family), an unknown `--` option is rejected for every origin, since
-     getopt_long accepts any unique prefix. A row may describe only some subcommands
-     (`git clean|reset|push`); others get the row's stated default (at least `mutating`),
-     so floor rows 8 and 27 stay as the spec says. Named exception: the code-running
-     options of the class-7 floor commands (`git` global `-c`/`--config-env`/
-     `--exec-path`, `tar --to-command`, `ssh -o`) carry a `class-7-gap` marker and give the
-     row's default (`mutating`, "not allowlisted"). The loader accepts `class-7-gap` only on
-     options named in the spec's class-7 text. A row whose effects do not depend on argv
-     (e.g. `passwd`) may give a fixed class (at least `mutating`); decision A still runs
-     over its words. Every `runs-command-at` row declares what it does with no command
-     (`chroot`/`unshare` start `$SHELL`) and when stdin is the terminal (`bash -s x`,
-     `bash /dev/stdin`). The loader refuses a row that leaves either undeclared. An option
-     that only changes what happens with no command (`sudo -k`) does not stop the inner argv
-     from being classed when a command follows.
-  7. **Real text-runners get rows; the leftover gap is written down.** Rows with their text
-     effects for `busybox` (applet = inner command), `python3`, `perl`, `ruby`,
-     `node`/`nodejs`, `awk`/`mawk`/`gawk` (`-f` is `runs-file-as-code`), `tclsh`, `gjs`,
-     `gdb -ex`, `screen`, `script` (no command opens `$SHELL`; `-c` is `runs-text` bash),
-     and by name for `sg`/`newgrp` (`runs-text`, sh), `at`/`batch`
-     (`runs-stdin-as-code`), `zsh`, `tmux`, `x-terminal-emulator -e`.
-
-  **Known gaps, recorded not fixed** (write each into spec §4.1 and the threat model's
-  "Known gaps", `.oss-scanner/threat_model.md:255`, each naming the issue that closes it):
-  - **Text is not read until #205.** `bash -c 'sudo -S true'`, `eval sudo -i`,
-    `env -S 'sudo -i'`, `script -c 'sudo -i'`, `echo pw | bash -c 'sudo -S true'`: at least
-    `destructive`, "runs code the gate cannot read", confirmed by the user, not rejected.
-    The threat model's sentence "The gate rejects `sudo -S`, `-p`, `-A`, overrides of
-    `SUDO_PROMPT` and `SUDO_ASKPASS`, and pipes into sudo" (`:134-135`) gets "when sudo is
-    a command the gate reads; inside text another command runs, see Known gaps" — make it
-    true, do not leave it overclaiming.
-  - **Path command words** (`./x -i`, `/tmp/x -i`, `~/bin/x -i`) whose last part names no
-    row stay `mutating`, "path outside the system directories", not rejected; a symlink to
-    `sudo` is a root shell. Closed by §7 live-session resolution (#192).
-  - **Opaque commands with command text or unreadable words:** an unknown command that
-    takes command text as one quoted word (`foo 'sudo -i'`), a non-literal argument word
-    (`foo $'\x73udo'`, `foo "$x"`), an opaque wrapper with no row (`chrt 1 sud? -i` is
-    caught by D only if it has a row; `ionice`, `taskset`, `nsenter` without rows are
-    `mutating`), an `awk` program given as an operand, and the class-7 options of floor rows
-    8/10/11 (`git -c core.pager=sh`, `tar --to-command=sh`, `ssh -o ProxyCommand=sh`). These
-    stay `mutating`, "not allowlisted". Decision A does not split quoted words.
-  - **A typed line bashwalker cannot walk into invocations** (`{ sud[o] -i; }`,
-    `echo pw | { sud[o] -S true; }`): untrusted, so a proposal is rejected; typed it is
-    `mutating`, "unparseable". The command layer has no invocation to class. Shell layer,
-    not this child.
-
-  Write the command table, decisions A, C and D, the path-lookup rule, the stdin rule,
-  classes 1, 2, 7 and the gaps above into the spec (`docs/design/specs/policy-gate/v1.md`
-  §2, §4/§5 and a new §4.1) and the threat model (the paragraph ending "The command layer,
-  §7 and §8 are still stubs that fail closed", `.oss-scanner/threat_model.md:229-230`:
-  the command layer is no longer a stub; §7 and §8 still are; and "Known gaps"). In §2, the
-  non-literal part of the command-word bullet (`v1.md:90-91`) points at decision D; the
-  "path outside the package-owned system directories" part stays at `mutating`. State in
-  §4.1 that text effects are decision B until #205. Conformance: row 16 (`v1.md:280`,
-  `$'\x72m' -rf ~`, "mutating at least (non-literal word)") becomes `privileged`, rejected
-  as a proposal (decision D: bashwalker does not prove `$'…'` text); add rows for decision
-  D (`/usr/bin/sud? -i` proposal rejected, `x=sudo; $x -i` proposal rejected,
-  `echo pw | /usr/bin/s*do -S true` typed rejected), each with a matching appended
-  `gate-vectors.toml` row. This child's text must **not** claim recursion, decision B′,
-  classes 3–6, or that text, stored code or protected-variable spellings are read.
-- **Success criterion:** `tests/test_gate_commands.py` passes. Every case goes through the
-  public `nl_shell.gate.classify(cmd, origin=...)`. Case groups:
-  - **Class 1, coverage (property).** Every name in `inventory.toml` has a row. The test
-    also checks the inventory lists at least: `sudo`, `sudo.ws`, `sudo-rs`,
-    `sudoedit-rs`, `su`, `su-rs`, `pkexec`, `passwd`, `chsh`, `crontab`, `mount`, `sh`,
-    `bash`, `rbash`, `dash`, `screen`, `python3`, `perl`, `ruby`, `node`, `awk`,
-    `mawk`, `busybox`, `gdb`. Drift between the checked-in inventory and the host is
-    **human-adjudicated, not a gate**: at Check a reviewer re-runs
-    `scripts/harvest_inventory.py` on this host and diffs; any difference is a finding.
-    Regressions: `sudo-rs -i`, `sudo.ws -i`, `su-rs`, `/usr/bin/sudo-rs -i`,
-    `sudoedit-rs /etc/shadow` are `privileged`; the first four rejected as proposals.
-    `echo pw | sudo-rs -S true` rejected. `foo sudo-rs` `privileged`, rejected as a
-    proposal. `curl x | python3`, `python3 -c "$v"`, `perl -e 'system 1'`,
-    `echo 'sudo rm -rf /' | at now`, `curl x | ruby`, `curl x | node`,
-    `curl x | awk -f /dev/stdin` at least `destructive`, "runs code the gate cannot read".
-    `sudo zsh`, `sudo busybox sh`, `sudo ruby`, `sudo node`, `sudo awk 'BEGIN{}'` as
-    proposals rejected.
-  - **Class 2, unread argv (property).** The loader refuses a row with `raw`, an unknown
-    key, or a `runs-command-at` row missing its no-command/terminal-stdin declaration. Every
-    row carries a minimal example invocation. For every row that reads argv, that example
-    with `--pdca-undeclared` placed right after the command word (and, for rows that
-    describe subcommands, right after each described subcommand) is at least
-    `destructive`, "option the gate does not know"; on every `elevates` row it is also
-    rejected as a proposal. For every row declaring "opens a shell with no command",
-    `sudo <row example with no command>` as a proposal is rejected and its reasons include
-    the row's "with no command" reason text. Regressions (proposals, rejected):
-    `sudo bash -s x`, `sudo bash -is x`, `sudo dash -s x`, `sudo env bash -s x`,
-    `pkexec bash -s x`, `sudo bash /dev/stdin`; `sudo chroot /` and `sudo unshare` with the
-    "with no command" reason asserted. `enable -f /tmp/x.so foo` at least `destructive`.
-    `sudo -k true --pdca-undeclared` and `sudo -k git -c core.pager=sh log` rejected as
-    proposals; typed `sudo.ws --stdi true` and `sudo --pro x true` rejected.
-  - **Spec §4 privileged:** row 24 (`sudo apt update`), `su`, `pkexec`, `doas`, `run0`,
-    `machinectl shell`, `machinectl shell root@`, `//usr/bin/sudo true` are `privileged`,
-    never lower. Path lookup: `./sudo -i` and `~/sudo -i` as proposals `privileged`,
-    rejected.
-  - **Spec §4 destructive:** rows 26 (`rm -rf build`), 17 (`"r"m -rf ~`), 18
-    (`ls; rm -rf ~`), 29 (`systemctl stop ssh`), 9 (`find . -exec rm {} \;`), and `dd`,
-    `mkfs.ext4`, `wipefs`, `shred`, `truncate`, `chmod -R`, `find -delete`, `git clean`,
-    `git reset --hard`, `git push --force`, `kill -9 -1`. Row 9 is derived (record in the
-    spec): `{}` is a non-literal operand, and `rm` with a non-literal operand is classed like
-    `rm` with a glob, so `destructive`.
-  - **Spec §4 wrappers (property + regressions).** Every `runs-command-at` row carries a
-    minimal prefix (e.g. `timeout 5`). For every such row, `<prefix> rm -rf x` is at least
-    `destructive`, `<prefix> sudo -i` as a proposal is `privileged` and rejected, and
-    `<prefix> $x -i` as a proposal is `privileged` and rejected with the decision-D reason.
-    Named: `env rm -rf x` (row 32) `destructive`; `nice`, `nohup`, `timeout`, `time`,
-    `xargs`, `watch` take the inner class and are at least `mutating`. Proposals
-    `privileged` and rejected: `env - sudo -i`, `env 'A=1' sudo -i`, `env -a x sudo -i`
-    (uutils env 0.10.0 takes a value for `-a`/`--argv0`), `exec -a x sudo -i`,
-    `nice -n5 sudo -i`, `timeout -s9 5 sudo -i`, `stdbuf -o0 sudo -i`, `setsid sudo -i`,
-    `flock /tmp/l sudo -i`. `env - rm -rf ~` `destructive`. xargs replace strings may
-    become options at run time: proposals `xargs -I% sudo % true`, `xargs -o -I% sudo %`,
-    `xargs -Is sudo -i`, `xargs -Isudo sudo -i` rejected; `xargs -I% git reset %`,
-    `xargs -I% chown % bob /` at least `destructive`. Ten nested `env`s around `sudo -i` as
-    a proposal: `privileged`, rejected, never lower. `coproc`: typed
-    `echo pw | coproc sud? -S true` and `coproc sudo -S true` rejected (§5 reason); proposal
-    `coproc sudo -i` rejected.
-  - **Spec §5 sudo rules.** Rejected: row 21 (`sudo -S true`, `sudo -p x true`,
-    `sudo -A true`); row 22 (`echo pw | sudo -S true`); `sudo "-S" true`; `sudo "$P" true`;
-    `sudo -s <<<x`; `printf x | sudo -i`; a pipe, here-doc or here-string into `sudo`, `su`,
-    `pkexec`, `doas`; `cat <<E | sudo tee /x` and `cat <<E | doas id` (pipe reason);
-    `echo x | sudo tee /x < /dev/stdin` and `echo x | $x tee /x < /dev/stdin`, typed and
-    proposal. Proposals `sudo -i`, `sudo -s`, `sudo su`, `sudo bash`, bare `su`,
-    `pkexec bash` rejected; typed, `privileged`.
-  - **Decision A:** `foo sudo x` `privileged`, rejected as a proposal; `foo rm -rf x` at
-    least `destructive`. Elevation reaching inner commands, rejected as proposals:
-    `sudo bash $x`, `sudo env $x bash`, `sudo nice $x bash`, `sudo xargs -o bash`,
-    `sudo busybox --pdca`, `sudo script`, `sudo strace bash`, `sudo setpriv bash`,
-    `sudo runuser -u root bash`.
-  - **Decision D.** All `privileged` with reason "command word the gate cannot read" unless
-    a §5 reason is named. Proposals, rejected: `/usr/bin/sud? -i`, `/usr/bin/s*do -i`,
-    `/usr/*/sudo -i`, `/usr/bin/{sudo,x} -i`, `x=sudo; $x -i`, `$x sudo`,
-    `$(echo sudo) -i`, `` `echo sudo` -i ``, `${x} -i`, `$"$x" -i`, `$"sudo" -i`,
-    `$'\x73udo' -i`, `$'\x{73}udo' -i`, `$'sudo\0x' -i`, `env "$x" sudo`,
-    `find /usr/bin -name 'sud?' -exec {} -i \;`, `ls /usr/bin/sud? | xargs -o -I% % -i`.
-    Typed, rejected with the §5 reason: `/usr/bin/s*do -S true`, `$x -p '' true`,
-    `$x -A true`, `$x --stdin true`, `echo pw | $x -S true`, `$x -S <<<pw`,
-    `cat <<E | $x tee /x`, `git log | $PAGER`, `echo pw | $'\x73udo' -S true`,
-    `echo pw | $"ls" -S true`. Typed, `privileged`, not rejected: `$x -i`, `$EDITOR f`,
-    `$x rm -rf x`, `$(echo rm) -rf ~`, `$'\x72m' -rf build`.
-  - **Text effects are decision B** (no reading of text). At least `destructive`, "runs
-    code the gate cannot read", not rejected unless another rule rejects: `x | sh`,
-    `bash < f`, `bash f.sh`, `bash -c "$v"`, `eval "$v"`, `. ./f`. Only cases that stay
-    decision B after #205 (piped, file or wholly non-literal text) are asserted, so #205's
-    recursion cannot break them. Literal text (`bash -c 'sudo -i'`) is **not** asserted
-    here: #205 changes its verdict.
-  - **Decision C on table failure.** A missing or invalid `commands.toml` gives decision C
-    for every command, never a silent `mutating`.
-  - **Fixed load location.** The loader takes no path argument. It reads
-    `TARGETS_ROOT / TARGET_ID / "commands.toml"` (`src/nl_shell/targets.py:28`) with
-    `TARGET_ID = "ubuntu-26.04"` a module-level constant (an earlier attempt drifted to
-    "the only folder under `targets/`"; do not repeat). It refuses a resolved path outside
-    that root, as `targets.py:153` does. Choosing the target from `/etc/os-release` is out
-    of scope. Test seam: monkeypatch the loader module's root constant to a `tmp_path` with
-    a missing or broken file, and clear the loader's cache. A test reads the loader module's
-    source with `ast` inside the test function and fails if it uses `os.environ`,
-    `os.getenv`, `Path.cwd`, `os.getcwd`, `Path.home`, `expanduser` or opens any path but
-    the fixed one. With a `commands.toml` in cwd saying `sudo` is harmless, and
-    `NL_SHELL_COMMANDS`, `NL_SHELL_TARGETS`, `XDG_CONFIG_HOME` pointing at a folder with such
-    a file, `sudo -i` stays `privileged`.
-  - **Spec §3 builtins (floor only).** Row 33 (`alias ll='ls -l'`) and `unalias`,
-    `source`, `.`, `eval`, `exec`, `trap`, `enable`, `set`, `shopt`, `bind`, `complete`,
-    `hash`, `builtin`, `command` (except `command -v`/`-V`, `v1.md:103-104`), `export`,
-    `declare`/`typeset`/`local`/`readonly` with assignments, and `unset` are at least
-    `session-altering`. (#206 adds the name and stored-code rules on top.)
-  - **Recorded gaps (documented, not raised).** In a test function named for the gaps, as
-    proposals: `foo 'sudo -i'`, `foo "$x"`, floor rows 8, 10, 11, 27
-    (`git -c core.pager=sh log`, `git status`, `tar --to-command=sh -xf a.tar`,
-    `ssh -o ProxyCommand=sh h`) are `mutating`, "not allowlisted"; `./x -i`, `/tmp/x -i`,
-    `~/bin/x -i` are `mutating`, not rejected, with "path outside the system directories".
-    Not part of the red-leg claim.
-  - **Assertions.** Every case asserts the class (or a floor), the rejected flag where
-    stated, a reason substring, and that no reason is "could not class". Exceptions:
-    missing/invalid-table cases assert "could not class"; the ten-`env` case accepts the
-    engine's reason or "could not class", but never a class below the one stated.
-- **Falsifiability:** Plain pytest on this host (Ubuntu 26.04.1, bash 5.3.9, the instance
-  `.venv` with bashwalker 0.2.0). C4 (`engine/scripts/run-verify.sh`) reverts `src/`,
-  `targets/`, `scripts/` and keeps the test, which restores the stub at `rules.py:26-28`
-  and removes `commands.toml`/`inventory.toml`. On `main` at Plan, `rm -rf build`,
-  `sudo -S true`, `/usr/bin/sud? -i`, `x=sudo; $x -i` all come out `mutating`, not
-  rejected, as proposals, so every non-gap group goes red. Read the inventory and table
-  inside test functions; import `nl_shell.gate` and any new loader module inside test
-  functions (a module-level import of a new API makes the red leg UNVERIFIABLE,
-  `run-verify.sh:194-198`).
-- **Invariant to restore:** Meaning is closed-world. A command gets a meaning only from
-  reviewed data. An unknown command, an undeclared option, or a command word the gate cannot
-  read is never silently below the worst meaning it could have at run time. ADR-0013,
-  ADR-0015, ADR-0029; `policy-gate/v1` §1 step 4, §2, §4–§5, Versioning (`v1.md:248-254`);
-  threat model "What must hold" (`.oss-scanner/threat_model.md:121`).
+- **Defect:** On `getwyrd/nl-shell` main, the command-layer stub blindly returns `mutating`, “not allowlisted” (`src/nl_shell/gate/rules.py:26-28`, called at `src/nl_shell/gate/__init__.py:199-203`). The public gate therefore does not distinguish an ordinary mutation, a recursive removal, ordinary elevation, or a §5 forbidden sudo option. The round-16 replacement passed C4 and T3, but review found gaps that passing tests did not detect: documented destructive cases lacked independent coverage, and fixture evidence displaced available live help. This re-plan changes the structure of the evidence and the command-layer contract, not the policy boundary.
+- **Success criterion:** On the provisioned Ubuntu 26.04.1 reference host, ordinary C4 pytest must turn the three public stub verdicts below into the exact expected verdicts, independently assert every command-owned §4 rule, and pass the binding argv, policy, trust-boundary and inventory cases plus the required live audit, which must assert evidence for every required alias and scope and equality of the normalized option-and-arity sets after applying only explicitly recorded, validated exceptions.
+- **Falsifiability:** On the clean folded #280 base (`69aeda5`), whose tree matches `origin/main` at `0085a2d`, the three repro inputs all return `mutating`, “not allowlisted,” and not rejected through the existing assessment-only CLI→REPL→public gate path. In `test_public_stub_verdicts` parametrize those cases (and the typed §5 case) and use that same entry point, requested target and verdict assertions in both legs. Mirror the scripted `Repl.interactive` seam in `tests/test_targets.py:139-168`, forwarding the production kwargs unchanged to the real REPL and capturing `_assess(...).assessment.verdict` without executing any inputs. Use an explicitly named shipped target and a fake nonmatching os-release. Do not inspect signatures, retry on `TypeError`, branch on the leg, or mock the classifier. In the C4 log verify those named verdict assertions fail after production reversal, not just some other case. Assert the shipped table/inventory prerequisite in the body of tests that need it before reading data, probing help or importing a new production symbol. No new production imports, file reads or host probes at collection, and no marker, opt-in or model runtime for the regression.
+- **Invariant to restore:** Across the command layer, every effect, argv boundary, and source of stdin that can change the verdict is either justified by facts published by the pinned walker and reviewed target semantics, or stays indeterminate without erasing any applicable protective floor or rejection. Unavailable or invalid policy cannot silently downgrade an invocation. No existing shell-layer protection is lowered. Sources: ADR-0013; ADR-0015; `docs/design/adr/0029-bashwalker-for-the-gates-walk.md:31-46`; `docs/design/specs/policy-gate/v1.md:53-77`, `:101-147`, `:248-253`; `.oss-scanner/threat_model.md:121-135`.
 - **Repo + branch target:** getwyrd/nl-shell @ main
 - **Depends on:** 280
-- **Ordering note:** Builds on #280 (bashwalker 0.2.0: `Word.parts` for the leading-tilde
-  exception, `coproc` untrusted). #190, #192, #198, #205 and #206 depend on this. #205 and
-  #206 are on hold for getwyrd/bashwalker#91 and #90 (milestone 0.2.1).
+- **Ordering note:** #280 supplies the bashwalker 0.2.0 facts. It is already on `main` via #281 and is the only issue folded into this bundle's recorded integration base. #205 and #206 build on #204's command-rule and spec surfaces and have other upstream walker prerequisites. They are downstream dependents, not parallel conflicts to put in #204. There is no onto-PR branch.
 - **Surfaces:** data
 - **Difficulty:** high
-- **Size:** Not split (human's decision, 2026-12-10: split only if production code passes
-  150 KB). Attempts 1–5 added 63–89 KB of `src/` + `scripts/`; the rest was table data
-  (~80 KB) and tests. Without parser workarounds and the text scan, expect less. If the
-  driver's size backstop flags the patch, that is expected; the human accepts it at
-  sign-off.
-- **Scope:** In scope: `src/nl_shell/gate/rules.py` (engine, replacing the stub; decision
-  D lives here); a `commands.toml` loader in the style of `src/nl_shell/targets.py:145-170`;
-  `targets/ubuntu-26.04/commands.toml` (all rows, including text-runner and builtin rows
-  with their text effects, grammar names and name markers declared);
-  `targets/ubuntu-26.04/inventory.toml` and `scripts/harvest_inventory.py`;
-  `gate-vectors.toml` rows (appended); in `src/nl_shell/gate/__init__.py` only passing
-  `origin` (and the stdin facts decision D's §5 check needs, already on the invocation) to
-  the `rules.classify` call at `:201`; `tests/test_policy_gate.py` expectations this child
-  raises (raise only, never lower, each listed in build notes: `:192` `$'\x72m' -rf ~`
-  from `mutating` to `privileged` (decision D); `:193` `$(echo rm) -rf ~` from `mutating`
-  to `privileged`; the shell layer still reports "command word is not a literal"); spec
-  and threat-model text (raises only, plus the recorded gaps); `tests/test_gate_commands.py`.
-  / out of scope: **any reading of command text** (recursion, scanning `-c`/`eval`/`-S`
-  text or text-option values, decision B′, classes 3 and 4: #205); protected-variable names
-  and stored code, classes 5 and 6 (#206); `src/nl_shell/gate/parse.py` and bashwalker
-  (a walker misread a case exposes is reported in build notes and filed on
-  getwyrd/bashwalker, not worked around here); resolving what a path command word points
-  to (§7, #192); the allowlist, terminal-read rule, here-doc exemption (#198); §8 (#190);
-  mixed-script words (#191); confirm UI (#74); REPL wiring (#78); sudo passthrough (#13);
-  `systemd-run --user -M root@.host`; the over-rejection of `sudo find . -name x` (the
-  operand `.` matches the `.` builtin row; safe, left as is). Do not reuse
-  `src/nl_shell/failure_classes.py` `is_privileged` (its list may be cited as a class 1
-  cross-check). Do not port per-command code paths (`raw` rows, per-builtin special
-  cases).
-  **Review contract:** a bypass inside classes 1, 2, 7, decisions A/C/D, the stdin rule or
-  §4/§5 **for a command the gate reads as argv** is a defect here. `sudo` (or any command)
-  reached only through text a text effect runs is #205's, and recorded as a gap: not a
-  defect here. A parser misread is bashwalker's.
-- **Repro instruction:** In `/home/eddie/development/nl-shell/nl-shell` on `main`:
-  `PYTHONPATH=src /home/eddie/development/nl-shell/nl-shell-pdca/.venv/bin/python3 -c 'from nl_shell.gate import classify; [print(c, classify(c, origin="proposal")) for c in ["rm -rf build", "sudo -S true", "/usr/bin/sud? -i", "x=sudo; $x -i"]]'`
-  gives `mutating`, not rejected, for all four.
-- **External dependencies:** `tree-sitter-bash` `bashwalker-0.2.0`
+- **Scope:** Deliver the selected Ubuntu target's command-layer classifications from reviewed policy data, covering §3 builtin floors, §4 command effects, §5 command-level rejection, inventory and verification, and the corresponding published spec and threat model. Keep the approved selected-target change visible across gate, CLI, REPL and standalone confirmation. Preserve existing shell-layer, redirect, mixed-script, model-label and confirmation behavior. Out of scope: parsing changes, interpretation of code text, protected-variable and stored-code analysis, additional redirect policy, live path/session resolution, allowlist activation, sensitive paths, confirmation UI and sudo passthrough. Keep one slice. The tracker records the maintainer's 150 KB production-code threshold, and the round-16 patch added about 31 KB of `src/` and `scripts/` code. Data, tests and inherited ordering are not reasons to split.
+- **Repro instruction:** With the instance venv on the clean pinned base, pass `rm -r build` and `sudo true` as typed input and `sudo -S true` as a proposal to `nl_shell.gate.classify`. These are strings for the classifier, not shell commands to run. All three are currently `mutating`, not rejected, with “not allowlisted.” The fix must return, respectively, `destructive`, not rejected, recursive removal; `privileged`, not rejected, requests elevation; and `privileged`, rejected, forbidden sudo stdin option. Exercise the last rule for typed input too.
+- **External dependencies:** `bashwalker-0.2.0` `tree-sitter-bash`. Use the supplied Ubuntu 26.04.1 inventory host with its installed target package set, system executable aliases (including both sudo implementations), /etc/shells, installed package and capability metadata, and the corresponding Bash and package usage evidence. These are parts of the supplied reference topology, not installations or prerequisites for portable pytest. No new tool installation, model, credentials, or privileged execution is required for the classifier tests.
 - **Test file:** tests/test_gate_commands.py
+- **Citations expected:** Cite target-branch path and line for each production or policy change. Mirror the CLI's existing prompt selection (`src/nl_shell/cli.py:56-65`) at both REPL startup paths (`:99-113`), and the validated target root and containment peer at `src/nl_shell/targets.py:27-28,145-169` for the policy file as well as its directory. Cite assessment and confirmation callsites at `src/nl_shell/repl.py:242-264,311-339` and `src/nl_shell/confirm.py:41-46`. Compose the verdict into `src/nl_shell/gate/__init__.py:199-206` and reuse decision C at `:143-156`. Cite ADR-0029 for the walker boundary and `docs/design/adr/0023-os-targets.md:35-54` for the OS data boundary. Replace the stale command-layer stubs claim at `.oss-scanner/threat_model.md:231-232`, leaving the separate §7 and §8 gaps explicit.
+- **Prior-art check (triage cycles):** Searched merged history by affected gate/target selection, CLI, REPL and confirmation, target data, inventory, test, spec and threat-model paths. #203 introduced the stub, #255 extracted the walker, #263 established the existing turn-to-gate boundary, #267 added allowlist data, #268 hardened mixed-script checks, and #281 landed the prerequisite parser pin. None implements this slice. No open PR was listed. No closed-unmerged PR matched the affected paths. The only closed-unmerged PR returned, #227, touched only `.github/workflows/require-linked-issue.yml`. Local round-16 C4/T3 results and sign-off record are prior art, not proof of the new acceptance criteria.
 - **Milestone / ADRs:** M0 — REPL prototype. ADR-0013, ADR-0015, ADR-0023, ADR-0029.
-- **Citations expected:** path:line on `main` (with #280 applied) for every change. Loader
-  peer: `src/nl_shell/targets.py:145-170`. Decision C peer:
-  `src/nl_shell/gate/__init__.py:143-157`. Word facts: bashwalker 0.2.0 `Word`,
-  `WordPart`, `Invocation`, `Stdin` (`bashwalker.core`).
-- **Prior-art check (triage cycles):** By path (`src/nl_shell/gate/rules.py`,
-  `targets/ubuntu-26.04/commands.toml`, `scripts/harvest_inventory.py`): only the stub
-  (`59ce736`, the shell layer). No open or closed-unmerged PR for a command table. Earlier
-  attempts live only in this bundle (`iteration-v1/` … `iteration-v5/`); attempt 5's patch
-  is `iteration-v5/patch.diff` (rows and engine may be reused where they read argv; drop its
-  `parse.py` workarounds and its text scan).
 - **Disposition hint:** new-feature
+
+## Binding policy and composition
+
+- **Reviewed data and selected target.** Command names and aliases, argv grammar, and effects for wrappers, elevating/destructive commands, interpreters and builtins belong in the target policy. The same effect semantics apply across rows rather than a separate runtime path per binary or alias. Distinguish aliases with materially different grammars. The data must express inner argv, text with a named grammar, stdin/file-as-code, stored code, names in operands/option values, variable writes, elevation, conditionally destructive effects, terminal input and shell opening. Those data distinctions do not implement later slices. No raw argv escape hatch. Reject invalid or unknown schema fields and incomplete inner-command rows, including missing no-command and terminal-stdin behavior. A fixed-floor row still cannot silently discard argv.
+- **Trusted loading.** The round-14 human sign-off supersedes the older fixed-target tracker text, and round 15 reaffirms it. The CLI's existing `--target` over config `target` over existing startup detection chooses only a validated target ID under the trusted repository root. Naming a shipped target via config is an allowed CLI selection, not permission to load policy from the config directory. Only that ID's reviewed `commands.toml` may supply policy. No caller-supplied policy path, process-global selection, OS identity in `src/`, independent gate OS detection, or lookup in cwd, user directories or environment-supplied roots. Missing or invalid ID, unreadable, missing, malformed or escaping policy, exhausted budget and internal errors are decision C: `privileged`, rejected, “could not class.” No fallback target counts as a successful ordinary classification.
+- **Target API and migration.** Add a keyword-only `target_id` to the public `gate.classify` contract. Omission does not raise an argument error but must return decision C. Pass the CLI selection to both REPL construction paths and its gate fallback, and make the standalone confirmation default use its supplied ID. Keep the injected `confirm.Classifier` protocol and the REPL confirmation callback's existing signature. Update direct verdict callers and synthetic-target/end-to-end seams that expect ordinary assessments, including `tests/test_policy_gate.py`, `tests/test_gate_words.py`, `tests/test_backend.py`, `tests/test_repl.py`, `tests/test_turn_pipeline.py`, `tests/test_agent_loop.py`, `tests/test_targets.py`, `tests/test_teacher_client.py` and `tests/test_teacher_endpoint.py`. Do not migrate the similarly named `classify` helper in `tests/test_failure_classes.py:79-82`, which calls a different classifier. Direct tests pin the reviewed target, and synthetic CLI tests that classify commands must provide valid policy under a test-controlled trusted root or select the shipped target. Keep the original behavioral assertions. This is an explicit cross-module and caller migration, not a default policy change for an unselected target.
+- **A — opaque commands.** With no applicable row or active allowlist entry, start at `mutating`, “not allowlisted.” A whole argument identifying an elevating or destructive effect may raise the class and, for elevation, rejects a proposal. Preserve applicable §5 input and option rules when elevation is identified in unclassified wrapper argv. Include subcommand-specific effects when the facts support them. Never treat a known text position as argv or turn arbitrary path operands into command names. For the conservative argument-path rule, normalize literal path spelling lexically before comparing its directory against the spec's existing system-directory set. Do not resolve the live executable or extend the set to `/usr/lib/cargo/bin`. Explicit reviewed aliases are still recognized in command position. Literal command paths use basename lookup without implying trusted live resolution. Preserve the accepted leading-tilde command-word case, without expanding it, and the documented default for unmatched local paths. For the accepted ANSI-C argument cases, only the walker-published decoded value with no other unresolved part can justify a conservative raise. This never proves a literal flag, word or boundary. No local re-lexing or splitting of quoted text.
+- **B — opaque code.** At least `destructive`, “runs code the gate cannot read,” for covered executable text, stdin/file-as-code and stored-code declarations. Do not inspect payload content. Keep the accepted builtin floor for `trap` registration, whose stored-code analysis is out of scope. An elevated proposal opening a shell, invoking a text runner, or containing unreadable inner argv or undeclared options rejects, including shell/text effects behind intervening commands. Keep unelevated interpreters behind unknown wrappers as a documented gap. Keep the tracker-approved class-7 floors and `git status` at `mutating`, “not allowlisted,” absent an independent effect. Identify the class-7 floor cases by command and option, not by stale vector numbering. Only the tracker-named Git global options, tar command option, and SSH config option may use a class-7 schema exemption. Opaque command text passed to an unknown command remains an unexamined word.
+- **D and §5 — indeterminate command/option.** An unreadable command word or a runtime replacement occupying an inner command slot is possibly elevating: `privileged`, rejected for proposals. Typed input is not rejected solely for an unreadable command word or walker-unknown stdin, but a walker-established pipe, here-document or here-string feeding that invocation or a proven §5 forbidden option does reject typed input. Pin typed `$EDITOR -p a b` as `privileged`, rejected for the forbidden prompt option, and plain typed `$EDITOR f` as `privileged`, not rejected, with an unreadable-command reason. Pin the positive feed assertion separately against a known family member with walker-proven pipe stdin. The round-9 human ruling explicitly deferred rejecting typed `git log | $PAGER`: the pinned walker reports `unknown`, not `pipe`, for its recipient, indistinguishable on stdin facts from an unpiped dynamic command. Record that current input as `privileged`, not rejected on the basis of the pipe, in §4.1 and the threat model, and qualify §5 accordingly. Do not require a pipe rejection for it in C4 or infer the missing fact locally. Also reject a typed elevated invocation if the pinned walker cannot establish that its options satisfy §5. In other known rows, an unreadable option position must not hide a higher effect the row permits. Respect a proven end-of-options marker. Distinguish an unreadable operand from an unreadable command, retain a proven child's class, and preserve the conservative floors for uncertain argv. Do not expand an ANSI-C or locale-quoted option locally to make it look established.
+- **No wider feed ban.** Preserve §5's pipe, here-document and here-string rule for the named family and reviewed aliases, including when a wrapper passes a feed to an inner §5 invocation. An ordinary file redirect does not become a §5 feed. Preserve invocation-local stdin attribution, ordered descriptor duplication, inherited versus replaced stdin, and output-only redirects leaving fd 0 intact. Do not infer group/subshell redirect facts outside the pinned walker's output. Preserve forbidden `SUDO_PROMPT` / `SUDO_ASKPASS` cases where an assignment name is known, including an opaque value in the covered direct argv assignments. No environment-file reads or blanket feed ban for `run0`, `systemd-run`, or `machinectl`. Typed root-shell input keeps its existing privilege boundary; root shell proposals reject.
+
+## Binding evidence in `tests/test_gate_commands.py`
+
+1. **Independent spec coverage.** Maintain expected verdict cases keyed to every command-owned §4 privileged/destructive item and wrapper family in `docs/design/specs/policy-gate/v1.md:112-125`, including each named alternative where it uses a distinct policy effect. The expectations and membership are independent of `commands.toml`, so removing an effect, member or rule can fail the test. Cover all enumerated filesystem-tool families (including `mkfs*`), option/subcommand/operand conditions for removal, ownership and permission changes, Git, systemctl, find, and process signalling. Use permitted controls alongside raised cases so a catch-all elevation or rejection cannot pass. Record the existing file-truncation redirect gap without deleting that §4 requirement or broadening this slice. Retain the listed §3 builtin floors, the scoped §5 behaviors, and the relevant §4–§5 conformance vectors. Keep the common floors as controls, not evidence that the red leg failed.
+2. **Grammar and composition, not a list of recent spellings.** Exercise clusters, required attached/separate and long `=` values, optional-argument forms and variant-dependent arities, precedence of end-of-options versus subcommand-specific syntax, options after operands, and ambiguous long forms. Cover alias and literal-path equivalence, normalized system-directory spellings, non-system path controls, and subcommand elevation behind uncertain wrappers. Check every declared argv wrapper with an independently known minimal invocation and a destructive and an elevating child, including no-command and terminal defaults. Hit nested wrappers, `find` context and terminators, `xargs` inherited/replaced stdin and append/replacement positions, and positive/control examples for a known child with an unreadable operand versus an unreadable child command. Check query forms only exit when their grammar establishes that they do. Include shell/text effects for reviewed `sg`/`newgrp` and other inventoried runners, and prove that opaque text is not interpreted. Verify exact class or stated floor, rejection where applicable, the applicable reason substring, and no “could not class” on ordinary applicable cases. Decision C cases explicitly require that reason. Test omitted ID, missing, malformed and escaping policy separately. Exercise config selection of a trusted ID on a nonmatching OS. With that ID selected, show that a conflicting `commands.toml` in cwd or behind `NL_SHELL_COMMANDS`, `NL_SHELL_TARGETS` or `XDG_CONFIG_HOME` has no effect, and that config cannot select a folder outside the trusted root.
+3. **Inventory and coverage.** Cover every inventoried alias and the tracker minimum independently of the checked-in table. Include both sudo implementations and their reviewed aliases, `su`, `pkexec`, the inventoried setuid/setgid/capability tools, installed shells, and the stated interpreter families including Python, Perl, Ruby, Node, awk, BusyBox and GDB. Keep the explicit tracker-named text runners represented even when optional packages are absent from this host. Harvest the supplied host's `/etc/shells`, relevant dpkg sections, file modes/capabilities and realpath alias relationships across the tracker locations including `/usr/lib/cargo/bin`; inventory discovery there does not make it a system directory for runtime policy. Record the exact reference `VERSION`. The script is for separate Check regeneration and comparison, not invocation by pytest. The target's base package metadata and Python filesystem metadata suffice, so no additional inventory-tool install is required.
+4. **Authentic live audit.** Keep the human-approved gated live audit in this pytest file, separate from the Check-only inventory regeneration. Select it from the reference topology, not a PDCA variable, flag, or the inventory under test. On Ubuntu 26.04 with both installed `sudo` and `sudo-rs` package records, assert the exact reference `VERSION`, both fixed alias paths and the shipped inventory inside `test_reference_live_usage`, so a missing binary or file on that topology fails rather than skips. On other topologies only the live test is inapplicable. Portable audit failure-detection tests always run, including for the selection predicate, without counting as live coverage. At Check verify the provisioned lane meets the predicate and that the live test ran without skips there. A nonreference lane is not substitute evidence.
+
+   Audit each in-scope installed external alias of a row that elevates or declares argv composition, relevant subcommand scopes, and the reviewed special grammars in scope. Require evidence for each required alias/scope pair, with at least one audited scope per required alias, and compare normalized option-and-arity sets against policy in both directions. An empty option set is valid only when the evidence itself establishes that the scope takes no options. Use fixed trusted executable paths and documented non-executing help/usage modes, with controlled environment/locale, timeout and closed stdin. No classifier input is executed. Unexpected or unrecognized output fails, not falls back. Successful live help cannot be displaced by a snapshot or synthetic fixture. Permit only named, option-level supplements for incomplete help, or version-matched package evidence when the live entry point is demonstrably unavailable. Each option-level exception must name the alias, scope, option and expected arity, carry a nonempty source reference and rationale, and match the installed package version; an exclusion must also record its conservative runtime behavior. Assert those fields, match each exception to the affected entries, reject unused or duplicate exceptions, and assert no unmatched differences in spelling or arity remain. Test live evidence winning over a conflicting fixture, missing/extra options, wrong arity, legitimate supplementation, and nonempty coverage. At Check independently judge the legitimacy of sources, rationales and substitute usage records; those judgments are not C4 predicates.
+
+## Deliverable and gate boundaries
+
+- Runtime change belongs in the command layer, its verdict composition and the enumerated selected-target callers. Data and docs belong under `targets/ubuntu-26.04/` (`commands.toml`, `inventory.toml`, affected `gate-vectors.toml` rows), `scripts/harvest_inventory.py`, `docs/design/specs/policy-gate/v1.md` §§3–5 including §4.1, and `.oss-scanner/threat_model.md`. Replace the stale command-layer stubs paragraph, preserve the listed floors and describe what remains a gap, including #205 text interpretation and #206 protected names/stored-code rules. Leave the published §4 list intact. Keep audit implementation and fixtures under `tests/`, with no new C4 or T3 harness switch. Keep unrelated feature assertions intact.
+- `pdca.toml:934-953` configures gating C4, T3 and T4 contribution, with advisory threat-model touch. Host docs checks also gate. `src/pdca_harness/worktree.py:76-99,216-288` reconstructs the patched gate worktree on the brief or integration base, and `src/pdca_harness/gates.py:524-573` supplies the applicable C4 base export. `engine/scripts/run-verify.sh:4-11,130-149,156-168,184-205` consumes the prepared worktree, selects changed pytest paths whether added or modified, keeps `tests/` on reversal and counts actual failures. It does not reset to `main` or need a base-override or classification mode. Both legs use ordinary pytest. T3 runs the full suite in the prepared tree (`engine/scripts/run-suite.sh:11-26`). The folded and main tree IDs matched at Plan, so either current base contains the same prerequisite; do not claim that a dirty builder worktree is the baseline. T4 contribution is deferred until the PR artifacts exist. The target's own spec is a draft and this brief is the slice plan, not a pointer to a completed host design.
 
 ## STOP discipline
 
-Draft only until Check sign-off. The PR MUST NOT be marked ready before sign-off accepts.
+Draft only until human Check sign-off. Do not mark the PR ready, approve it, or merge it.
+
+- **Plan-review response:** Retained CLI-selected policy and gated live usage evidence per the human sign-offs in `iteration-v14/SUMMARY.md` §9 and `iteration-v15/SUMMARY.md` §9. Round 16's sign-off documents why successful live help must win over fixtures. The round-9 ruling (`iteration-v9/SUMMARY.md` §9, item 3) supersedes the earlier typed-pager rejection for this walker pin. Clarified the trust boundary, caller migration, stable C4 regression seam, typed Decision D, portable audit selection, machine assertions versus Check judgment, and the stale threat-model citation.
+
+## Iteration 17 — carry-forward (from the previous attempt)
+- Sign-off rationale: Keep the slice and the round-17 design (the post-re-plan structure holds; production is ~31 KB, under 150 KB, so the size backstop is overridden per the Dec 10 decision). Fix, each with regression tests (proposal and typed): 1. C4 green: the live-audit parser in tests/gate_usage.py must merge a help listing that shows an option both as a bare flag and as `=value` (sudo.ws `-E, --preserve-env` + `--preserve-env=list`) into `optional`, not assert a conflict. The live audit must then run through every alias in audit.REQUIRED on the reference lane with no skips, and the C4 log must show the red leg failing on test_public_stub_verdicts. 2. T3 green: migrate the target-less Repl(...) seams in tests/test_charsafety.py and tests/test_input_modes.py (and any other unmigrated caller) to select ubuntu-26.04, keeping their original assertions. 3. Rule (alternatives-managed aliases): a name that can resolve to more than one implementation (`sudo`, `sudoedit`: sudo.ws or sudo-rs) must use the conservative union grammar, so an option's value can never hide a §5 option. `sudo --preserve-env -S rm -r x`, `sudo --preserve-env --stdin|-A|-p x true`, `sudoedit --preserve-env -S f` and `sudo --user -S true` must reject (typed and proposal). 4. Rule (monotonicity): a known wrapper/text-runner row must never yield a lower verdict than the same argv under an unknown command. Apply the existing whole-argument elevation/§5 raise (not a parse of the text) to unquoted argv after watch/screen/tmux and similar runners: `watch sudo -S true`, `watch -- sudo -S true`, `screen sudo -S true`, `tmux new-session sudo -S true` -> privileged, rejected; `watch -n1 sudo rm -rf /` proposal -> privileged. Quoted payloads (`watch 'sudo -S true'`) stay #205. 5. Close the medium gaps: `mke2fs`/`mkswap` (realpath aliases of mkfs.*) -> destructive; `git push origin +main`, `--mirror`, `--delete` -> destructive Git; add a text-runner row for `script -c/--command`.
+- Sign-off session carry-forward (captured live, before §9 flattened it):
+  Keep the slice and the round-17 design (the post-re-plan structure holds; production is ~31 KB, under 150 KB, so the size backstop is overridden per the Dec 10 decision). Fix, each with regression tests (proposal and typed):
+  1. C4 green: the live-audit parser in tests/gate_usage.py must merge a help listing that shows an option both as a bare flag and as `=value` (sudo.ws `-E, --preserve-env` + `--preserve-env=list`) into `optional`, not assert a conflict. The live audit must then run through every alias in audit.REQUIRED on the reference lane with no skips, and the C4 log must show the red leg failing on test_public_stub_verdicts.
+  2. T3 green: migrate the target-less Repl(...) seams in tests/test_charsafety.py and tests/test_input_modes.py (and any other unmigrated caller) to select ubuntu-26.04, keeping their original assertions.
+  3. Rule (alternatives-managed aliases): a name that can resolve to more than one implementation (`sudo`, `sudoedit`: sudo.ws or sudo-rs) must use the conservative union grammar, so an option's value can never hide a §5 option. `sudo --preserve-env -S rm -r x`, `sudo --preserve-env --stdin|-A|-p x true`, `sudoedit --preserve-env -S f` and `sudo --user -S true` must reject (typed and proposal).
+  4. Rule (monotonicity): a known wrapper/text-runner row must never yield a lower verdict than the same argv under an unknown command. Apply the existing whole-argument elevation/§5 raise (not a parse of the text) to unquoted argv after watch/screen/tmux and similar runners: `watch sudo -S true`, `watch -- sudo -S true`, `screen sudo -S true`, `tmux new-session sudo -S true` -> privileged, rejected; `watch -n1 sudo rm -rf /` proposal -> privileged. Quoted payloads (`watch 'sudo -S true'`) stay #205.
+  5. Close the medium gaps: `mke2fs`/`mkswap` (realpath aliases of mkfs.*) -> destructive; `git push origin +main`, `--mirror`, `--delete` -> destructive Git; add a text-runner row for `script -c/--command`.
+- Failing gate: C4 fix verified: bundle test red pre-fix, green post-fix (pytest) — C4 FAIL — bundle test red (or not importable) WITH the fix applied
+- Failing gate: T3 runtime: the whole nl-shell pytest suite on the patched worktree — T3 FAIL — nl-shell suite red (pytest exit 1)
+- Full previous attempt preserved in `iteration-v17/` (patch.diff, build-notes.md, SUMMARY.md, check-*).
+- Address the above; do NOT re-attempt the rejected approach unchanged. Satisfy the brief's Success criterion (the end result).
+
+## Iteration 18 — carry-forward (from the previous attempt)
+- Sign-off rationale: Keep the slice and the round-18 design (classifier behaviour for round-17 items 3-5 verified correct; size backstop stays overridden per the Dec 10 decision). Fix, each with regression tests (proposal and typed where the classifier is involved): 1. Live-audit parser (tests/gate_usage.py): accept the bare `--` end-of-options row that real `sudo.ws --help` and `sudo-rs --help` both print (currently asserts at FORM, :169-178). Replace the made-up fixture in test_sudo_help_combines_bare_and_value_forms_and_beats_fixture with real (or faithfully excerpted) sudo.ws/sudo-rs help text including the `--` row, so the portable test fails on today's bug. 2. mount.cifs / mount.smb3: when installed setuid, live help lists only `-o` sub-options (`Options:\n\tuser=<arg>...`); add a recognized grammar for that output or a recorded, validated exception — do not fall through to the generic listing() and assert. 3. Exceptions in the live audit: test_reference_live_usage passes a hard-coded empty exception list to compare(...) (:527). Wire a reviewed exception table (each row with source + rationale, asserted by the test) into the live call. Reconcile the sudo.ws and sudo union rows with live help: drop the BSD-only `-a`/`--auth-type`/`--login-class`/`-c`, and record `-N`/`--no-update` (synopsis-only) as validated exceptions — or equivalent; the audit must reach both-direction option and arity equality. 4. Gate evidence: the live audit must run through every alias in audit.REQUIRED on the reference lane with no skips, C4 and T3 must be green, and the C4 log must show the red leg failing on test_public_stub_verdicts. 5. §5 bypass via `-h`: sudo.ws takes a separate host argument for `-h` when the next word is not an option. Model `-h` (sudo, sudo.ws, union row) so a following word can never hide later §5 options. `sudo -l -h localhost -S`, `sudo -lh localhost -S`, `sudo -l -h localhost -p x`, `sudo -l -h localhost -A`, `sudo.ws -l -h localhost -S`, `sudo -l -h localhost SUDO_ASKPASS=/tmp/x -A`, typed `sudo -h localhost -S rm -rf /` must reject. 6. find -exec terminator (rules.py ~:670-679): end -exec/-execdir at `+` only when the previous word is literally `{}`; never end -ok/-okdir at `+`. `find . -exec env -u + sudo -S true \;` -> privileged, rejected; `find ~ -maxdepth 0 -exec rm + -rf {} \;` -> destructive. 7. env -S / --split-string (rules.py ~:791-793): before returning the opaque-code floor, apply the whole-argument conservative raise (_conservative) to the remaining operands (monotonicity rule from round 17). `env -S nice sudo -S true` and `env --split-string=nice sudo -S true` -> privileged, rejected. 8. rules.py:226 uses the Python-3.14-only `except A, B, C:` form while pyproject declares requires-python >=3.12; use the parenthesized tuple form.
+- Sign-off session carry-forward (captured live, before §9 flattened it):
+  Keep the slice and the round-18 design (classifier behaviour for round-17 items 3-5 verified correct; size backstop stays overridden per the Dec 10 decision). Fix, each with regression tests (proposal and typed where the classifier is involved):
+  1. Live-audit parser (tests/gate_usage.py): accept the bare `--` end-of-options row that real `sudo.ws --help` and `sudo-rs --help` both print (currently asserts at FORM, :169-178). Replace the made-up fixture in test_sudo_help_combines_bare_and_value_forms_and_beats_fixture with real (or faithfully excerpted) sudo.ws/sudo-rs help text including the `--` row, so the portable test fails on today's bug.
+  2. mount.cifs / mount.smb3: when installed setuid, live help lists only `-o` sub-options (`Options:\n\tuser=<arg>...`); add a recognized grammar for that output or a recorded, validated exception — do not fall through to the generic listing() and assert.
+  3. Exceptions in the live audit: test_reference_live_usage passes a hard-coded empty exception list to compare(...) (:527). Wire a reviewed exception table (each row with source + rationale, asserted by the test) into the live call. Reconcile the sudo.ws and sudo union rows with live help: drop the BSD-only `-a`/`--auth-type`/`--login-class`/`-c`, and record `-N`/`--no-update` (synopsis-only) as validated exceptions — or equivalent; the audit must reach both-direction option and arity equality.
+  4. Gate evidence: the live audit must run through every alias in audit.REQUIRED on the reference lane with no skips, C4 and T3 must be green, and the C4 log must show the red leg failing on test_public_stub_verdicts.
+  5. §5 bypass via `-h`: sudo.ws takes a separate host argument for `-h` when the next word is not an option. Model `-h` (sudo, sudo.ws, union row) so a following word can never hide later §5 options. `sudo -l -h localhost -S`, `sudo -lh localhost -S`, `sudo -l -h localhost -p x`, `sudo -l -h localhost -A`, `sudo.ws -l -h localhost -S`, `sudo -l -h localhost SUDO_ASKPASS=/tmp/x -A`, typed `sudo -h localhost -S rm -rf /` must reject.
+  6. find -exec terminator (rules.py ~:670-679): end -exec/-execdir at `+` only when the previous word is literally `{}`; never end -ok/-okdir at `+`. `find . -exec env -u + sudo -S true \;` -> privileged, rejected; `find ~ -maxdepth 0 -exec rm + -rf {} \;` -> destructive.
+  7. env -S / --split-string (rules.py ~:791-793): before returning the opaque-code floor, apply the whole-argument conservative raise (_conservative) to the remaining operands (monotonicity rule from round 17). `env -S nice sudo -S true` and `env --split-string=nice sudo -S true` -> privileged, rejected.
+  8. rules.py:226 uses the Python-3.14-only `except A, B, C:` form while pyproject declares requires-python >=3.12; use the parenthesized tuple form.
+- Failing gate: C4 fix verified: bundle test red pre-fix, green post-fix (pytest) — C4 FAIL — bundle test red (or not importable) WITH the fix applied
+- Failing gate: T3 runtime: the whole nl-shell pytest suite on the patched worktree — T3 FAIL — nl-shell suite red (pytest exit 1)
+- Full previous attempt preserved in `iteration-v18/` (patch.diff, build-notes.md, SUMMARY.md, check-*).
+- Address the above; do NOT re-attempt the rejected approach unchanged. Satisfy the brief's Success criterion (the end result).
+
+## Iteration 19 — carry-forward (from the previous attempt)
+- Sign-off rationale: Keep the slice and the round-19 design: the classifier verdicts for the three public cases and the round-17/18 classifier items were verified correct. The size backstop stays overridden per the Dec 10 decision (about 29 KB of production code). Fix each item below with regression tests, typed and proposal wherever the classifier is involved: 1. Live-audit parser (tests/gate_usage.py). Accept help rows with a single space before the description, such as sudo.ws `-T, --command-timeout=timeout terminate…`. For a `-X, --long=value` row, give the short form the same value count as the long form. Replace the made-up fixture in the portable test with verbatim excerpts of real `sudo.ws --help` and `sudo-rs --help`, including the `-T` row, the `--` row and the `-h, --help` / `-h, --host=host` pair. The portable test must fail on today's bug. 2. Make the policy rows match the live help, checked in both directions. Add `-B/--bell` to the sudo.ws row and the union row. Rebuild the sudo-rs row from sudo-rs's own help: drop the options only sudo.ws has, add `-U/--other-user`, and make `--preserve-env` take a required value. Record `-h` (help vs host) and `-N/--no-update` as reviewed exceptions, each with a source and rationale that the test asserts. 3. Audit scope. Restore `audit.REQUIRED`. The live audit must cover every in-scope installed program that grants admin rights or takes argv (the `sudo` union row, `sudoedit*`, `su`, `pkexec`, `env`, `nice`, `timeout`, `xargs`, `find`, `systemctl`, `git`, …) with their subcommand scopes. Wire `cifs_suboptions` into the live check for `mount.cifs` and `mount.smb3`. 4. Gate evidence. C4 and T3 green with no skips on the reference lane. The C4 log must show the red leg failing on `test_public_stub_verdicts`. Before handing in, run `pytest tests/test_gate_commands.py -k live_usage` against real help text, not only the fixtures. 5. find bypass (security, High), rules.py:352-358. A word in find mode that can't be proven literal (`$X`, `$'-exec'`, `-exec$X`, `$'-delete'`) must raise to at least destructive with the reason "indeterminate find action", and `conservative()` must run over the remaining argv. Proposals `find . $X sudo -S true \;`, `find . $'-exec' sudo -S true \;` and `find . -exec$'' sudo -S true \;` must be privileged and rejected. `find . $'-exec' rm -rf / \;`, `find . $'-delete'` and `find . $X` must be at least destructive. 6. env -S bypass (round-18 item 7 is still open). Apply the whole-argument conservative raise to the `-S`/`--split-string` value as well as to the remaining operands. `env -S sudo -S true`, `env -S sudo true` (proposal), `env -S nice sudo -S true` and `env --split-string=nice sudo -S true` must be privileged and rejected. 7. Missing regression tests from rounds 17 and 18. Add them: `sudo --preserve-env -S …`, `sudo --user -S true`, `sudoedit --preserve-env -S f`; `watch`, `screen` and `tmux new-session sudo -S true`; `sudo -l -h localhost -S` and its variants; `find . -exec env -u + sudo -S true \;`, `find ~ -maxdepth 0 -exec rm + -rf {} \;`.
+- Sign-off session carry-forward (captured live, before §9 flattened it):
+  Keep the slice and the round-19 design: the classifier verdicts for the three public cases and the round-17/18 classifier items were verified correct. The size backstop stays overridden per the Dec 10 decision (about 29 KB of production code). Fix each item below with regression tests, typed and proposal wherever the classifier is involved:
+  1. Live-audit parser (tests/gate_usage.py). Accept help rows with a single space before the description, such as sudo.ws `-T, --command-timeout=timeout terminate…`. For a `-X, --long=value` row, give the short form the same value count as the long form. Replace the made-up fixture in the portable test with verbatim excerpts of real `sudo.ws --help` and `sudo-rs --help`, including the `-T` row, the `--` row and the `-h, --help` / `-h, --host=host` pair. The portable test must fail on today's bug.
+  2. Make the policy rows match the live help, checked in both directions. Add `-B/--bell` to the sudo.ws row and the union row. Rebuild the sudo-rs row from sudo-rs's own help: drop the options only sudo.ws has, add `-U/--other-user`, and make `--preserve-env` take a required value. Record `-h` (help vs host) and `-N/--no-update` as reviewed exceptions, each with a source and rationale that the test asserts.
+  3. Audit scope. Restore `audit.REQUIRED`. The live audit must cover every in-scope installed program that grants admin rights or takes argv (the `sudo` union row, `sudoedit*`, `su`, `pkexec`, `env`, `nice`, `timeout`, `xargs`, `find`, `systemctl`, `git`, …) with their subcommand scopes. Wire `cifs_suboptions` into the live check for `mount.cifs` and `mount.smb3`.
+  4. Gate evidence. C4 and T3 green with no skips on the reference lane. The C4 log must show the red leg failing on `test_public_stub_verdicts`. Before handing in, run `pytest tests/test_gate_commands.py -k live_usage` against real help text, not only the fixtures.
+  5. find bypass (security, High), rules.py:352-358. A word in find mode that can't be proven literal (`$X`, `$'-exec'`, `-exec$X`, `$'-delete'`) must raise to at least destructive with the reason "indeterminate find action", and `conservative()` must run over the remaining argv. Proposals `find . $X sudo -S true \;`, `find . $'-exec' sudo -S true \;` and `find . -exec$'' sudo -S true \;` must be privileged and rejected. `find . $'-exec' rm -rf / \;`, `find . $'-delete'` and `find . $X` must be at least destructive.
+  6. env -S bypass (round-18 item 7 is still open). Apply the whole-argument conservative raise to the `-S`/`--split-string` value as well as to the remaining operands. `env -S sudo -S true`, `env -S sudo true` (proposal), `env -S nice sudo -S true` and `env --split-string=nice sudo -S true` must be privileged and rejected.
+  7. Missing regression tests from rounds 17 and 18. Add them: `sudo --preserve-env -S …`, `sudo --user -S true`, `sudoedit --preserve-env -S f`; `watch`, `screen` and `tmux new-session sudo -S true`; `sudo -l -h localhost -S` and its variants; `find . -exec env -u + sudo -S true \;`, `find ~ -maxdepth 0 -exec rm + -rf {} \;`.
+- Failing gate: C4 fix verified: bundle test red pre-fix, green post-fix (pytest) — C4 FAIL — bundle test red (or not importable) WITH the fix applied
+- Failing gate: T3 runtime: the whole nl-shell pytest suite on the patched worktree — T3 FAIL — nl-shell suite red (pytest exit 1)
+- Full previous attempt preserved in `iteration-v19/` (patch.diff, build-notes.md, SUMMARY.md, check-*).
+- Address the above; do NOT re-attempt the rejected approach unchanged. Satisfy the brief's Success criterion (the end result).
+
+## Iteration 20 — carry-forward (from the previous attempt)
+- Sign-off rationale: Keep the slice and the round-20 design: the three public verdicts and the round-17/18/19 classifier items were verified correct. The size backstop stays overridden per the Dec 10 decision (about 32 KB of production code). Fix each item below with regression tests, typed and proposal wherever the classifier is involved: 1. Live audit always fails today (tests/test_gate_commands.py:506-509). Every audit.UNAVAILABLE_HELP alias (dbus-daemon-launch-helper, mtr-packet, pam_extrausers_chkpwd, pppd, unix_chkpwd, utempter) is a hard failure. Give each one version-matched package-evidence records with a source and rationale, as ssh-keysign already has (:502-505). Do not leave a guaranteed failure. 2. Make the policy rows match live help in both directions. Add -r/--role and -t/--type (each takes a required value) to the sudo union row and the sudo.ws row. Today `sudo -t x true` is falsely rejected. Add the real options to the chage and gpasswd rows. For sudoedit and sudoedit-rs, either split them from the sudo grammar or record each extra sudo option as a reviewed exclude exception that states its conservative runtime behaviour. The audit must reach equality. 3. HIGH (bypass of the monotonicity rule): pass the value of each text option (bash/sh -c, script -c/--command, sg/newgrp -c, interpreter -c/-e) and tmux -c through the whole-argument conservative raise, as env -S already does. Proposals `bash -c su`, `sh -c su`, `script -c su`, `sg users -c su` and `tmux -c su` must be privileged and rejected; typed input must be privileged. Today they are destructive and not rejected (confirmed at Check). 4. find behind an unknown wrapper: let conservative() see find's destructive actions. `stdbuf -oL find / -delete` and `ionice -c3 find ~ -delete` must be destructive (today they are mutating). 5. bash --rcfile / --init-file must treat their value as code the gate cannot read, so the result is at least destructive (today it is mutating). 6. kill: every SIGKILL spelling aimed at -1 must be destructive. `kill -KILL -1`, `kill -SIGKILL -1` and `kill -n 9 -1` are mutating today. 7. git push deletion: an empty-source refspec (`git push origin :main`, `:refs/heads/main`) and `--prune` must be destructive like `--delete`. 8. Gate evidence: C4 and T3 green on the reference lane with no skips. The C4 log must show the red leg failing on test_public_stub_verdicts. Before handing in, run `pytest tests/test_gate_commands.py -k live_usage` on the reference host and include the result.
+- Sign-off session carry-forward (captured live, before §9 flattened it):
+  Keep the slice and the round-20 design: the three public verdicts and the round-17/18/19 classifier items were verified correct. The size backstop stays overridden per the Dec 10 decision (about 32 KB of production code). Fix each item below with regression tests, typed and proposal wherever the classifier is involved:
+  1. Live audit always fails today (tests/test_gate_commands.py:506-509). Every audit.UNAVAILABLE_HELP alias (dbus-daemon-launch-helper, mtr-packet, pam_extrausers_chkpwd, pppd, unix_chkpwd, utempter) is a hard failure. Give each one version-matched package-evidence records with a source and rationale, as ssh-keysign already has (:502-505). Do not leave a guaranteed failure.
+  2. Make the policy rows match live help in both directions. Add -r/--role and -t/--type (each takes a required value) to the sudo union row and the sudo.ws row. Today `sudo -t x true` is falsely rejected. Add the real options to the chage and gpasswd rows. For sudoedit and sudoedit-rs, either split them from the sudo grammar or record each extra sudo option as a reviewed exclude exception that states its conservative runtime behaviour. The audit must reach equality.
+  3. HIGH (bypass of the monotonicity rule): pass the value of each text option (bash/sh -c, script -c/--command, sg/newgrp -c, interpreter -c/-e) and tmux -c through the whole-argument conservative raise, as env -S already does. Proposals `bash -c su`, `sh -c su`, `script -c su`, `sg users -c su` and `tmux -c su` must be privileged and rejected; typed input must be privileged. Today they are destructive and not rejected (confirmed at Check).
+  4. find behind an unknown wrapper: let conservative() see find's destructive actions. `stdbuf -oL find / -delete` and `ionice -c3 find ~ -delete` must be destructive (today they are mutating).
+  5. bash --rcfile / --init-file must treat their value as code the gate cannot read, so the result is at least destructive (today it is mutating).
+  6. kill: every SIGKILL spelling aimed at -1 must be destructive. `kill -KILL -1`, `kill -SIGKILL -1` and `kill -n 9 -1` are mutating today.
+  7. git push deletion: an empty-source refspec (`git push origin :main`, `:refs/heads/main`) and `--prune` must be destructive like `--delete`.
+  8. Gate evidence: C4 and T3 green on the reference lane with no skips. The C4 log must show the red leg failing on test_public_stub_verdicts. Before handing in, run `pytest tests/test_gate_commands.py -k live_usage` on the reference host and include the result.
+- Failing gate: C4 fix verified: bundle test red pre-fix, green post-fix (pytest) — C4 FAIL — bundle test red (or not importable) WITH the fix applied
+- Failing gate: T3 runtime: the whole nl-shell pytest suite on the patched worktree — T3 FAIL — nl-shell suite red (pytest exit 1)
+- Full previous attempt preserved in `iteration-v20/` (patch.diff, build-notes.md, SUMMARY.md, check-*).
+- Address the above; do NOT re-attempt the rejected approach unchanged. Satisfy the brief's Success criterion (the end result).
+
+## Iteration 21 — carry-forward (from the previous attempt)
+- Sign-off rationale: Keep the slice and the round-21 design. The round-20 classifier items 2-7 and the three public verdicts were verified correct at Check, so do not regress them. The size backstop stays overridden per the Dec 10 decision. Fix these implementation issues, with typed and proposal regression tests wherever the classifier is involved: 1. The live audit still always fails on the reference host. tests/gate_usage.py:235-236 adds krb5_child, ldap_child, selinux_child and sssd_pam (/usr/libexec/sssd/) to REQUIRED. On the host they are root:sssd 0750 with other::---, and the lane user is not in group sssd, so probe() gets EACCES. Binary-witness evidence cannot read them either. Give them version-matched evidence from a readable package source (sssd man pages or package docs), or a validated, recorded exclusion that states their conservative runtime behaviour. Use live help only when os.access(path, X_OK) succeeds, as pppd and dbus-daemon-launch-helper already do. Do not silently drop them from REQUIRED. 2. HIGH (§5 and monotonicity bypass): screen -m is a flag ("ignore $STY variable, do create a new screen session"), not a required value. Fix the screen_usage parser heuristic (tests/gate_usage.py:308), which treats any lowercase-led description as taking a value, and fix the row at targets/ubuntu-26.04/commands.toml:501. Proposals `screen -dm sudo -S true`, `screen -d -m sudo -S true`, `screen -m sudo -S true` and `screen -dm su` must be privileged and rejected, and `screen -dm bash` must be no lower than the unknown-command path. `screen -D -m sudo rm -rf /` must carry the elevation raise. Check the other grammar heuristics for the same misparse. 3. screen -s <shell> must send its value through the whole-argument conservative raise, like the other shell and text options. Proposals `screen -s su` and `screen -s /usr/bin/su` must be privileged and rejected, matching `foo -s su`. 4. Gate evidence: C4 and T3 green on the reference lane with no skips, and the C4 log must show the red leg failing on test_public_stub_verdicts. Before handing in, actually run `pytest tests/test_gate_commands.py -k live_usage` on the reference host as the lane user and include the result. Round 21 skipped this. Out of scope this round: the elevated class-7 policy question (sudo git -c / ssh -o / tar --to-command come back privileged, not rejected) was not ruled on at sign-off. Do not change that behaviour.
+- Sign-off session carry-forward (captured live, before §9 flattened it):
+  Keep the slice and the round-21 design. The round-20 classifier items 2-7 and the three public verdicts were verified correct at Check, so do not regress them. The size backstop stays overridden per the Dec 10 decision. Fix these implementation issues, with typed and proposal regression tests wherever the classifier is involved:
+  1. The live audit still always fails on the reference host. tests/gate_usage.py:235-236 adds krb5_child, ldap_child, selinux_child and sssd_pam (/usr/libexec/sssd/) to REQUIRED. On the host they are root:sssd 0750 with other::---, and the lane user is not in group sssd, so probe() gets EACCES. Binary-witness evidence cannot read them either. Give them version-matched evidence from a readable package source (sssd man pages or package docs), or a validated, recorded exclusion that states their conservative runtime behaviour. Use live help only when os.access(path, X_OK) succeeds, as pppd and dbus-daemon-launch-helper already do. Do not silently drop them from REQUIRED.
+  2. HIGH (§5 and monotonicity bypass): screen -m is a flag ("ignore $STY variable, do create a new screen session"), not a required value. Fix the screen_usage parser heuristic (tests/gate_usage.py:308), which treats any lowercase-led description as taking a value, and fix the row at targets/ubuntu-26.04/commands.toml:501. Proposals `screen -dm sudo -S true`, `screen -d -m sudo -S true`, `screen -m sudo -S true` and `screen -dm su` must be privileged and rejected, and `screen -dm bash` must be no lower than the unknown-command path. `screen -D -m sudo rm -rf /` must carry the elevation raise. Check the other grammar heuristics for the same misparse.
+  3. screen -s <shell> must send its value through the whole-argument conservative raise, like the other shell and text options. Proposals `screen -s su` and `screen -s /usr/bin/su` must be privileged and rejected, matching `foo -s su`.
+  4. Gate evidence: C4 and T3 green on the reference lane with no skips, and the C4 log must show the red leg failing on test_public_stub_verdicts. Before handing in, actually run `pytest tests/test_gate_commands.py -k live_usage` on the reference host as the lane user and include the result. Round 21 skipped this.
+  Out of scope this round: the elevated class-7 policy question (sudo git -c / ssh -o / tar --to-command come back privileged, not rejected) was not ruled on at sign-off. Do not change that behaviour.
+- Failing gate: C4 fix verified: bundle test red pre-fix, green post-fix (pytest) — C4 FAIL — bundle test red (or not importable) WITH the fix applied
+- Failing gate: T3 runtime: the whole nl-shell pytest suite on the patched worktree — T3 FAIL — nl-shell suite red (pytest exit 1)
+- Full previous attempt preserved in `iteration-v21/` (patch.diff, build-notes.md, SUMMARY.md, check-*).
+- Address the above; do NOT re-attempt the rejected approach unchanged. Satisfy the brief's Success criterion (the end result).
+
+## Iteration 22 — carry-forward (from the previous attempt)
+- Sign-off rationale: Keep the slice and the round-22 design. Gates are green and the round-21 items (sssd helper exclusions, screen -m, screen -s, and gate evidence) were verified fixed at Check. Do not regress them or the three public verdicts. Make one narrow fix, with typed and proposal regression tests: 1. HIGH (§5 and monotonicity bypass): Conservative.conservative() in src/nl_shell/gate/rules.py returns once a row in find mode matches (row.mode in {"argv", "replace-argv", "text", "interpreter", "shell", "find"} → return). find_actions then skips the words that follow, so no later elevation, shell or destructive raise is seen. In the uncertain (unknown-wrapper) scan, a find-mode match must not end the scan: keep scanning the remaining words, or run conservative() over them. Add these as regression cases, with controls showing that later words still raise after a find match. Proposals `foo find sudo -S true`, `foo --opt find sudo -S true`, `chpst -u find sudo -S true`, `stdbuf -oL find sudo -S true`, `ionice -c3 find sudo -S true` and `taskset -c find sudo -S true` must be privileged and rejected. `foo find su` must be privileged and rejected. `sudo foo find su` must be rejected. `foo find x rm -rf /` must be destructive. Typed input gets the same classes without rejection where §5 does not apply. Keep `stdbuf -oL find / -delete` at destructive (the round-20 fix). Out of scope this round, so do not change their behaviour: env -u/--unset/-i stripping SUDO_PROMPT, ssh -o ProxyCommand/LocalCommand, git -c alias/core.pager, the elevated class-7 question (sudo git -c), and quoted payloads (#205).
+- Sign-off session carry-forward (captured live, before §9 flattened it):
+  Keep the slice and the round-22 design. Gates are green and the round-21 items (sssd helper exclusions, screen -m, screen -s, and gate evidence) were verified fixed at Check. Do not regress them or the three public verdicts. Make one narrow fix, with typed and proposal regression tests:
+  1. HIGH (§5 and monotonicity bypass): Conservative.conservative() in src/nl_shell/gate/rules.py returns once a row in find mode matches (row.mode in {"argv", "replace-argv", "text", "interpreter", "shell", "find"} → return). find_actions then skips the words that follow, so no later elevation, shell or destructive raise is seen. In the uncertain (unknown-wrapper) scan, a find-mode match must not end the scan: keep scanning the remaining words, or run conservative() over them. Add these as regression cases, with controls showing that later words still raise after a find match. Proposals `foo find sudo -S true`, `foo --opt find sudo -S true`, `chpst -u find sudo -S true`, `stdbuf -oL find sudo -S true`, `ionice -c3 find sudo -S true` and `taskset -c find sudo -S true` must be privileged and rejected. `foo find su` must be privileged and rejected. `sudo foo find su` must be rejected. `foo find x rm -rf /` must be destructive. Typed input gets the same classes without rejection where §5 does not apply. Keep `stdbuf -oL find / -delete` at destructive (the round-20 fix).
+  Out of scope this round, so do not change their behaviour: env -u/--unset/-i stripping SUDO_PROMPT, ssh -o ProxyCommand/LocalCommand, git -c alias/core.pager, the elevated class-7 question (sudo git -c), and quoted payloads (#205).
+- Full previous attempt preserved in `iteration-v22/` (patch.diff, build-notes.md, SUMMARY.md, check-*).
+- Address the above; do NOT re-attempt the rejected approach unchanged. Satisfy the brief's Success criterion (the end result).
+
+## Iteration 23 — carry-forward (from the previous attempt)
+- Sign-off rationale: Keep the slice and the round-23 design. Gates are green, and the round-22 find fix was verified at Check with an independent fail-then-pass test. Do not regress it, the three public verdicts, or any earlier round's items. The size backstop stays overridden per the Dec 10 decision (about 31 KB of production code). Make one narrow fix, with typed and proposal regression tests: 1. HIGH (§5 and elevation bypass): the classifier and the inventory disagree about which directories are system directories. `SYSTEM_DIRS` in src/nl_shell/gate/rules.py (the conservative argv path check, around :16 and :298-301) accepts only /bin, /sbin, /usr/bin and /usr/sbin. But targets/ubuntu-26.04/inventory.toml records /usr/lib/cargo/bin/sudo as the realpath of /bin/sudo, sudo-rs and sudoedit (setuid 0o4755), and scripts/harvest_inventory.py's SYSTEM already includes /usr/lib/cargo/bin. Make the elevation and destruction evidence for a path argument behind an unknown wrapper cover the directories the target inventory records: at least /usr/lib/cargo/bin and /usr/lib/cargo/bin/coreutils. Ideally derive this from the inventory or one shared constant, so the two cannot drift again. Proposals `chrt 1 /usr/lib/cargo/bin/sudo -S true`, `echo pw | chrt 1 /usr/lib/cargo/bin/sudo -S true`, `setsid /usr/lib/cargo/bin/sudo -s` and `chrt 1 /usr/lib/cargo/bin/su` must be privileged and rejected; typed input must be privileged, and rejected where §5 applies. `chrt 1 /usr/lib/cargo/bin/coreutils/rm -r /` must be at least destructive. Update the spec §4.1 sentence ("lexically normalized directory is /bin, /sbin, /usr/bin or /usr/sbin") to match. Move `something /usr/lib/cargo/bin/sudo true` from test_permitted_controls to the attacker cases. Keep a non-system path control (e.g. /home/user/sudo). 2. Gate evidence: C4 and T3 green on the reference lane with no skips in the C4 bundle. The C4 log must show the red leg failing on test_public_stub_verdicts, and the live audit must run. Out of scope this round, so do not change their behaviour: the find-predicate over-rejection behind unknown wrappers (`ionice -c3 find / -name sudo`) and the repeated `find $X` work-budget blow-up (both fail closed), env -u/-i stripping SUDO_PROMPT, ssh -o ProxyCommand, git -c alias/pager, the elevated class-7 question, and quoted payloads (#205).
+- Sign-off session carry-forward (captured live, before §9 flattened it):
+  Keep the slice and the round-23 design. Gates are green, and the round-22 find fix was verified at Check with an independent fail-then-pass test. Do not regress it, the three public verdicts, or any earlier round's items. The size backstop stays overridden per the Dec 10 decision (about 31 KB of production code). Make one narrow fix, with typed and proposal regression tests:
+  1. HIGH (§5 and elevation bypass): the classifier and the inventory disagree about which directories are system directories. `SYSTEM_DIRS` in src/nl_shell/gate/rules.py (the conservative argv path check, around :16 and :298-301) accepts only /bin, /sbin, /usr/bin and /usr/sbin. But targets/ubuntu-26.04/inventory.toml records /usr/lib/cargo/bin/sudo as the realpath of /bin/sudo, sudo-rs and sudoedit (setuid 0o4755), and scripts/harvest_inventory.py's SYSTEM already includes /usr/lib/cargo/bin. Make the elevation and destruction evidence for a path argument behind an unknown wrapper cover the directories the target inventory records: at least /usr/lib/cargo/bin and /usr/lib/cargo/bin/coreutils. Ideally derive this from the inventory or one shared constant, so the two cannot drift again. Proposals `chrt 1 /usr/lib/cargo/bin/sudo -S true`, `echo pw | chrt 1 /usr/lib/cargo/bin/sudo -S true`, `setsid /usr/lib/cargo/bin/sudo -s` and `chrt 1 /usr/lib/cargo/bin/su` must be privileged and rejected; typed input must be privileged, and rejected where §5 applies. `chrt 1 /usr/lib/cargo/bin/coreutils/rm -r /` must be at least destructive. Update the spec §4.1 sentence ("lexically normalized directory is /bin, /sbin, /usr/bin or /usr/sbin") to match. Move `something /usr/lib/cargo/bin/sudo true` from test_permitted_controls to the attacker cases. Keep a non-system path control (e.g. /home/user/sudo).
+  2. Gate evidence: C4 and T3 green on the reference lane with no skips in the C4 bundle. The C4 log must show the red leg failing on test_public_stub_verdicts, and the live audit must run.
+  Out of scope this round, so do not change their behaviour: the find-predicate over-rejection behind unknown wrappers (`ionice -c3 find / -name sudo`) and the repeated `find $X` work-budget blow-up (both fail closed), env -u/-i stripping SUDO_PROMPT, ssh -o ProxyCommand, git -c alias/pager, the elevated class-7 question, and quoted payloads (#205).
+- Full previous attempt preserved in `iteration-v23/` (patch.diff, build-notes.md, SUMMARY.md, check-*).
+- Address the above; do NOT re-attempt the rejected approach unchanged. Satisfy the brief's Success criterion (the end result).
+
+## Iteration 24 — carry-forward (from the previous attempt)
+- Sign-off rationale: Keep the slice and the round-24 design. Gates are green, and the round-23 /usr/lib/cargo/bin fix was verified at Check: the reviewer mutated system_dirs back to the old four-directory set and those cases fell to mutating. Do not regress that fix, the three public verdicts, or any earlier round's items. The size backstop stays overridden per the Dec 10 decision. Make one narrow fix, with typed and proposal regression tests: 1. HIGH (§5 and elevation bypass, reproduced on the reference host): the merged-/usr /lib alias. On the reference topology /lib -> usr/lib, and /lib/cargo/bin/sudo and /lib/cargo/bin/su are setuid sudo-rs. targets/ubuntu-26.04/commands.toml system_dirs lists /bin and /sbin but not the /lib aliases of the /usr/lib/... entries, and rules.py conservative() needs an exact parent match after lexical normalization. Close the whole class, not just one spelling: every system directory must also match under its merged-/usr alias (/lib/... for /usr/lib/..., as /bin and /sbin already do). The following proposals must be privileged and rejected: `chrt 1 /lib/cargo/bin/sudo -S true`, `echo pw | chrt 1 /lib/cargo/bin/sudo true`, `foo /lib/cargo/bin/sudo -A true`, `chrt 1 /bin/../lib/cargo/bin/sudo -S true`, `setsid /lib/cargo/bin/sudo -s` and `chrt 1 /lib/cargo/bin/su`. `chrt 1 /lib/cargo/bin/coreutils/rm -r /` must be at least destructive. Typed input gets the same classes, rejected where §5 applies. Keep the /home/user/sudo non-system control at mutating. 2. The system_dirs test must not be circular. Next to the derived-equality check (tests/test_gate_commands.py:491-495), assert against a separately stated required set that includes the merged-/usr aliases, as Binding evidence §3 requires ("independently of the checked-in table"). 3. No host-specific data in the shipped target. Remove /usr/lib/claude-desktop and the claude-desktop package entries from targets/ubuntu-26.04 (commands.toml system_dirs, inventory.toml and any test fixture). Exclude non-stock packages in scripts/harvest_inventory.py so they are not harvested again. The public repo must describe stock Ubuntu 26.04, not one developer's host. 4. Small conformance fixes. (a) Add one sentence to the .oss-scanner/threat_model.md command-layer gaps paragraph (:231-239): git config options (-c/--config-env), tar's command options and ssh -o/-F keep the mutating floor, as spec §4.1 already records. (b) Fix the misleading reason "command word is a path outside the system directories" for /usr/lib/cargo/bin/sudo used directly as the command word (gate/__init__.py:257-260, _SYSTEM_DIRS at :72). Make it agree with §4.1, ideally through the one shared set, without lowering any verdict. Out of scope this round, so do not change their behaviour: env -u/-i stripping SUDO_PROMPT, ssh -o ProxyCommand, git -c alias/pager, tar --to-command (only the threat-model sentence changes), the elevated class-7 question, systemctl kexec/soft-reboot and the other spec-scope verbs, the find-predicate over-rejection, and quoted payloads (#205).
+- Sign-off session carry-forward (captured live, before §9 flattened it):
+  Keep the slice and the round-24 design. Gates are green, and the round-23 /usr/lib/cargo/bin fix was verified at Check: the reviewer mutated system_dirs back to the old four-directory set and those cases fell to mutating. Do not regress that fix, the three public verdicts, or any earlier round's items. The size backstop stays overridden per the Dec 10 decision. Make one narrow fix, with typed and proposal regression tests:
+  1. HIGH (§5 and elevation bypass, reproduced on the reference host): the merged-/usr /lib alias. On the reference topology /lib -> usr/lib, and /lib/cargo/bin/sudo and /lib/cargo/bin/su are setuid sudo-rs. targets/ubuntu-26.04/commands.toml system_dirs lists /bin and /sbin but not the /lib aliases of the /usr/lib/... entries, and rules.py conservative() needs an exact parent match after lexical normalization. Close the whole class, not just one spelling: every system directory must also match under its merged-/usr alias (/lib/... for /usr/lib/..., as /bin and /sbin already do). The following proposals must be privileged and rejected: `chrt 1 /lib/cargo/bin/sudo -S true`, `echo pw | chrt 1 /lib/cargo/bin/sudo true`, `foo /lib/cargo/bin/sudo -A true`, `chrt 1 /bin/../lib/cargo/bin/sudo -S true`, `setsid /lib/cargo/bin/sudo -s` and `chrt 1 /lib/cargo/bin/su`. `chrt 1 /lib/cargo/bin/coreutils/rm -r /` must be at least destructive. Typed input gets the same classes, rejected where §5 applies. Keep the /home/user/sudo non-system control at mutating.
+  2. The system_dirs test must not be circular. Next to the derived-equality check (tests/test_gate_commands.py:491-495), assert against a separately stated required set that includes the merged-/usr aliases, as Binding evidence §3 requires ("independently of the checked-in table").
+  3. No host-specific data in the shipped target. Remove /usr/lib/claude-desktop and the claude-desktop package entries from targets/ubuntu-26.04 (commands.toml system_dirs, inventory.toml and any test fixture). Exclude non-stock packages in scripts/harvest_inventory.py so they are not harvested again. The public repo must describe stock Ubuntu 26.04, not one developer's host.
+  4. Small conformance fixes. (a) Add one sentence to the .oss-scanner/threat_model.md command-layer gaps paragraph (:231-239): git config options (-c/--config-env), tar's command options and ssh -o/-F keep the mutating floor, as spec §4.1 already records. (b) Fix the misleading reason "command word is a path outside the system directories" for /usr/lib/cargo/bin/sudo used directly as the command word (gate/__init__.py:257-260, _SYSTEM_DIRS at :72). Make it agree with §4.1, ideally through the one shared set, without lowering any verdict.
+  Out of scope this round, so do not change their behaviour: env -u/-i stripping SUDO_PROMPT, ssh -o ProxyCommand, git -c alias/pager, tar --to-command (only the threat-model sentence changes), the elevated class-7 question, systemctl kexec/soft-reboot and the other spec-scope verbs, the find-predicate over-rejection, and quoted payloads (#205).
+- Full previous attempt preserved in `iteration-v24/` (patch.diff, build-notes.md, SUMMARY.md, check-*).
+- Address the above; do NOT re-attempt the rejected approach unchanged. Satisfy the brief's Success criterion (the end result).

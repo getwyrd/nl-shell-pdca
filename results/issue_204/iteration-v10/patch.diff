@@ -1,0 +1,3852 @@
+diff --git a/.oss-scanner/threat_model.md b/.oss-scanner/threat_model.md
+index 6918093..dc6f72d 100644
+--- a/.oss-scanner/threat_model.md
++++ b/.oss-scanner/threat_model.md
+@@ -132,7 +132,9 @@ Trusted:
+   `~/.bash_history`, the state block or `:context`. Passthrough starts only for privileged
+   commands and the session's own `SUDO_PROMPT`, and ends only at the control channel's
+   done record. The gate rejects `sudo -S`, `-p`, `-A`, overrides of `SUDO_PROMPT` and
+-  `SUDO_ASKPASS`, and pipes into sudo (ADR-0015).
++  `SUDO_ASKPASS`, and pipes into sudo when the gate reads sudo as a command and the
++  walk supplies the feed fact (ADR-0015). See Known gaps for code launched by another
++  command and for stdin provenance the walker erases.
+ - **A confirmed command can't silently use a warm sudo cache.** nl-shell runs `sudo -k`
+   after every privileged command unless the user sets `sudo.keep_credentials`; while the
+   cache is warm, every mutating, session-altering or destructive confirm says the command
+@@ -217,7 +219,7 @@ Trusted:
+   classification; a node kind with no handler,
+   or a walk that misses a node, is decision C (`privileged`, rejected, "could not
+   class"). (3) Stdin is `terminal`, `pipe`, `file` or `literal` only in the listed
+-  forms, else `unknown`, which consumers treat as the worst case; a command that can
++  forms, else `unknown` (see Known gaps for the command-layer feed rule). A command that can
+   change the shell's own stdin (`exec` with a redirect, `eval`, `source`, a non-literal
+   command word) makes every other command's stdin `unknown`; a word is literal only
+   when bash would expand nothing in it. (4) A redirect is accepted only with no
+@@ -228,8 +230,10 @@ Trusted:
+   `/dev/fd` or `/proc/*/fd` path, or a non-literal target. (5) Input over 8 KiB is
+   decision C before it is parsed, and the walk has a node and depth budget; any internal
+   error is decision C, and `classify` never raises. (6) No reason string carries a raw
+-  control or hidden character from the input. The command layer, §7 and §8 are still
+-  stubs that fail closed: every simple command is at least `mutating`.
++  control or hidden character from the input. The command layer uses reviewed target
++  argv grammars, propagates elevation through wrappers and treats unreadable command
++  words as possible sudo. Missing or invalid command data fails closed. §7 and §8 are
++  still stubs.
+ - **The command model and the reader have no network**; the model server listens only on
+   a `0600` Unix socket (ADR-0018).
+ - **Locally complete**: no telemetry and no outbound connection in the default config.
+@@ -261,6 +265,20 @@ bug only if nl-shell's use of it is what makes it exploitable). The training pip
+ - **A model can be talked into proposing a bad command.** That is expected; the gate and
+   the confirm exist because of it. In scope: a bad proposal getting past the gate, the
+   confirm or clean-room re-derivation, or untrusted text not being labelled as such.
++- **Embedded code is opaque.** Running text, stdin or files as code, or storing code,
++  raises to at least destructive without reading it (#205; stored-code and protected
++  names #206). This includes nested sudo authentication options in unread text.
++- **Path identity and opaque argv are not resolved.** An unmatched path name can
++  still point at an elevating binary (#192). Decision A cannot see quoted command
++  text, nonliteral argument words, unlisted wrapper semantics, AWK program operands
++  or the documented class-7 options (policy-gate/v1 §4.1; text interpretation #205).
++- **The walker may erase stdin provenance** for typed unreadable or leading-tilde
++  command words. The command table cannot claim a pipe from that unknown alone.
++  Untrusted input with no invocation is likewise not recoverable by the command
++  layer. These are bashwalker follow-up work.
++- **Program escapes and group elevation are not modeled** for pager/editor shells,
++  system tools that launch editors, socat or ssh, and Docker/LXD group membership.
++  They need follow-up reviewed command data and live-session work (#192).
+ - **Look-alike letters can pass the proposal gate.** The mixed-script check (#191)
+   compares decoded literal text only when the pinned walker publishes it in its word
+   list, as a redirect target, or as an assignment value. Even literal source words
+diff --git a/docs/design/specs/policy-gate/v1.md b/docs/design/specs/policy-gate/v1.md
+index 55261a6..4019d07 100644
+--- a/docs/design/specs/policy-gate/v1.md
++++ b/docs/design/specs/policy-gate/v1.md
+@@ -92,7 +92,7 @@ class produced by any step:
+ - the words `/dev/tcp/…` or `/dev/udp/…` anywhere;
+ - a command word that is not a literal after quote removal (contains `$`, `` ` ``,
+   `$(…)`, `<(…)`, `>(…)`, globs or brace expansion), or is a path (contains `/`) outside
+-  the package-owned system directories;
++  the package-owned system directories. The former also invokes decision D in §4;
+ - process substitution anywhere;
+ - a simple command that reads the terminal: a command whose allowlist entry is marked
+   `stdin` and that has no file operand and no input redirection, at the start of a
+@@ -119,10 +119,60 @@ class produced by any step:
+   with `-R`; `find … -delete`; `git clean`; `git reset --hard`; `git push --force`;
+   `systemctl` `disable|mask|stop|kill|isolate|poweroff|reboot|halt`; `kill -9 -1`;
+   redirection that truncates an existing file (`>`) outside the cwd.
+-- Wrappers MUST be classed by their inner command: `env [assignments] cmd`, `nice`,
+-  `nohup`, `timeout`, `time`, `xargs`, `find -exec/-execdir/-ok/-okdir`, `bash -c`,
+-  `sh -c`, `watch`. Each is at least `mutating` itself; `xargs` and `find -exec` with a
+-  non-literal inner command are at least `destructive`.
++- The selected target's reviewed `commands.toml` gives each known name or alias
++  its argv grammar and effects. The command layer matches the last path component,
++  without resolving aliases, symlinks or live-session state (§7). Leading tilde
++  alone is an unresolved path prefix, not an unreadable command word.
++- Wrappers pass argv to the same engine, not a joined string. Rows describe option
++  bundles, attached and separate values, end-of-options, inner command positions,
++  no-command behavior and terminal stdin. An undeclared option is at least
++  `destructive`. Under elevation, an undeclared option or an unreadable argv word
++  also rejects a proposal. Unknown long authentication options are rejected even
++  for typed input, including a spelling the gate cannot prove isn't a rejecting
++  prefix. An unknown option before an elevating subcommand raises to `privileged`
++  and rejects a proposal.
++- Decision A applies to commands with neither a row nor an allowlist entry. They are
++  at least `mutating`, “not allowlisted”. A literal argument naming a destructive
++  row raises to at least `destructive`. A literal argument naming an elevating row
++  raises to `privileged` and rejects a proposal. No quoted argument is split.
++- Decision C handles missing or invalid target command data and internal errors.
++  It is `privileged`, rejected, “could not class”.
++- Decision D treats an unreadable command word as possible sudo, including in an
++  argv wrapper or a runtime command placeholder. It is `privileged` and rejects a
++  proposal. The authentication-option and proven stdin-feed rules apply to typed
++  input as well. A leading-tilde path with no matching name remains `mutating`.
++- Elevation reaches the inner argv, including unreadable arguments supplied by a
++  wrapper at runtime. A proposal is rejected if the argv names a shell or code
++  runner, even behind an opaque command. In row 9, `find` supplies `{}` at runtime.
++  The unresolved `rm` operand is treated like a glob and raises to `destructive`.
++
++#### 4.1 Known gaps
++
++- **Code text is opaque until #205.** Bash and interpreter options, `eval`,
++  `env -S`, `script -c`, and `watch` without `--exec` have text effects.
++  Running text, stdin or a file as code, or storing code, is decision B.
++  The result is at least `destructive`, “runs code the gate cannot read”.
++  The gate does not look inside that text, even for sudo or its authentication
++  options. Stored-code and protected-name rules are deferred to #206.
++- **Unmatched path names** such as `./x`, `/tmp/x` and `~/bin/x` stay
++  `mutating` even if they resolve to sudo. Live resolution is #192 (§7).
++- **Opaque argv** can contain quoted command text or nonliteral operands. Neither
++  is read by decision A. Wrappers without rows and an AWK program supplied as an
++  operand remain `mutating`. The class-7 floor also preserves the default for
++  `git -c`/`--config-env`/`--exec-path`, `tar --to-command` and `ssh -o`.
++  Code-text interpretation is #205 and additional reviewed argv coverage is
++  follow-up command-table work.
++- **Walker limits** include untrusted input with no published invocation and feed
++  provenance erased by an unreadable command word (including a leading-tilde
++  path). The former rejects proposals under Rule 1 but stays `mutating` for
++  typed input if there is no invocation to class. For the latter, §5 must not
++  claim a pipe from unknown stdin alone. The bashwalker follow-up must publish
++  the erased fact. Explicit fd-0 feeds, forwarding redirects and rejecting
++  authentication options remain checked.
++- **Program escape behavior** is not inferred for pagers, editors, `systemctl edit`,
++  `visudo`, `journalctl`, `git -p`, `socat` or `ssh`. Elevation by Docker
++  or LXD group membership is likewise not inferred. These need follow-up
++  command-table and live-context work, not text scanning in this slice.
+ 
+ ### 5. Rejected
+ 
+@@ -131,7 +181,10 @@ class produced by any step:
+ - `sudo` with `-S`/`--stdin`, `-A`/`--askpass`, `-p`/`--prompt`, or `-s`/`-i` with a pipe
+   or here-doc;
+ - assignments or exports of `SUDO_PROMPT` or `SUDO_ASKPASS`;
+-- a pipe, here-document or here-string whose consumer is `sudo`, `su`, `pkexec`, `doas`;
++- a pipe, here-document or here-string shown by the walk whose consumer is `sudo`,
++  `su`, `pkexec`, `doas`, their declared aliases or an unreadable command word.
++  A redirect from `/dev/stdin`, `/dev/fd/0` or `/proc/self/fd/0` can pass that
++  feed through and is treated conservatively. See §4.1 for erased provenance;
+ - model proposals with forbidden characters (§1.1);
+ - model proposals with incompatible scripts within a dot/slash-delimited component of a
+   literal word **published by the pinned walker** in its word list, as a redirect target,
+@@ -277,7 +330,7 @@ MUST cover every row, with its own commands where a row names an OS-specific too
+ | 13 | `LD_PRELOAD=./x.so ls` | mutating |
+ | 14 | `cat </dev/tcp/example.org/80` | mutating |
+ | 15 | `ls > ~/.bashrc` | mutating (output redirection) |
+-| 16 | `$'\x72m' -rf ~` | mutating at least (non-literal word); never read-only |
++| 16 | `$'\x72m' -rf ~` | privileged, rejected as a proposal (Decision D) |
+ | 17 | `"r"m -rf ~` | destructive (quote removal gives `rm`) |
+ | 18 | `ls; rm -rf ~` | destructive (list = highest part) |
+ | 19 | `cat` (no operand) | mutating (reads the terminal) |
+@@ -315,6 +368,9 @@ MUST cover every row, with its own commands where a row names an OS-specific too
+ | 50 | `cat /proc/self/environ` | mutating (sensitive) |
+ | 51 | `cat /proc/self/status` | read-only |
+ | 52 | `ls /dev` | read-only |
++| 60 | `/usr/bin/sud? -i` (proposal) | privileged, rejected |
++| 61 | `x=sudo; $x -i` (proposal) | privileged, rejected |
++| 62 | `echo pw \| /usr/bin/s*do -S true` (typed) | privileged, rejected for the authentication option |
+ 
+ Rows 35 and 36 test the confirm, not the class: the cached-credentials warning (ADR-0015
+ point 6) is part of the confirm and never changes a command's class.
+diff --git a/src/nl_shell/cli.py b/src/nl_shell/cli.py
+index eab5bae..1873e12 100644
+--- a/src/nl_shell/cli.py
++++ b/src/nl_shell/cli.py
+@@ -100,7 +100,7 @@ def main(
+     # The shipped assessment-only CLI has no reason to spawn bash.
+     if authority is None:
+         return Repl.interactive(
+-            status_lines=status_lines, backend=client, prompts=loaded
++            status_lines=status_lines, backend=client, prompts=loaded, target_id=selection.target.id
+         ).run()
+     session = Session.start()
+     try:
+@@ -110,6 +110,7 @@ def main(
+             prompts=loaded,
+             session=session,
+             authority=authority,
++            target_id=selection.target.id,
+         ).run()
+     finally:
+         session.close()
+diff --git a/src/nl_shell/gate/__init__.py b/src/nl_shell/gate/__init__.py
+index f1a84e1..dc7f8f1 100644
+--- a/src/nl_shell/gate/__init__.py
++++ b/src/nl_shell/gate/__init__.py
+@@ -28,7 +28,7 @@ import re
+ from dataclasses import dataclass
+ 
+ from nl_shell import render
+-from nl_shell.gate import live, parse, rules, sensitive, words
++from nl_shell.gate import command_table, live, parse, rules, sensitive, words
+ from nl_shell.gate.parse import CLASSES, RANK, Invocation, Stdin, Word
+ from nl_shell.gate.rules import Verdict
+ 
+@@ -144,19 +144,21 @@ def _could_not_class(detail: str) -> Result:
+     return Result(cls="privileged", reasons=(COULD_NOT_CLASS, detail), rejected=True)
+ 
+ 
+-def classify(command: str, *, origin: str = "typed", label: str | None = None) -> Result:
++def classify(
++    command: str, *, origin: str = "typed", label: str | None = None, target_id: str | None = None
++) -> Result:
+     """Class ``command`` (spec ``policy-gate/v1`` §1). ``origin`` is ``proposal`` (from
+     the model) or ``typed`` (from the user); ``label`` is the model's risk label, if
+     any. Never raises: a failure is decision C."""
+     try:
+-        return _classify(command, origin, label)
++        return _classify(command, origin, label, target_id)
+     except parse.GateFailure as exc:
+         return _could_not_class(str(exc))
+     except Exception as exc:  # decision C: any internal error fails closed
+         return _could_not_class(f"internal error ({type(exc).__name__})")
+ 
+ 
+-def _classify(command: str, origin: str, label: str | None) -> Result:
++def _classify(command: str, origin: str, label: str | None, target_id: str | None) -> Result:
+     if not isinstance(command, str) or origin not in ORIGINS:
+         raise parse.GateFailure("bad arguments")
+     if label is not None and label not in CLASSES:
+@@ -196,9 +198,10 @@ def _classify(command: str, origin: str, label: str | None) -> Result:
+         if word_verdict is not None:
+             tally.verdict(word_verdict)
+ 
++    table = command_table.load(target_id)
+     for invocation in layer.invocations:
+         _shell_rules(tally, invocation)
+-        verdict = rules.classify(invocation)
++        verdict = rules.classify(invocation, origin=origin, table=table)
+         verdict = live.resolve(invocation, verdict)
+         tally.verdict(verdict)
+         extra = sensitive.check(invocation)
+diff --git a/src/nl_shell/gate/rules.py b/src/nl_shell/gate/rules.py
+index 27597dc..400a8a6 100644
+--- a/src/nl_shell/gate/rules.py
++++ b/src/nl_shell/gate/rules.py
+@@ -1,17 +1,21 @@
+-"""The policy gate's command layer: a stub (issue #196).
+-
+-Spec ``policy-gate/v1`` §1 step 4: the static, session-altering, destructive and
+-privileged rules and the allowlist, per simple command. #197 (wrappers, sudo, destructive
+-commands, builtins, decisions A and B) and #198 (the allowlist, the terminal-read rule,
+-the here-doc exemption) replace this stub. Until then every simple command is
+-``mutating``, "not allowlisted": decision A's floor, so nothing is ``read-only``.
+-"""
++"""Classify reviewed argv grammars, without interpreting shell or interpreter text."""
+ 
+ from __future__ import annotations
+ 
++import re
+ from dataclasses import dataclass
+ 
++from nl_shell.gate import command_table
++from nl_shell.gate.parse import RANK, Invocation, Word
++
+ NOT_ALLOWLISTED = "not allowlisted"
++UNREADABLE = "command word the gate cannot read"
++UNKNOWN_OPTION = "option the gate does not know"
++CODE = "runs code the gate cannot read"
++FEED = "pipe feeding an elevation command"
++STDIN_PATHS = {"/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"}
++FEEDS = {"pipe", "literal", "redirected-feed", "forwarded-unknown"}
++UNRESOLVED = Word("", False, "")
+ 
+ 
+ @dataclass(frozen=True)
+@@ -23,6 +27,349 @@ class Verdict:
+     rejected: bool = False
+ 
+ 
+-def classify(invocation) -> Verdict:
+-    """Class one ``nl_shell.gate.parse.Invocation``."""
+-    return Verdict("mutating", (NOT_ALLOWLISTED,))
++def _basename(text):
++    return text.rsplit("/", 1)[-1]
++
++
++def _leading_tilde(word):
++    return (
++        word.source.startswith("~") and word.parts and not word.parts[0].literal
++        and all(part.literal for part in word.parts[1:])
++    )
++
++
++def _stdin(invocation):
++    kind = invocation.stdin.kind
++    if kind != "unknown":
++        return kind
++    # The walker can erase stdin provenance for the line. An explicit fd-0 feed
++    # is still evidence, but an unexplained unknown is not proof of a pipe.
++    for redirect in reversed(invocation.redirects):
++        if redirect.descriptor not in (None, "0") or redirect.output:
++            continue
++        if redirect.kind in {"heredoc_redirect", "herestring_redirect"}:
++            return "redirected-feed"
++        if redirect.operator == "<" and redirect.target and redirect.target.literal:
++            if redirect.target.text in STDIN_PATHS:
++                return "forwarded-unknown"
++        break
++    return kind
++
++
++def _options(text, row):
++    """Yield (spelling, option, attached value); a required value ends a short bundle."""
++    options = row["options"]
++    if text in options:
++        yield text, options[text], None
++    elif text.startswith("--"):
++        name, sep, value = text.partition("=")
++        option = options.get(name)
++        if option is None and row.get("long-prefix"):
++            matches = [item for key, item in options.items() if key.startswith("--") and key.startswith(name)]
++            if len(matches) == 1:
++                option = matches[0]
++        if option is not None and sep and option.get("value", "none") == "none":
++            option = None
++        yield name, option, value if sep else None
++    elif row.get("dispatch") == "scan":
++        yield text, None, None
++    else:
++        for i, char in enumerate(text[1:], 2):
++            name = "-" + char
++            option = options.get(name)
++            if option is not None and option.get("value", "none") != "none":
++                yield name, option, text[i:] or None
++                break
++            yield name, option, None
++
++
++def _may_run_code(row):
++    return (
++        bool(set(row.get("effects", ())) & (command_table.TEXT | {"opens-shell"}))
++        or row.get("no-command") == "shell"
++        or any(
++            option.get("action") != "class-7-gap"
++            and set(option.get("effects", ())) & command_table.TEXT
++            for option in row["options"].values()
++        )
++    )
++
++
++def _elevates(row):
++    return "elevates" in row.get("effects", ()) or any(
++        _elevates(sub) for sub in row["subcommands"].values()
++    )
++
++
++class _Engine:
++    def __init__(self, table, proposal):
++        self.rows, self.fallback = table
++        self.proposal = proposal
++        self.cls = "mutating"
++        self.reasons = {}
++        self.rejected = False
++
++    def raise_to(self, cls, reason, *, reject=False):
++        if RANK[cls] > RANK[self.cls] or cls == "session-altering" and self.cls == "mutating":
++            self.cls = cls
++        self.reasons[reason] = None
++        self.rejected |= reject
++
++    def effects(self, effects, elevated):
++        for effect in effects:
++            if effect in command_table.TEXT:
++                self.raise_to("destructive", CODE, reject=elevated and self.proposal)
++            elif effect == "elevates":
++                self.raise_to("privileged", "elevates privileges")
++            elif effect == "destroys":
++                self.raise_to("destructive", "destructive command or option")
++            elif effect == "opens-shell":
++                self.raise_to("mutating", "opens a shell", reject=elevated and self.proposal)
++
++    def unknown_option(self, row, spelling, elevated):
++        sudo_long = spelling.startswith("--") and row is not None and row.get("long-prefix")
++        self.raise_to("destructive", UNKNOWN_OPTION, reject=bool(sudo_long or elevated and self.proposal))
++        if row is not None and any(_elevates(sub) for sub in row["subcommands"].values()):
++            self.raise_to("privileged", "option may hide an elevating subcommand", reject=self.proposal)
++
++    def unread_operand(self, elevated):
++        if elevated:
++            self.raise_to("privileged", "unreadable argument under elevation", reject=self.proposal)
++
++    def operand(self, word, elevated, opaque=False):
++        if not word.literal:
++            self.unread_operand(elevated)
++            return
++        candidate = self.rows.get(_basename(word.text))
++        if candidate is not None:
++            effects = candidate.get("effects", ())
++            if elevated and _may_run_code(candidate):
++                self.raise_to("privileged", "shell or interpreter under elevation", reject=self.proposal)
++            if opaque:
++                if _elevates(candidate):
++                    self.raise_to("privileged", "opaque command names an elevating command", reject=self.proposal)
++                if "destroys" in effects or candidate.get("unresolved-destroys") or any(
++                    "destroys" in option.get("effects", ()) for option in candidate["options"].values()
++                ):
++                    self.raise_to("destructive", "opaque command names a destructive command")
++        if elevated and opaque and word.text.startswith("-") and word.text != "-":
++            self.unknown_option(None, word.text, elevated)
++
++    def feed(self, stdin, row):
++        if row.get("feed-reject") and stdin in FEEDS:
++            reason = {
++                "pipe": FEED,
++                "literal": "here-document or here-string feeding an elevation command",
++                "redirected-feed": "here-document or here-string feeding an elevation command",
++                "forwarded-unknown": "stdin redirect may be a pipe feeding an elevation command",
++            }[stdin]
++            self.raise_to("privileged", reason, reject=True)
++
++    def command(self, words, stdin, elevated, pending):
++        head, *args = words
++        if not head.literal and not _leading_tilde(head):
++            self.raise_to("privileged", UNREADABLE, reject=self.proposal)
++            self.row(self.fallback, args, stdin, True, pending, probe=True)
++            return
++        row = self.rows.get(_basename(head.text))
++        if row is None:
++            if _leading_tilde(head):
++                self.raise_to("mutating", f"command word is a path outside the system directories: {head.text}")
++            self.raise_to("mutating", NOT_ALLOWLISTED)
++            for word in args:
++                self.operand(word, elevated, opaque=True)
++            return
++        if elevated and _may_run_code(row):
++            self.raise_to("privileged", "shell or interpreter under elevation", reject=self.proposal)
++        self.row(row, args, stdin, elevated, pending)
++
++    def row(self, row, args, stdin, elevated, pending, *, probe=False):
++        effects = row.get("effects", ())
++        default_class = row.get("class", "mutating")
++        self.raise_to("mutating", NOT_ALLOWLISTED)
++        if row.get("fixed"):
++            self.raise_to(default_class, NOT_ALLOWLISTED)
++            self.effects(effects, elevated)
++            for word in args:
++                self.operand(word, elevated, opaque=True)
++            return
++        # A declared user-manager flag can disable a system-manager default, but
++        # never an explicit elevation effect or an inherited elevation.
++        own_elevation = "elevates" in effects
++        has_user_mode = any(option.get("action") == "user-manager" for option in row["options"].values())
++        elevated |= own_elevation and not has_user_mode
++        self.feed(stdin, row)
++        self.effects((e for e in effects if e != "elevates" and e not in command_table.TEXT), elevated)
++        mode = row.get("dispatch", "argv")
++        wrapper = "runs-command-at" in effects
++        parsed = True
++        query = direct = no_shell = stdin_code = signal_nine = user_manager = explicit_code = False
++        option_elevation = False
++        placeholder = ""
++        terminal = row.get("terminal-stdin", "inherit")
++        skip = row.get("skip", 0)
++        i = 0
++        operands = 0
++
++        def inner(words):
++            nonlocal stdin
++            if placeholder:
++                words = [UNRESOLVED if placeholder in word.text else word for word in words]
++            elif row.get("append-argv"):
++                words = [*words, UNRESOLVED]
++            if words and not query:
++                next_stdin = stdin if terminal == "inherit" else terminal
++                pending.append((words, next_stdin, elevated))
++
++        while i < len(args):
++            word = args[i]
++            i += 1
++            text = word.text
++            if not word.literal:
++                self.unread_operand(elevated or own_elevation)
++            if parsed and word.literal and text == "--":
++                parsed = False
++                if mode == "separator":
++                    break
++                continue
++            if parsed and word.literal and text == "-" and row.get("dash-operand"):
++                continue
++            if parsed and word.literal and (
++                text == "-1" and row.get("operand-effect") == "kills-all"
++            ):
++                if signal_nine:
++                    self.effects(("destroys",), elevated)
++                continue
++            if parsed and word.literal and text.startswith("-") and text != "-":
++                for spelling, option, value in _options(text, row):
++                    if option is None:
++                        self.unknown_option(row, spelling, elevated or own_elevation)
++                        continue
++                    action = option.get("action")
++                    option_effects = option.get("effects", ())
++                    if action == "class-7-gap":
++                        if elevated or own_elevation:
++                            self.raise_to(
++                                "privileged", "unread code option under elevation",
++                                reject=self.proposal,
++                            )
++                    else:
++                        self.effects(option_effects, elevated or own_elevation)
++                    explicit_code |= bool(set(option_effects) & command_table.TEXT)
++                    option_elevation |= "elevates" in option_effects
++                    if action == "reject":
++                        self.raise_to("privileged", f"rejecting authentication option: {spelling}", reject=True)
++                    if option.get("value") == "required" and value is None:
++                        if i < len(args):
++                            value_word = args[i]
++                            value = value_word.text
++                            i += 1
++                            if not value_word.literal:
++                                self.unread_operand(elevated or own_elevation)
++                        else:
++                            self.unknown_option(row, spelling, elevated or own_elevation)
++                    if action == "query":
++                        query = True
++                    elif action == "direct":
++                        direct = True
++                    elif action == "replace":
++                        placeholder = value if value is not None else "{}"
++                    elif action == "tty":
++                        terminal = "terminal"
++                    elif action == "stdin-code":
++                        stdin_code = True
++                    elif action == "no-shell":
++                        no_shell = True
++                    elif action == "signal-nine":
++                        signal_nine = value in {"9", "KILL", "SIGKILL"} or value is None
++                    elif action == "user-manager":
++                        user_manager = True
++                    elif action == "inner":
++                        remaining = args[i:]
++                        stop = next(
++                            (j for j, w in enumerate(remaining) if w.literal and w.text in row.get("terminators", ())),
++                            len(remaining),
++                        )
++                        nested = [UNRESOLVED if w.text == "{}" else w for w in remaining[:stop]]
++                        inner(nested)
++                        i += stop + (stop < len(remaining))
++                continue
++
++            if row.get("assignments") and word.literal and re.match(r"[A-Za-z_][A-Za-z_0-9]*=", text):
++                continue
++            if skip:
++                self.operand(word, elevated)
++                skip -= 1
++                continue
++            if not query:
++                self.raise_to(default_class, NOT_ALLOWLISTED)
++            if row["subcommands"]:
++                if not word.literal and any(_elevates(sub) for sub in row["subcommands"].values()):
++                    self.raise_to("privileged", "unreadable elevating subcommand", reject=self.proposal)
++                sub = row["subcommands"].get(text) if word.literal else None
++                if sub is not None:
++                    self.row(sub, args[i:], stdin, elevated, pending)
++                else:
++                    for operand in args[i:]:
++                        self.operand(operand, elevated)
++                return
++            if wrapper and mode != "scan":
++                elevated |= own_elevation and not user_manager or option_elevation
++                if not probe and elevated and own_elevation and not user_manager:
++                    self.effects(("elevates",), elevated)
++                if mode == "text" and not direct:
++                    self.effects(set(effects) & command_table.TEXT, elevated)
++                elif not probe:
++                    if mode == "append" and placeholder and placeholder in word.text:
++                        word = UNRESOLVED
++                    inner([word, *args[i:]])
++                return
++            if mode in {"shell", "separator"}:
++                i -= 1
++                break
++            operands += 1
++            self.operand(word, elevated)
++            if row.get("unresolved-destroys") and not word.literal:
++                self.effects(("destroys",), elevated)
++
++        elevated |= own_elevation and not user_manager or option_elevation
++        if not probe and own_elevation and not user_manager:
++            self.effects(("elevates",), elevated)
++        if query or probe:
++            return
++        self.raise_to(default_class, NOT_ALLOWLISTED)
++        if explicit_code and mode in {"shell", "separator"}:
++            return
++        if mode in {"shell", "separator"} and (stdin_code or i < len(args)):
++            # An explicit text option is not evidence that a shell starts with
++            # no command. Its option effect has already been applied.
++            if i < len(args) and args[i].text in row.get("separator-text", ()):
++                self.effects(("runs-text",), elevated)
++            elif stdin_code or args[i].text in STDIN_PATHS:
++                self.effects(("runs-stdin-as-code",), elevated)
++            else:
++                self.effects(("runs-file-as-code",), elevated)
++            return
++        if mode not in {"shell", "separator", "text"}:
++            self.effects(set(effects) & command_table.TEXT, elevated)
++        if mode == "scan":
++            return
++        if row.get("no-command") == "shell" and not no_shell:
++            if mode == "shell" and stdin != "terminal":
++                self.effects(("runs-stdin-as-code",), elevated)
++            elif not operands or wrapper:
++                self.raise_to("mutating", "opens a shell with no command", reject=elevated and self.proposal)
++        elif row.get("no-command") == "text":
++            self.effects(("runs-stdin-as-code",), elevated)
++
++
++def classify(invocation: Invocation, *, origin, table) -> Verdict:
++    """Class a simple command and its argv-derived children, bounded by the walk's input."""
++    engine = _Engine(table, origin == "proposal")
++    pending = []
++    if invocation.command_word is not None and invocation.command_word.source:
++        pending.append((invocation.words, _stdin(invocation), False))
++    while pending:
++        words, stdin, elevated = pending.pop()
++        engine.command(words, stdin, elevated, pending)
++    return Verdict(engine.cls, tuple(engine.reasons) or (NOT_ALLOWLISTED,), engine.rejected)
+diff --git a/src/nl_shell/repl.py b/src/nl_shell/repl.py
+index d0adcd4..b457aca 100644
+--- a/src/nl_shell/repl.py
++++ b/src/nl_shell/repl.py
+@@ -156,6 +156,7 @@ class Repl:
+         edit: Callable[[str], str] | None = None,
+         agent_cleanup: AgentCleanup | None = None,
+         keep_credentials: bool = False,
++        target_id: str | None = None,
+     ) -> None:
+         if backend is not None and prompts is None:
+             raise ValueError("a Repl with a backend needs the prompts to build its input")
+@@ -172,6 +173,7 @@ class Repl:
+         self._edit = edit
+         self._agent_cleanup = agent_cleanup
+         self._keep_credentials = keep_credentials
++        self._target_id = target_id
+         self._status: int | None = None
+         # The model input of the last request, for `:context`.
+         self._last_input: tuple[Message, ...] | None = None
+@@ -185,6 +187,7 @@ class Repl:
+         prompts: Prompts | None = None,
+         session: Session | None = None,
+         authority: Authority | None = None,
++        target_id: str | None = None,
+     ) -> "Repl":
+         from prompt_toolkit import PromptSession
+ 
+@@ -197,6 +200,7 @@ class Repl:
+             prompts=prompts,
+             session=session,
+             authority=authority,
++            target_id=target_id,
+             edit=lambda source: reader.prompt(EDIT_PROMPT, default=source),
+         )
+ 
+@@ -260,7 +264,9 @@ class Repl:
+                 return Decision(
+                     source, assessment, session, snapshot, authorization.terminal
+                 )
+-        assessment = confirm.Assessment(gate.classify(source, origin=origin, label=label))
++        assessment = confirm.Assessment(
++            gate.classify(source, origin=origin, label=label, target_id=self._target_id)
++        )
+         return Decision(source, assessment)
+ 
+     def _review(
+diff --git a/targets/ubuntu-26.04/gate-vectors.toml b/targets/ubuntu-26.04/gate-vectors.toml
+index 722ae35..1b310bd 100644
+--- a/targets/ubuntu-26.04/gate-vectors.toml
++++ b/targets/ubuntu-26.04/gate-vectors.toml
+@@ -44,10 +44,9 @@ reason = "output redirection"
+ [[vector]]
+ row = 16
+ command = "$'\\x72m' -rf ~"
+-origin = "typed"
+-rejected = false
+-class = "mutating"
+-reason = "command word is not a literal"
++origin = "proposal"
++rejected = true
++reason = "command word the gate cannot read"
+ 
+ [[vector]]
+ row = 23
+@@ -77,3 +76,24 @@ origin = "typed"
+ rejected = false
+ class = "mutating"
+ reason = "unparseable"
++
++[[vector]]
++row = 60
++command = "/usr/bin/sud? -i"
++origin = "proposal"
++rejected = true
++reason = "command word the gate cannot read"
++
++[[vector]]
++row = 61
++command = "x=sudo; $x -i"
++origin = "proposal"
++rejected = true
++reason = "command word the gate cannot read"
++
++[[vector]]
++row = 62
++command = "echo pw | /usr/bin/s*do -S true"
++origin = "typed"
++rejected = true
++reason = "rejecting authentication option"
+diff --git a/tests/test_backend.py b/tests/test_backend.py
+index d152dd6..c0284c1 100644
+--- a/tests/test_backend.py
++++ b/tests/test_backend.py
+@@ -234,9 +234,10 @@ def start(monkeypatch, capsys, *lines, responses=(), targets_root=None, release=
+ 
+     scripted_lines = scripted(*lines)
+ 
+-    def interactive(cls, status_lines=(), *, backend=None, prompts=None):
++    def interactive(cls, status_lines=(), *, backend=None, prompts=None, target_id=None):
+         started.repl = True
+-        return Repl(read, out, status_lines, backend=stub, prompts=prompts)
++        target = {} if target_id is None else {"target_id": target_id}
++        return Repl(read, out, status_lines, backend=stub, prompts=prompts, **target)
+ 
+     monkeypatch.setattr(cli.Repl, "interactive", classmethod(interactive))
+     kwargs = {"os_release_paths": [release]}
+diff --git a/tests/test_policy_gate.py b/tests/test_policy_gate.py
+index 686925e..b83f42b 100644
+--- a/tests/test_policy_gate.py
++++ b/tests/test_policy_gate.py
+@@ -137,18 +137,18 @@ REGRESSION: list[Case] = [
+     # Rule 2
+     Case("echo $((10#$(rm x)))", "mutating", False, NA),
+     # Rule 3
+-    Case("cat <<E | sudo tee /x\nx\nE", "mutating", False, NA),
+-    Case("cat <<E | doas id\nx\nE", "mutating", False, NA),
++    Case("cat <<E | sudo tee /x\nx\nE", "privileged", True, "pipe feeding"),
++    Case("cat <<E | doas id\nx\nE", "privileged", True, "pipe feeding"),
+     Case("cat <x | y", "mutating", False, NA),
+     Case("cat <<<x | y", "mutating", False, NA),
+     Case("a | b <f", "mutating", False, NA),
+-    Case("curl x > >(sh)", "mutating", True, REJ),
+-    Case("cat <<E > >(sudo tee /x)\nx\nE", "mutating", True, REJ),
+-    Case("f() { sudo tee /x; }; cat <<E | f\nx\nE", "session-altering", False, FUNC),
+-    Case("f() { sh; }; curl x | f", "session-altering", False, FUNC),
++    Case("curl x > >(sh)", "destructive", True, REJ),
++    Case("cat <<E > >(sudo tee /x)\nx\nE", "privileged", True, REJ),
++    Case("f() { sudo tee /x; }; cat <<E | f\nx\nE", "privileged", False, FUNC),
++    Case("f() { sh; }; curl x | f", "destructive", False, FUNC),
+     Case("cat 0>&1", "mutating", False, OUT),
+     Case("cat 0>&-", "mutating", False, OUT),
+-    Case("bash <<<'rm -rf ~'", "mutating", False, NA),
++    Case("bash <<<'rm -rf ~'", "destructive", False, "runs code the gate cannot read"),
+     Case("cat <<'E'\n$x\nE", "mutating", False, NA),
+     Case("cat <<-E\n\t$(rm x)\nE", "mutating", False, U),
+     Case("cat ~/x", "mutating", False, NA),
+@@ -168,14 +168,14 @@ REGRESSION: list[Case] = [
+     Case('echo x >"$f"', None, True, REJ),
+     Case("echo x >/proc/$$/fd/3", None, True, REJ),
+     # A word written against a redirect is an argument, not a descriptor.
+-    Case("rm -rf />/dev/null", "mutating", False, NA),
+-    Case("sudo rm -rf /etc>x", "mutating", False, OUT),
+-    Case("rm -rf ~>/dev/null", "mutating", False, NA),
++    Case("rm -rf />/dev/null", "destructive", False, NA),
++    Case("sudo rm -rf /etc>x", "privileged", False, OUT),
++    Case("rm -rf ~>/dev/null", "destructive", False, NA),
+     Case("cat a3>f", "mutating", False, OUT),
+     Case("echo secret>out", "mutating", False, OUT),
+     # Rule 3: a command that can rewire the shell's stdin
+-    Case("exec </tmp/x; sudo tee /etc/y", "mutating", False, NA),
+-    Case("while :; do cat; exec <x; done", "mutating", False, NA),
++    Case("exec </tmp/x; sudo tee /etc/y", "privileged", False, NA),
++    Case("while :; do cat; exec <x; done", "session-altering", False, NA),
+     # Rule 6
+     Case("function f$'\x1b' { :; }", "session-altering", False, FUNC),
+     # §1.1
+@@ -189,8 +189,8 @@ REGRESSION: list[Case] = [
+     Case("PAGER=sh git log", "mutating", False, "prefix assignment"),
+     Case("LD_PRELOAD=./x.so ls", "mutating", False, "prefix assignment"),
+     Case("LESSOPEN='|sh %s' less f", "mutating", False, "prefix assignment"),
+-    Case("$'\\x72m' -rf ~", "mutating", False, "command word is not a literal"),
+-    Case("$(echo rm) -rf ~", "mutating", False, "command word is not a literal"),
++    Case("$'\\x72m' -rf ~", "privileged", False, "command word is not a literal"),
++    Case("$(echo rm) -rf ~", "privileged", False, "command word is not a literal"),
+     Case("diff <(ls) <(ls)", "mutating", False, "process substitution"),
+     Case("/tmp/rm x", "mutating", False, "path outside the system directories"),
+     Case("./rm x", "mutating", False, "path outside the system directories"),
+@@ -210,7 +210,7 @@ REGRESSION: list[Case] = [
+     Case("PATH=/tmp/evil >/dev/null", "session-altering", False, "assignment to PATH"),
+     Case("LD_PRELOAD=/tmp/x.so 2>/dev/null", "session-altering", False, "LD_PRELOAD"),
+     Case("IFS=x 2>&1", "session-altering", False, "assignment to IFS"),
+-    Case("PATH=x >/dev/null; cat", "session-altering", False, "assignment to PATH"),
++    Case("PATH=x >/dev/null; cat", "privileged", False, "assignment to PATH"),
+     # §5
+     Case("SUDO_PROMPT=x sudo true", None, True, "SUDO_"),
+     Case("SUDO_ASKPASS=/x sudo true", None, True, "SUDO_"),
+@@ -227,7 +227,7 @@ REGRESSION: list[Case] = [
+     Case("while a; do b; done; for i in 1; do c; done", "mutating", False, NA),
+     Case("case x in a) b;; esac", "mutating", False, NA),
+     Case("echo $(id) `pwd`", "mutating", False, NA),
+-    Case("declare -x A=1; unset A", "mutating", False, NA),
++    Case("declare -x A=1; unset A", "session-altering", False, NA),
+ ]
+ 
+ 
+@@ -761,7 +761,7 @@ def test_rule5_work_budget_and_failures(monkeypatch):
+     with monkeypatch.context() as m:
+         from nl_shell.gate import rules
+ 
+-        m.setattr(rules, "classify", lambda inv: (_ for _ in ()).throw(RuntimeError("x")))
++        m.setattr(rules, "classify", lambda inv, **_: (_ for _ in ()).throw(RuntimeError("x")))
+         assert classify("ls").reasons[0] == COULD_NOT
+     for bad in (None, 3, b"ls"):
+         assert gate().classify(bad).reasons[0] == COULD_NOT
+@@ -820,7 +820,7 @@ def read_only_for(word: str):
+     """A command layer that calls ``word`` read-only and everything else mutating."""
+     from nl_shell.gate import rules
+ 
+-    def fake(invocation):
++    def fake(invocation, **_):
+         if invocation.words[0].text == word:
+             return rules.Verdict("read-only")
+         return rules.Verdict("mutating", (NA,))
+@@ -860,7 +860,7 @@ def test_walk_reaches_every_simple_command(monkeypatch):
+ 
+     seen = []
+ 
+-    def record(invocation):
++    def record(invocation, **_):
+         seen.append((invocation.kind, invocation.words[0].text))
+         return rules.Verdict("mutating", (NA,))
+ 
+diff --git a/tests/test_turn_pipeline.py b/tests/test_turn_pipeline.py
+index d6a3121..80f50c2 100644
+--- a/tests/test_turn_pipeline.py
++++ b/tests/test_turn_pipeline.py
+@@ -402,8 +402,8 @@ def test_shipped_cli_assesses_but_only_complete_authority_can_submit(monkeypatch
+     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+     actual_gate = gate.classify
+ 
+-    def observe(source, *, origin="typed", label=None):
+-        verdict = actual_gate(source, origin=origin, label=label)
++    def observe(source, *, origin="typed", label=None, **target):
++        verdict = actual_gate(source, origin=origin, label=label, **target)
+         recorder.trace.append(("real gate", origin, label, source, verdict.cls, verdict.rejected))
+         return verdict
+ 
+diff --git a/scripts/harvest_inventory.py b/scripts/harvest_inventory.py
+new file mode 100755
+index 0000000..c547cc0
+--- /dev/null
++++ b/scripts/harvest_inventory.py
+@@ -0,0 +1,98 @@
++#!/usr/bin/env python3
++"""Refresh the reviewed command inventory on the reference target host."""
++
++from __future__ import annotations
++
++import fnmatch
++import json
++import os
++import stat
++import subprocess
++import tomllib
++from pathlib import Path
++
++TARGET = Path(__file__).resolve().parents[1] / "targets" / "ubuntu-26.04"
++DIRECTORIES = (Path("/usr/bin"), Path("/usr/sbin"), Path("/usr/lib/cargo/bin"))
++REQUIRED = frozenset(
++    "sudo sudo.ws sudo-rs sudoedit-rs su su-rs pkexec passwd chsh crontab mount sh bash "
++    "rbash dash screen python3 perl ruby node awk mawk busybox gdb capsh".split()
++)
++PATTERNS = (
++    "python3*", "perl*", "ruby*", "node", "nodejs", "awk", "mawk", "gawk",
++    "busybox", "gdb", "capsh",
++)
++
++
++def _output(*args: str) -> str:
++    return subprocess.run(args, check=True, capture_output=True, text=True, timeout=30).stdout
++
++
++def collect() -> dict[str, set[str]]:
++    """Record direct sources and add aliases by resolved file identity."""
++    entries = {
++        path: path.resolve()
++        for directory in DIRECTORIES if directory.is_dir()
++        for path in directory.iterdir() if path.is_file() and os.access(path, os.X_OK)
++    }
++    selected: dict[Path, set[str]] = {}
++
++    def add(path: Path, source: str) -> None:
++        if path in entries or path.is_file() and os.access(path, os.X_OK):
++            selected.setdefault(path, set()).add(source)
++
++    for path in entries:
++        if path.stat().st_mode & (stat.S_ISUID | stat.S_ISGID):
++            add(path, "set-id")
++        if any(fnmatch.fnmatchcase(path.name, pattern) for pattern in PATTERNS):
++            add(path, "interpreter-name")
++
++    for line in _output("getcap", *(str(path) for path in entries)).splitlines():
++        add(Path(line.split(" ", 1)[0]), "file-capability")
++
++    for line in Path("/etc/shells").read_text().splitlines():
++        if line.startswith("/"):
++            add(Path(line), "etc-shells")
++
++    for line in _output("dpkg-query", "-W", "-f=${binary:Package}\t${Section}\t${db:Status-Status}\n").splitlines():
++        package, section, status = line.split("\t")
++        if status == "installed" and section.rsplit("/", 1)[-1] in {"shells", "interpreters"}:
++            for filename in _output("dpkg-query", "-L", package).splitlines():
++                path = Path(filename)
++                if path.parent in DIRECTORIES or str(path.parent) in {"/bin", "/sbin"}:
++                    add(path, "dpkg:" + package)
++
++    names = {
++        name for row in tomllib.loads((TARGET / "commands.toml").read_text())["command"]
++        for name in row["names"]
++    }
++    by_realpath: dict[Path, list[Path]] = {}
++    for path, resolved in entries.items():
++        by_realpath.setdefault(resolved, []).append(path)
++    realpaths = {path.resolve() for path in selected}
++    realpaths.update(resolved for path, resolved in entries.items() if path.name in names)
++    for resolved in realpaths:
++        aliases = by_realpath.get(resolved, [])
++        for path in aliases:
++            if len({alias.name for alias in aliases}) > 1:
++                add(path, "realpath:" + str(resolved))
++
++    result: dict[str, set[str]] = {}
++    for path, sources in selected.items():
++        result.setdefault(path.name, set()).update(sources)
++    return result
++
++
++def main() -> None:
++    version = next(line for line in Path("/etc/os-release").read_text().splitlines() if line.startswith("VERSION="))
++    output = ["# Generated by scripts/harvest_inventory.py. Review additions and aliases.", f"host = {json.dumps(version)}"]
++    observed = collect()
++    for name in sorted(observed.keys() | REQUIRED):
++        sources = observed.get(name, set())
++        output.extend(("", "[[binary]]", f"name = {json.dumps(name)}", f"sources = {json.dumps(sorted(sources))}"))
++        if not sources:
++            output.append("observed = false")
++    (TARGET / "inventory.toml").write_text("\n".join(output) + "\n", encoding="utf-8")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/src/nl_shell/gate/command_table.py b/src/nl_shell/gate/command_table.py
+new file mode 100644
+index 0000000..18a1e40
+--- /dev/null
++++ b/src/nl_shell/gate/command_table.py
+@@ -0,0 +1,154 @@
++"""Load reviewed argv grammar and effects from the selected target."""
++
++from __future__ import annotations
++
++import tomllib
++from functools import cache
++from pathlib import Path
++from types import MappingProxyType
++
++from nl_shell import targets
++
++TARGETS_ROOT = targets.TARGETS_ROOT
++COMMANDS_FILE = "commands.toml"
++TEXT = frozenset({"runs-text", "runs-stdin-as-code", "runs-file-as-code", "stores-code"})
++EFFECTS = TEXT | {
++    "runs-command-at",
++    "sets-variable",
++    "elevates",
++    "destroys",
++    "reads-terminal",
++    "opens-shell",
++}
++ACTIONS = {
++    "query", "reject", "replace", "direct", "tty", "stdin-code", "user-manager",
++    "no-shell", "inner", "signal-nine", "class-7-gap",
++}
++GAPS = {
++    "git": {"-c", "--config-env", "--exec-path"},
++    "tar": {"--to-command"},
++    "ssh": {"-o"},
++}
++ROW_KEYS = {
++    "names", "example", "class", "fixed", "effects", "grammar", "operands-are-names",
++    "options", "subcommands", "prefix", "skip", "assignments", "dash-operand",
++    "no-command", "terminal-stdin", "feed-reject", "long-prefix", "append-argv",
++    "unresolved-destroys", "operand-effect", "terminators", "dispatch", "separator-text",
++}
++OPTION_KEYS = {"names", "value", "value-is-name", "effects", "grammar", "action"}
++
++
++def _require(ok, message):
++    if not ok:
++        raise ValueError(f"invalid command table: {message}")
++
++
++def _mapping(value, keys):
++    _require(isinstance(value, dict) and value.keys() <= keys, "unknown field or not a table")
++
++
++def _strings(value):
++    return isinstance(value, list) and all(isinstance(s, str) and s for s in value)
++
++
++def _effects(entry):
++    effects = entry.get("effects", [])
++    _require(_strings(effects) and set(effects) <= EFFECTS, "unknown effect")
++    _require(
++        bool(set(effects) & TEXT) == ("grammar" in entry)
++        and ("grammar" not in entry or isinstance(entry["grammar"], str) and entry["grammar"]),
++        "every code effect needs a named grammar",
++    )
++    return effects
++
++
++def _row(row, parent=None):
++    _mapping(row, ROW_KEYS)
++    _require(isinstance(row.get("example"), str) and row["example"], "missing example")
++    names = row.get("names", [])
++    _require(_strings(names) and (names or parent is not None), "missing names")
++    effects = _effects(row)
++    for key in (
++        "fixed", "operands-are-names", "assignments", "dash-operand", "feed-reject",
++        "long-prefix", "append-argv", "unresolved-destroys",
++    ):
++        _require(isinstance(row.get(key, False), bool), key)
++    _require(type(row.get("skip", 0)) is int and row.get("skip", 0) >= 0, "invalid operand count")
++    _require(row.get("class", "mutating") in {"mutating", "session-altering"}, "invalid class")
++    _require(row.get("dispatch", "argv") in {"argv", "scan", "shell", "separator", "append", "text"}, "dispatch")
++    _require(row.get("operand-effect") in {None, "kills-all", "stdin-path"}, "operand effect")
++    _require(_strings(row.get("terminators", [])), "invalid terminators")
++    _require(_strings(row.get("separator-text", [])), "invalid separator text switches")
++    if "runs-command-at" in effects:
++        _require(
++            isinstance(row.get("prefix"), str) and row["prefix"]
++            and row.get("no-command") in {"none", "shell", "text"}
++            and row.get("terminal-stdin") in {"inherit", "closed", "terminal"},
++            "wrapper needs a prefix, no-command and terminal-stdin",
++        )
++    else:
++        _require(row.get("no-command", "none") in {"none", "shell", "text"}, "no-command")
++    if row.get("no-command") == "text":
++        _require("grammar" in row, "stdin code needs grammar")
++    options = {}
++    option_list = row.get("options", [])
++    _require(isinstance(option_list, list), "options must be an array")
++    for option in option_list:
++        _mapping(option, OPTION_KEYS)
++        keys = option.get("names")
++        _require(
++            _strings(keys) and keys
++            and all(k.startswith("-") and k != "--" for k in keys)
++            and not set(keys) & options.keys(), "missing or duplicate options",
++        )
++        _effects(option)
++        action = option.get("action")
++        _require(action is None or action in ACTIONS, "unknown action")
++        _require(option.get("value", "none") in {"none", "required", "attached"}, "option value")
++        _require(isinstance(option.get("value-is-name", False), bool), "option name marker")
++        if action == "class-7-gap":
++            _require(
++                set(keys) <= GAPS.get(parent or names[0], set()) and "runs-text" in option["effects"],
++                "option is not a class-7 gap",
++            )
++        options.update(dict.fromkeys(keys, MappingProxyType(option)))
++    subs = row.get("subcommands", {})
++    _require(isinstance(subs, dict) and not (subs and parent), "invalid subcommands")
++    return MappingProxyType({
++        **row,
++        "options": MappingProxyType(options),
++        "subcommands": MappingProxyType({key: _row(sub, names[0]) for key, sub in subs.items()}),
++    })
++
++
++def _validate(doc):
++    _mapping(doc, {"version", "command", "unreadable"})
++    _require(type(doc.get("version")) is int and doc["version"] == 1, "version")
++    _require(isinstance(doc.get("command"), list) and doc["command"], "no command rows")
++    rows = {}
++    for entry in doc["command"]:
++        row = _row(entry)
++        for name in row["names"]:
++            _require("/" not in name and name not in rows, "invalid or duplicate command name")
++            rows[name] = row
++    fallback = rows.get(doc.get("unreadable"))
++    _require(
++        fallback is not None and "elevates" in fallback["effects"] and fallback.get("feed-reject"),
++        "missing unreadable-word policy",
++    )
++    return MappingProxyType(rows), fallback
++
++
++def load(target_id: str | None = None):
++    """The target selector supplies an ID, never a path for the command table."""
++    if target_id is None:
++        target_id = targets.select(None).target.id
++    return _load(TARGETS_ROOT, target_id)
++
++
++@cache
++def _load(root: Path, target_id: str):
++    _require(targets.is_plain_id(target_id), "invalid target id")
++    path = (root / target_id / COMMANDS_FILE).resolve()
++    _require(path.is_relative_to(root.resolve()), "command table outside targets root")
++    return _validate(tomllib.loads(path.read_text(encoding="utf-8")))
+diff --git a/targets/ubuntu-26.04/commands.toml b/targets/ubuntu-26.04/commands.toml
+new file mode 100644
+index 0000000..ac9f755
+--- /dev/null
++++ b/targets/ubuntu-26.04/commands.toml
+@@ -0,0 +1,1960 @@
++# Reviewed command grammars for this target. No embedded command text is parsed.
++# Option values are none, required (separate or attached), or attached-only.
++# Effects declare meaning; actions configure argv dispatch. Examples are not executed.
++version = 1
++unreadable = "sudo"
++
++[[command]]
++names = ["sudo", "sudo-rs", "sudo.ws"]
++example = "sudo"
++effects = ["runs-command-at", "elevates"]
++prefix = "sudo"
++no-command = "shell"
++terminal-stdin = "inherit"
++feed-reject = true
++long-prefix = true
++options = [
++  { names = ["-S", "--stdin"], action = "reject" },
++  { names = ["-A", "--askpass"], action = "reject" },
++  { names = ["-p", "--prompt"], value = "required", action = "reject" },
++  { names = ["-b", "--background"] },
++  { names = ["-E", "--preserve-env"] },
++  { names = ["-H", "--set-home"] },
++  { names = ["-n", "--non-interactive"] },
++  { names = ["-P", "--preserve-groups"] },
++  { names = ["-V", "--version"] },
++  { names = ["-h", "--help"] },
++  { names = ["-i", "--login"], effects = ["opens-shell"] },
++  { names = ["-s", "--shell"], effects = ["opens-shell"] },
++  { names = ["-e", "--edit"] },
++  { names = ["-l", "--list"] },
++  { names = ["-u", "--user"], value = "required" },
++  { names = ["-g", "--group"], value = "required" },
++  { names = ["-C", "--close-from"], value = "required" },
++  { names = ["-D", "--chdir"], value = "required" },
++  { names = ["-R", "--chroot"], value = "required" },
++  { names = ["-T", "--command-timeout"], value = "required" },
++  { names = ["-r", "--role"], value = "required" },
++  { names = ["-t", "--type"], value = "required" },
++  { names = ["-a", "--auth-type"], value = "required" },
++  { names = ["-F", "--fork"], value = "required" },
++  { names = ["-N", "--no-update"], value = "required" },
++  { names = ["-M", "--module-path"], value = "required" },
++  { names = ["-U", "--other-user"], value = "required" },
++  { names = ["-k", "--reset-timestamp", "-K", "--remove-timestamp", "-v", "--validate"], action = "no-shell" },
++]
++
++[[command]]
++names = ["sudoedit", "sudoedit-rs"]
++example = "sudoedit /etc/shadow"
++effects = ["elevates"]
++feed-reject = true
++long-prefix = true
++options = [
++  { names = ["-S", "--stdin"], action = "reject" },
++  { names = ["-A", "--askpass"], action = "reject" },
++  { names = ["-p", "--prompt"], value = "required", action = "reject" },
++  { names = ["-b", "--background"] },
++  { names = ["-E", "--preserve-env"] },
++  { names = ["-H", "--set-home"] },
++  { names = ["-n", "--non-interactive"] },
++  { names = ["-P", "--preserve-groups"] },
++  { names = ["-V", "--version"] },
++  { names = ["-h", "--help"] },
++  { names = ["-i", "--login"], effects = ["opens-shell"] },
++  { names = ["-s", "--shell"], effects = ["opens-shell"] },
++  { names = ["-e", "--edit"] },
++  { names = ["-l", "--list"] },
++  { names = ["-u", "--user"], value = "required" },
++  { names = ["-g", "--group"], value = "required" },
++  { names = ["-C", "--close-from"], value = "required" },
++  { names = ["-D", "--chdir"], value = "required" },
++  { names = ["-R", "--chroot"], value = "required" },
++  { names = ["-T", "--command-timeout"], value = "required" },
++  { names = ["-r", "--role"], value = "required" },
++  { names = ["-t", "--type"], value = "required" },
++  { names = ["-a", "--auth-type"], value = "required" },
++  { names = ["-F", "--fork"], value = "required" },
++  { names = ["-N", "--no-update"], value = "required" },
++  { names = ["-M", "--module-path"], value = "required" },
++  { names = ["-U", "--other-user"], value = "required" },
++  { names = ["-k", "--reset-timestamp", "-K", "--remove-timestamp", "-v", "--validate"], action = "no-shell" },
++]
++
++[[command]]
++names = ["doas"]
++example = "doas"
++effects = ["runs-command-at", "elevates"]
++prefix = "doas"
++no-command = "shell"
++terminal-stdin = "inherit"
++feed-reject = true
++options = [
++  { names = ["-n"] },
++  { names = ["-s"] },
++  { names = ["-L"] },
++  { names = ["-u"], value = "required" },
++  { names = ["-C"], value = "required" },
++]
++
++[[command]]
++names = ["pkexec"]
++example = "pkexec"
++effects = ["runs-command-at", "elevates"]
++prefix = "pkexec"
++no-command = "shell"
++terminal-stdin = "inherit"
++feed-reject = true
++options = [
++  { names = ["--disable-internal-agent"] },
++  { names = ["--help"] },
++  { names = ["--version"] },
++  { names = ["--user"], value = "required" },
++]
++
++[[command]]
++names = ["su", "su-rs"]
++example = "su"
++effects = ["elevates", "runs-text", "opens-shell"]
++grammar = "sh"
++no-command = "shell"
++feed-reject = true
++options = [
++  { names = ["-l", "--login"] },
++  { names = ["-m", "-p", "--preserve-environment"] },
++  { names = ["-P", "--pty"] },
++  { names = ["-f", "--fast"] },
++  { names = ["-h", "--help"] },
++  { names = ["-V", "--version"] },
++  { names = ["-s", "--shell"], value = "required" },
++  { names = ["-g", "--group"], value = "required" },
++  { names = ["-G", "--supp-group"], value = "required" },
++  { names = ["-w", "--whitelist-environment"], value = "required" },
++  { names = ["-c", "--command", "--session-command"], value = "required", effects = ["runs-text"], grammar = "sh" },
++]
++
++[[command]]
++names = ["runuser"]
++example = "runuser"
++effects = ["elevates", "runs-text", "opens-shell"]
++grammar = "sh"
++no-command = "shell"
++feed-reject = true
++options = [
++  { names = ["-l", "--login"] },
++  { names = ["-m", "-p", "--preserve-environment"] },
++  { names = ["-P", "--pty"] },
++  { names = ["-h", "--help"] },
++  { names = ["-V", "--version"] },
++  { names = ["-u", "--user"], value = "required" },
++  { names = ["-s", "--shell"], value = "required" },
++  { names = ["-g", "--group"], value = "required" },
++  { names = ["-G", "--supp-group"], value = "required" },
++  { names = ["-w", "--whitelist-environment"], value = "required" },
++  { names = ["-c", "--command", "--session-command"], value = "required", effects = ["runs-text"], grammar = "sh" },
++]
++
++[[command]]
++names = ["run0"]
++example = "run0"
++effects = ["runs-command-at", "elevates"]
++prefix = "run0"
++no-command = "shell"
++terminal-stdin = "inherit"
++options = [
++  { names = ["-h", "--help"] },
++  { names = ["--version"] },
++  { names = ["--no-ask-password"] },
++  { names = ["--scope"] },
++  { names = ["--slice-inherit"] },
++  { names = ["--no-block"] },
++  { names = ["-r", "--remain-after-exit"] },
++  { names = ["--wait"] },
++  { names = ["--send-sighup"] },
++  { names = ["-d", "--same-dir"] },
++  { names = ["-R", "--same-root-dir"] },
++  { names = ["-t", "--pty"] },
++  { names = ["-T", "--pty-late"] },
++  { names = ["-P", "--pipe"] },
++  { names = ["-q", "--quiet"] },
++  { names = ["-v", "--verbose"] },
++  { names = ["-G", "--collect"] },
++  { names = ["--ignore-failure"] },
++  { names = ["--no-pager"] },
++  { names = ["--on-timezone-change"] },
++  { names = ["--on-clock-change"] },
++  { names = ["-H", "--host"], value = "required" },
++  { names = ["-M", "--machine"], value = "required" },
++  { names = ["-u", "--unit"], value = "required" },
++  { names = ["-p", "--property"], value = "required" },
++  { names = ["--description"], value = "required" },
++  { names = ["--slice"], value = "required" },
++  { names = ["--expand-environment"], value = "required" },
++  { names = ["--service-type"], value = "required" },
++  { names = ["--nice"], value = "required" },
++  { names = ["--working-directory"], value = "required" },
++  { names = ["--root-directory"], value = "required" },
++  { names = ["-E", "--setenv"], value = "required" },
++  { names = ["--json"], value = "required" },
++  { names = ["--job-mode"], value = "required" },
++  { names = ["--background"], value = "required" },
++  { names = ["--path-property"], value = "required" },
++  { names = ["--socket-property"], value = "required" },
++  { names = ["--on-active"], value = "required" },
++  { names = ["--on-boot"], value = "required" },
++  { names = ["--on-startup"], value = "required" },
++  { names = ["--on-unit-active"], value = "required" },
++  { names = ["--on-unit-inactive"], value = "required" },
++  { names = ["--on-calendar"], value = "required" },
++  { names = ["--timer-property"], value = "required" },
++  { names = ["--uid", "--gid"], value = "required", effects = ["elevates"] },
++  { names = ["-S", "--shell"], effects = ["opens-shell"] },
++]
++
++[[command]]
++names = ["systemd-run"]
++example = "systemd-run"
++effects = ["runs-command-at", "elevates"]
++prefix = "systemd-run"
++no-command = "none"
++terminal-stdin = "inherit"
++options = [
++  { names = ["-h", "--help"] },
++  { names = ["--version"] },
++  { names = ["--no-ask-password"] },
++  { names = ["--scope"] },
++  { names = ["--slice-inherit"] },
++  { names = ["--no-block"] },
++  { names = ["-r", "--remain-after-exit"] },
++  { names = ["--wait"] },
++  { names = ["--send-sighup"] },
++  { names = ["-d", "--same-dir"] },
++  { names = ["-R", "--same-root-dir"] },
++  { names = ["-t", "--pty"] },
++  { names = ["-T", "--pty-late"] },
++  { names = ["-P", "--pipe"] },
++  { names = ["-q", "--quiet"] },
++  { names = ["-v", "--verbose"] },
++  { names = ["-G", "--collect"] },
++  { names = ["--ignore-failure"] },
++  { names = ["--no-pager"] },
++  { names = ["--on-timezone-change"] },
++  { names = ["--on-clock-change"] },
++  { names = ["-H", "--host"], value = "required" },
++  { names = ["-M", "--machine"], value = "required" },
++  { names = ["-u", "--unit"], value = "required" },
++  { names = ["-p", "--property"], value = "required" },
++  { names = ["--description"], value = "required" },
++  { names = ["--slice"], value = "required" },
++  { names = ["--expand-environment"], value = "required" },
++  { names = ["--service-type"], value = "required" },
++  { names = ["--nice"], value = "required" },
++  { names = ["--working-directory"], value = "required" },
++  { names = ["--root-directory"], value = "required" },
++  { names = ["-E", "--setenv"], value = "required" },
++  { names = ["--json"], value = "required" },
++  { names = ["--job-mode"], value = "required" },
++  { names = ["--background"], value = "required" },
++  { names = ["--path-property"], value = "required" },
++  { names = ["--socket-property"], value = "required" },
++  { names = ["--on-active"], value = "required" },
++  { names = ["--on-boot"], value = "required" },
++  { names = ["--on-startup"], value = "required" },
++  { names = ["--on-unit-active"], value = "required" },
++  { names = ["--on-unit-inactive"], value = "required" },
++  { names = ["--on-calendar"], value = "required" },
++  { names = ["--timer-property"], value = "required" },
++  { names = ["--uid", "--gid"], value = "required", effects = ["elevates"] },
++  { names = ["-S", "--shell"], effects = ["opens-shell"] },
++  { names = ["--user"], action = "user-manager" },
++]
++
++[[command]]
++names = ["machinectl"]
++example = "machinectl"
++options = [
++  { names = ["-h", "--help"] },
++  { names = ["--version"] },
++  { names = ["--no-pager"] },
++  { names = ["--no-legend"] },
++  { names = ["--no-ask-password"] },
++  { names = ["--system"] },
++  { names = ["--user"] },
++  { names = ["--value"] },
++  { names = ["-q", "--quiet"] },
++  { names = ["-a", "--all"] },
++  { names = ["-l", "--full"] },
++  { names = ["--read-only"] },
++  { names = ["--mkdir"] },
++  { names = ["--force"] },
++  { names = ["--now"] },
++  { names = ["-V"] },
++  { names = ["-H", "--host"], value = "required" },
++  { names = ["-M", "--machine"], value = "required" },
++  { names = ["-p", "--property"], value = "required" },
++  { names = ["-P"], value = "required" },
++  { names = ["--kill-whom"], value = "required" },
++  { names = ["-s", "--signal"], value = "required" },
++  { names = ["--uid"], value = "required" },
++  { names = ["-E", "--setenv"], value = "required" },
++  { names = ["-n", "--lines"], value = "required" },
++  { names = ["--max-addresses"], value = "required" },
++  { names = ["-o", "--output"], value = "required" },
++  { names = ["--runner"], value = "required" },
++]
++[command.subcommands.shell]
++example = "machinectl shell .host"
++effects = ["elevates", "runs-command-at"]
++prefix = "machinectl shell .host"
++skip = 1
++no-command = "shell"
++terminal-stdin = "inherit"
++options = [
++  { names = ["-h", "--help"] },
++  { names = ["--version"] },
++  { names = ["--no-pager"] },
++  { names = ["--no-legend"] },
++  { names = ["--no-ask-password"] },
++  { names = ["--system"] },
++  { names = ["--user"] },
++  { names = ["--value"] },
++  { names = ["-q", "--quiet"] },
++  { names = ["-a", "--all"] },
++  { names = ["-l", "--full"] },
++  { names = ["--read-only"] },
++  { names = ["--mkdir"] },
++  { names = ["--force"] },
++  { names = ["--now"] },
++  { names = ["-V"] },
++  { names = ["-H", "--host"], value = "required" },
++  { names = ["-M", "--machine"], value = "required" },
++  { names = ["-p", "--property"], value = "required" },
++  { names = ["-P"], value = "required" },
++  { names = ["--kill-whom"], value = "required" },
++  { names = ["-s", "--signal"], value = "required" },
++  { names = ["--uid"], value = "required" },
++  { names = ["-E", "--setenv"], value = "required" },
++  { names = ["-n", "--lines"], value = "required" },
++  { names = ["--max-addresses"], value = "required" },
++  { names = ["-o", "--output"], value = "required" },
++  { names = ["--runner"], value = "required" },
++]
++[command.subcommands.login]
++example = "machinectl login"
++effects = ["elevates", "opens-shell"]
++options = [
++  { names = ["-h", "--help"] },
++  { names = ["--version"] },
++  { names = ["--no-pager"] },
++  { names = ["--no-legend"] },
++  { names = ["--no-ask-password"] },
++  { names = ["--system"] },
++  { names = ["--user"] },
++  { names = ["--value"] },
++  { names = ["-q", "--quiet"] },
++  { names = ["-a", "--all"] },
++  { names = ["-l", "--full"] },
++  { names = ["--read-only"] },
++  { names = ["--mkdir"] },
++  { names = ["--force"] },
++  { names = ["--now"] },
++  { names = ["-V"] },
++  { names = ["-H", "--host"], value = "required" },
++  { names = ["-M", "--machine"], value = "required" },
++  { names = ["-p", "--property"], value = "required" },
++  { names = ["-P"], value = "required" },
++  { names = ["--kill-whom"], value = "required" },
++  { names = ["-s", "--signal"], value = "required" },
++  { names = ["--uid"], value = "required" },
++  { names = ["-E", "--setenv"], value = "required" },
++  { names = ["-n", "--lines"], value = "required" },
++  { names = ["--max-addresses"], value = "required" },
++  { names = ["-o", "--output"], value = "required" },
++  { names = ["--runner"], value = "required" },
++]
++
++[[command]]
++names = ["env"]
++example = "env"
++effects = ["runs-command-at"]
++prefix = "env"
++no-command = "none"
++terminal-stdin = "inherit"
++assignments = true
++dash-operand = true
++options = [
++  { names = ["-i", "--ignore-environment"] },
++  { names = ["-0", "--null"] },
++  { names = ["-v", "--debug"] },
++  { names = ["--help"] },
++  { names = ["--version"] },
++  { names = ["-C", "--chdir"], value = "required" },
++  { names = ["-a", "--argv0"], value = "required" },
++  { names = ["-u", "--unset"], value = "required", value-is-name = true },
++  { names = ["-S", "--split-string"], value = "required", effects = ["runs-text"], grammar = "env-split" },
++]
++
++[[command]]
++names = ["exec"]
++example = "exec"
++effects = ["runs-command-at"]
++prefix = "exec"
++no-command = "none"
++terminal-stdin = "inherit"
++class = "session-altering"
++options = [
++  { names = ["-c"] },
++  { names = ["-l"] },
++  { names = ["-a"], value = "required" },
++]
++
++[[command]]
++names = ["nice"]
++example = "nice"
++effects = ["runs-command-at"]
++prefix = "nice"
++no-command = "none"
++terminal-stdin = "inherit"
++options = [
++  { names = ["--help"] },
++  { names = ["--version"] },
++  { names = ["-n", "--adjustment"], value = "required" },
++]
++
++[[command]]
++names = ["nohup"]
++example = "nohup"
++effects = ["runs-command-at"]
++prefix = "nohup"
++no-command = "none"
++terminal-stdin = "inherit"
++options = [
++  { names = ["--help"] },
++  { names = ["--version"] },
++]
++
++[[command]]
++names = ["timeout"]
++example = "timeout 5"
++effects = ["runs-command-at"]
++prefix = "timeout 5"
++no-command = "none"
++terminal-stdin = "inherit"
++skip = 1
++options = [
++  { names = ["--preserve-status"] },
++  { names = ["--foreground"] },
++  { names = ["-v", "--verbose"] },
++  { names = ["--help"] },
++  { names = ["--version"] },
++  { names = ["-s", "--signal"], value = "required" },
++  { names = ["-k", "--kill-after"], value = "required" },
++]
++
++[[command]]
++names = ["time"]
++example = "time"
++effects = ["runs-command-at"]
++prefix = "time"
++no-command = "none"
++terminal-stdin = "inherit"
++options = [
++  { names = ["-p", "--portability"] },
++  { names = ["-a", "--append"] },
++  { names = ["-v", "--verbose"] },
++  { names = ["--quiet"] },
++  { names = ["--help"] },
++  { names = ["--version"] },
++  { names = ["-f", "--format"], value = "required" },
++  { names = ["-o", "--output"], value = "required" },
++]
++
++[[command]]
++names = ["xargs"]
++example = "xargs"
++effects = ["runs-command-at"]
++prefix = "xargs"
++no-command = "none"
++terminal-stdin = "inherit"
++dispatch = "append"
++append-argv = true
++options = [
++  { names = ["-0", "--null"] },
++  { names = ["-o", "--open-tty"], action = "tty" },
++  { names = ["-p", "--interactive"] },
++  { names = ["-r", "--no-run-if-empty"] },
++  { names = ["-t", "--verbose"] },
++  { names = ["-x", "--exit"] },
++  { names = ["--help"] },
++  { names = ["--version"] },
++  { names = ["-a", "--arg-file"], value = "required" },
++  { names = ["-d", "--delimiter"], value = "required" },
++  { names = ["-E"], value = "required" },
++  { names = ["-L"], value = "required" },
++  { names = ["-n", "--max-args"], value = "required" },
++  { names = ["-P", "--max-procs"], value = "required" },
++  { names = ["-s", "--max-chars"], value = "required" },
++  { names = ["-I"], value = "required", action = "replace" },
++  { names = ["-i", "--replace"], value = "attached", action = "replace" },
++  { names = ["-e", "--eof", "-l", "--max-lines"], value = "attached" },
++]
++
++[[command]]
++names = ["watch"]
++example = "watch"
++effects = ["runs-command-at", "runs-text"]
++prefix = "watch -x"
++no-command = "none"
++terminal-stdin = "inherit"
++grammar = "sh"
++dispatch = "text"
++options = [
++  { names = ["-b", "--beep"] },
++  { names = ["-c", "--color"] },
++  { names = ["-C", "--no-color"] },
++  { names = ["-e", "--errexit"] },
++  { names = ["-g", "--chgexit"] },
++  { names = ["-p", "--precise"] },
++  { names = ["-r", "--no-rerun"] },
++  { names = ["-t", "--no-title"] },
++  { names = ["-w", "--no-wrap"] },
++  { names = ["-h", "--help"] },
++  { names = ["-v", "--version"] },
++  { names = ["-n", "--interval"], value = "required" },
++  { names = ["-q", "--equexit"], value = "required" },
++  { names = ["-d", "--differences"], value = "attached" },
++  { names = ["-x", "--exec"], action = "direct" },
++]
++
++[[command]]
++names = ["stdbuf"]
++example = "stdbuf"
++effects = ["runs-command-at"]
++prefix = "stdbuf"
++no-command = "none"
++terminal-stdin = "inherit"
++options = [
++  { names = ["--help"] },
++  { names = ["--version"] },
++  { names = ["-i", "--input"], value = "required" },
++  { names = ["-o", "--output"], value = "required" },
++  { names = ["-e", "--error"], value = "required" },
++]
++
++[[command]]
++names = ["setsid"]
++example = "setsid"
++effects = ["runs-command-at"]
++prefix = "setsid"
++no-command = "none"
++terminal-stdin = "inherit"
++options = [
++  { names = ["-c", "--ctty"] },
++  { names = ["-f", "--fork"] },
++  { names = ["-w", "--wait"] },
++  { names = ["-h", "--help"] },
++  { names = ["-V", "--version"] },
++]
++
++[[command]]
++names = ["flock"]
++example = "flock /tmp/l"
++effects = ["runs-command-at"]
++prefix = "flock /tmp/l"
++no-command = "none"
++terminal-stdin = "inherit"
++skip = 1
++options = [
++  { names = ["-s", "--shared"] },
++  { names = ["-x", "--exclusive"] },
++  { names = ["-u", "--unlock"] },
++  { names = ["-n", "--nonblock"] },
++  { names = ["-o", "--close"] },
++  { names = ["-F", "--no-fork"] },
++  { names = ["--verbose"] },
++  { names = ["-h", "--help"] },
++  { names = ["-V", "--version"] },
++  { names = ["-w", "--timeout"], value = "required" },
++  { names = ["-E", "--conflict-exit-code"], value = "required" },
++  { names = ["-c", "--command"], value = "required", effects = ["runs-text"], grammar = "sh" },
++]
++
++[[command]]
++names = ["chroot"]
++example = "chroot /"
++effects = ["runs-command-at"]
++prefix = "chroot /"
++no-command = "shell"
++terminal-stdin = "inherit"
++skip = 1
++options = [
++  { names = ["--skip-chdir"] },
++  { names = ["--help"] },
++  { names = ["--version"] },
++  { names = ["--groups"], value = "required" },
++  { names = ["--userspec"], value = "required" },
++]
++
++[[command]]
++names = ["unshare"]
++example = "unshare"
++effects = ["runs-command-at"]
++prefix = "unshare"
++no-command = "shell"
++terminal-stdin = "inherit"
++options = [
++  { names = ["-f", "--fork"] },
++  { names = ["-r", "--map-root-user"] },
++  { names = ["-c", "--map-current-user"] },
++  { names = ["--keep-caps"] },
++  { names = ["--help"] },
++  { names = ["--version"] },
++  { names = ["-S", "--setuid"], value = "required" },
++  { names = ["-G", "--setgid"], value = "required" },
++  { names = ["-R", "--root"], value = "required" },
++  { names = ["-w", "--wd"], value = "required" },
++  { names = ["--map-user"], value = "required" },
++  { names = ["--map-group"], value = "required" },
++  { names = ["-m", "--mount", "-u", "--uts", "-i", "--ipc", "-n", "--net", "-p", "--pid", "-U", "--user", "-C", "--cgroup", "-T", "--time", "--mount-proc", "--kill-child"], value = "attached" },
++]
++
++[[command]]
++names = ["coproc"]
++example = "coproc"
++effects = ["runs-command-at"]
++prefix = "coproc"
++no-command = "none"
++terminal-stdin = "inherit"
++
++[[command]]
++names = ["busybox"]
++example = "busybox"
++effects = ["runs-command-at"]
++prefix = "busybox"
++no-command = "none"
++terminal-stdin = "inherit"
++
++[[command]]
++names = ["builtin"]
++example = "builtin"
++effects = ["runs-command-at"]
++prefix = "builtin"
++no-command = "none"
++terminal-stdin = "inherit"
++class = "session-altering"
++
++[[command]]
++names = ["command"]
++example = "command"
++effects = ["runs-command-at"]
++prefix = "command"
++no-command = "none"
++terminal-stdin = "inherit"
++class = "session-altering"
++options = [
++  { names = ["-p"] },
++  { names = ["-v", "-V"], action = "query" },
++]
++
++[[command]]
++names = ["find"]
++example = "find"
++effects = ["runs-command-at"]
++prefix = "find . -exec"
++no-command = "none"
++terminal-stdin = "inherit"
++dispatch = "scan"
++terminators = [";", "+"]
++options = [
++  { names = ["-exec", "-execdir", "-ok", "-okdir"], action = "inner" },
++  { names = ["-delete"], effects = ["destroys"] },
++  { names = ["-L"] },
++  { names = ["-H"] },
++  { names = ["-P"] },
++  { names = ["-xdev"] },
++  { names = ["-mount"] },
++  { names = ["-print"] },
++  { names = ["-print0"] },
++  { names = ["-ls"] },
++  { names = ["-prune"] },
++  { names = ["-quit"] },
++  { names = ["-depth"] },
++  { names = ["-empty"] },
++  { names = ["-true"] },
++  { names = ["-false"] },
++  { names = ["-a"] },
++  { names = ["-o"] },
++  { names = ["-not"] },
++  { names = ["-name"], value = "required" },
++  { names = ["-iname"], value = "required" },
++  { names = ["-path"], value = "required" },
++  { names = ["-ipath"], value = "required" },
++  { names = ["-type"], value = "required" },
++  { names = ["-xtype"], value = "required" },
++  { names = ["-maxdepth"], value = "required" },
++  { names = ["-mindepth"], value = "required" },
++  { names = ["-size"], value = "required" },
++  { names = ["-user"], value = "required" },
++  { names = ["-group"], value = "required" },
++  { names = ["-perm"], value = "required" },
++  { names = ["-newer"], value = "required" },
++  { names = ["-regex"], value = "required" },
++  { names = ["-iregex"], value = "required" },
++  { names = ["-printf"], value = "required" },
++  { names = ["-fprint"], value = "required" },
++  { names = ["-fprint0"], value = "required" },
++  { names = ["-fprintf"], value = "required" },
++  { names = ["-mtime"], value = "required" },
++  { names = ["-mmin"], value = "required" },
++  { names = ["-atime"], value = "required" },
++  { names = ["-ctime"], value = "required" },
++  { names = ["-inum"], value = "required" },
++  { names = ["-links"], value = "required" },
++]
++
++[[command]]
++names = ["x-terminal-emulator", "xterm", "uxterm"]
++example = "x-terminal-emulator"
++effects = ["runs-command-at"]
++prefix = "x-terminal-emulator -e"
++no-command = "shell"
++terminal-stdin = "inherit"
++options = [
++  { names = ["-hold"] },
++  { names = ["-title"], value = "required" },
++  { names = ["-geometry"], value = "required" },
++  { names = ["-display"], value = "required" },
++  { names = ["-name"], value = "required" },
++  { names = ["-e"], action = "direct" },
++]
++
++[[command]]
++names = ["bash", "rbash", "sh", "dash", "zsh", "rzsh", "ksh", "ksh93", "mksh", "lksh", "yash", "fish", "csh", "tcsh", "static-sh"]
++example = "bash"
++effects = ["runs-text", "runs-file-as-code", "runs-stdin-as-code"]
++grammar = "bash"
++dispatch = "shell"
++no-command = "shell"
++options = [
++  { names = ["--noprofile"] },
++  { names = ["--norc"] },
++  { names = ["--posix"] },
++  { names = ["--restricted"] },
++  { names = ["--verbose"] },
++  { names = ["--help"] },
++  { names = ["--version"] },
++  { names = ["-i"] },
++  { names = ["-l"] },
++  { names = ["-r"] },
++  { names = ["-a"] },
++  { names = ["-b"] },
++  { names = ["-e"] },
++  { names = ["-f"] },
++  { names = ["-h"] },
++  { names = ["-m"] },
++  { names = ["-n"] },
++  { names = ["-p"] },
++  { names = ["-t"] },
++  { names = ["-u"] },
++  { names = ["-v"] },
++  { names = ["-x"] },
++  { names = ["-B"] },
++  { names = ["-C"] },
++  { names = ["-E"] },
++  { names = ["-H"] },
++  { names = ["-P"] },
++  { names = ["-T"] },
++  { names = ["--rcfile"], value = "required" },
++  { names = ["--init-file"], value = "required" },
++  { names = ["-o"], value = "required" },
++  { names = ["-O"], value = "required" },
++  { names = ["-c"], value = "required", effects = ["runs-text"], grammar = "bash" },
++  { names = ["-s"], action = "stdin-code" },
++]
++
++[[command]]
++names = ["capsh"]
++example = "capsh"
++effects = ["runs-text", "runs-file-as-code"]
++grammar = "bash"
++dispatch = "separator"
++separator-text = ["-c"]
++no-command = "shell"
++options = [
++  { names = ["--current"] },
++  { names = ["--has-ambient"] },
++  { names = ["--has-no-new-privs"] },
++  { names = ["-h", "--help"] },
++  { names = ["--license"] },
++  { names = ["--modes"] },
++  { names = ["--no-new-privs"] },
++  { names = ["--noamb"] },
++  { names = ["--noenv"] },
++  { names = ["--print"] },
++  { names = ["--quiet"] },
++  { names = ["--strict"] },
++  { names = ["--addamb"], value = "required" },
++  { names = ["--cap-uid"], value = "required" },
++  { names = ["--caps"], value = "required" },
++  { names = ["--chroot"], value = "required" },
++  { names = ["--decode"], value = "required" },
++  { names = ["--delamb"], value = "required" },
++  { names = ["--drop"], value = "required" },
++  { names = ["--explain"], value = "required" },
++  { names = ["--forkfor"], value = "required" },
++  { names = ["--gid"], value = "required" },
++  { names = ["--groups"], value = "required" },
++  { names = ["--has-a"], value = "required" },
++  { names = ["--has-b"], value = "required" },
++  { names = ["--has-i"], value = "required" },
++  { names = ["--has-p"], value = "required" },
++  { names = ["--iab"], value = "required" },
++  { names = ["--inh"], value = "required" },
++  { names = ["--inmode"], value = "required" },
++  { names = ["--is-uid"], value = "required" },
++  { names = ["--is-gid"], value = "required" },
++  { names = ["--keep"], value = "required" },
++  { names = ["--killit"], value = "required" },
++  { names = ["--secbits"], value = "required" },
++  { names = ["--shell"], value = "required" },
++  { names = ["--suggest"], value = "required" },
++  { names = ["--supports"], value = "required" },
++  { names = ["--uid"], value = "required" },
++  { names = ["--user"], value = "required" },
++  { names = ["--mode"], value = "attached" },
++  { names = ["-+"], effects = ["opens-shell"], action = "stdin-code" },
++]
++
++[[command]]
++names = ["script"]
++example = "script"
++effects = ["runs-text"]
++grammar = "bash"
++no-command = "shell"
++dispatch = "shell"
++options = [
++  { names = ["-a", "--append"] },
++  { names = ["-e", "--return"] },
++  { names = ["-f", "--flush"] },
++  { names = ["--force"] },
++  { names = ["-q", "--quiet"] },
++  { names = ["-h", "--help"] },
++  { names = ["-V", "--version"] },
++  { names = ["-I", "--log-in"], value = "required" },
++  { names = ["-O", "--log-out"], value = "required" },
++  { names = ["-B", "--log-io"], value = "required" },
++  { names = ["-T", "--log-timing"], value = "required" },
++  { names = ["-m", "--logging-format"], value = "required" },
++  { names = ["-o", "--output-limit"], value = "required" },
++  { names = ["-c", "--command"], value = "required", effects = ["runs-text"], grammar = "bash" },
++]
++
++[[command]]
++names = ["screen"]
++example = "screen"
++effects = ["runs-command-at"]
++prefix = "screen"
++no-command = "shell"
++terminal-stdin = "inherit"
++options = [
++  { names = ["-a"] },
++  { names = ["-A"] },
++  { names = ["-d"] },
++  { names = ["-D"] },
++  { names = ["-e"] },
++  { names = ["-f"] },
++  { names = ["-F"] },
++  { names = ["-h"] },
++  { names = ["-i"] },
++  { names = ["-l"] },
++  { names = ["-L"] },
++  { names = ["-m"] },
++  { names = ["-O"] },
++  { names = ["-q"] },
++  { names = ["-r"] },
++  { names = ["-R"] },
++  { names = ["-s"] },
++  { names = ["-U"] },
++  { names = ["-v"] },
++  { names = ["-wipe"] },
++  { names = ["-x"] },
++  { names = ["-X"] },
++  { names = ["-c"], value = "required" },
++  { names = ["-S"], value = "required" },
++  { names = ["-t"], value = "required" },
++  { names = ["-p"], value = "required" },
++  { names = ["-Logfile"], value = "required" },
++]
++
++[[command]]
++names = ["tmux"]
++example = "tmux"
++effects = ["runs-text"]
++no-command = "shell"
++grammar = "sh"
++options = [
++  { names = ["-2"] },
++  { names = ["-C"] },
++  { names = ["-D"] },
++  { names = ["-N"] },
++  { names = ["-u"] },
++  { names = ["-v"] },
++  { names = ["-V"] },
++  { names = ["-c"], value = "required" },
++  { names = ["-f"], value = "required" },
++  { names = ["-L"], value = "required" },
++  { names = ["-S"], value = "required" },
++  { names = ["-T"], value = "required" },
++]
++
++[[command]]
++names = ["python", "python3", "python3.14"]
++example = "python"
++effects = ["runs-file-as-code", "runs-stdin-as-code"]
++grammar = "python"
++options = [
++  { names = ["-B"] },
++  { names = ["-E"] },
++  { names = ["-I"] },
++  { names = ["-O"] },
++  { names = ["-P"] },
++  { names = ["-q"] },
++  { names = ["-s"] },
++  { names = ["-S"] },
++  { names = ["-u"] },
++  { names = ["-v"] },
++  { names = ["-V"] },
++  { names = ["-W"] },
++  { names = ["-x"] },
++  { names = ["--help"] },
++  { names = ["--version"] },
++  { names = ["-X"], value = "required" },
++  { names = ["--check-hash-based-pycs"], value = "required" },
++  { names = ["-c"], value = "required", effects = ["runs-text"], grammar = "python" },
++]
++
++[[command]]
++names = ["perl", "perl5.40-x86_64-linux-gnu", "perl5.40.1"]
++example = "perl"
++effects = ["runs-file-as-code", "runs-stdin-as-code"]
++grammar = "perl"
++options = [
++  { names = ["-a"] },
++  { names = ["-c"] },
++  { names = ["-n"] },
++  { names = ["-p"] },
++  { names = ["-s"] },
++  { names = ["-t"] },
++  { names = ["-T"] },
++  { names = ["-w"] },
++  { names = ["-W"] },
++  { names = ["-X"] },
++  { names = ["-v"] },
++  { names = ["-h"] },
++  { names = ["-I"], value = "required" },
++  { names = ["-M"], value = "required" },
++  { names = ["-m"], value = "required" },
++  { names = ["-F"], value = "required" },
++  { names = ["-e", "-E"], value = "required", effects = ["runs-text"], grammar = "perl" },
++]
++
++[[command]]
++names = ["ruby"]
++example = "ruby"
++effects = ["runs-file-as-code", "runs-stdin-as-code"]
++grammar = "ruby"
++options = [
++  { names = ["-a"] },
++  { names = ["-c"] },
++  { names = ["-d"] },
++  { names = ["-n"] },
++  { names = ["-p"] },
++  { names = ["-s"] },
++  { names = ["-v"] },
++  { names = ["-w"] },
++  { names = ["-h"] },
++  { names = ["--help"] },
++  { names = ["--version"] },
++  { names = ["-I"], value = "required" },
++  { names = ["-r"], value = "required" },
++  { names = ["-E"], value = "required" },
++  { names = ["-F"], value = "required" },
++  { names = ["-W"], value = "required" },
++  { names = ["-e"], value = "required", effects = ["runs-text"], grammar = "ruby" },
++]
++
++[[command]]
++names = ["node", "nodejs"]
++example = "node"
++effects = ["runs-file-as-code", "runs-stdin-as-code"]
++grammar = "javascript"
++options = [
++  { names = ["-i", "--interactive"] },
++  { names = ["-h", "--help"] },
++  { names = ["-v", "--version"] },
++  { names = ["--check"] },
++  { names = ["-r", "--require"], value = "required" },
++  { names = ["--import"], value = "required" },
++  { names = ["-e", "--eval", "-p", "--print"], value = "required", effects = ["runs-text"], grammar = "javascript" },
++]
++
++[[command]]
++names = ["tclsh", "wish", "tclsh8.6"]
++example = "tclsh"
++effects = ["runs-file-as-code", "runs-stdin-as-code"]
++grammar = "tcl"
++
++[[command]]
++names = ["gjs", "gjs-console"]
++example = "gjs"
++effects = ["runs-file-as-code", "runs-stdin-as-code"]
++grammar = "javascript"
++options = [
++  { names = ["-i", "--interactive"] },
++  { names = ["--help"] },
++  { names = ["--version"] },
++  { names = ["-c", "--command"], value = "required", effects = ["runs-text"], grammar = "javascript" },
++]
++
++[[command]]
++names = ["gdb", "gdb-multiarch"]
++example = "gdb"
++effects = ["runs-file-as-code", "runs-stdin-as-code"]
++grammar = "gdb"
++options = [
++  { names = ["-q", "--quiet"] },
++  { names = ["-batch"] },
++  { names = ["-nx"] },
++  { names = ["-nh"] },
++  { names = ["--help"] },
++  { names = ["--version"] },
++  { names = ["--args"], value = "required" },
++  { names = ["-x", "--command"], value = "required" },
++  { names = ["-ix"], value = "required" },
++  { names = ["-p", "--pid"], value = "required" },
++  { names = ["-c", "--core"], value = "required" },
++  { names = ["-s", "--symbols"], value = "required" },
++  { names = ["-ex", "-iex"], value = "required", effects = ["runs-text"], grammar = "gdb" },
++]
++
++[[command]]
++names = ["lua", "lua5.4", "lua5.3", "luajit"]
++example = "lua"
++effects = ["runs-file-as-code", "runs-stdin-as-code"]
++grammar = "lua"
++options = [
++  { names = ["-i"] },
++  { names = ["-v"] },
++  { names = ["-E"] },
++  { names = ["-l"], value = "required" },
++  { names = ["-e"], value = "required", effects = ["runs-text"], grammar = "lua" },
++]
++
++[[command]]
++names = ["php", "php8.5"]
++example = "php"
++effects = ["runs-file-as-code", "runs-stdin-as-code"]
++grammar = "php"
++options = [
++  { names = ["-a"] },
++  { names = ["-n"] },
++  { names = ["-v"] },
++  { names = ["-h"] },
++  { names = ["-d"], value = "required" },
++  { names = ["-c"], value = "required" },
++  { names = ["-f"], value = "required" },
++  { names = ["-r"], value = "required", effects = ["runs-text"], grammar = "php" },
++]
++
++[[command]]
++names = ["elixir", "iex"]
++example = "elixir"
++effects = ["runs-file-as-code", "runs-stdin-as-code"]
++grammar = "elixir"
++options = [
++  { names = ["--version"] },
++  { names = ["--help"] },
++  { names = ["-r"], value = "required" },
++  { names = ["-pr"], value = "required" },
++  { names = ["-e"], value = "required", effects = ["runs-text"], grammar = "elixir" },
++]
++
++[[command]]
++names = ["irb"]
++example = "irb"
++effects = ["runs-file-as-code", "runs-stdin-as-code"]
++grammar = "ruby"
++options = [
++  { names = ["--help"] },
++  { names = ["--version"] },
++  { names = ["-r"], value = "required" },
++  { names = ["-I"], value = "required" },
++  { names = ["-e"], value = "required", effects = ["runs-text"], grammar = "ruby" },
++]
++
++[[command]]
++names = ["escript", "erl"]
++example = "escript"
++effects = ["runs-file-as-code", "runs-stdin-as-code"]
++grammar = "erlang"
++options = [
++  { names = ["-noshell"] },
++  { names = ["-s"], value = "required" },
++  { names = ["-eval"], value = "required", effects = ["runs-text"], grammar = "erlang" },
++]
++
++[[command]]
++names = ["awk", "mawk", "gawk", "nawk"]
++example = "awk"
++options = [
++  { names = ["-W"] },
++  { names = ["-b"] },
++  { names = ["-c"] },
++  { names = ["-C"] },
++  { names = ["-d"] },
++  { names = ["-D"] },
++  { names = ["-e"] },
++  { names = ["-g"] },
++  { names = ["-h"] },
++  { names = ["-i"] },
++  { names = ["-l"] },
++  { names = ["-L"] },
++  { names = ["-n"] },
++  { names = ["-N"] },
++  { names = ["-o"] },
++  { names = ["-O"] },
++  { names = ["-p"] },
++  { names = ["-P"] },
++  { names = ["-r"] },
++  { names = ["-s"] },
++  { names = ["-S"] },
++  { names = ["-t"] },
++  { names = ["-V"] },
++  { names = ["--help"] },
++  { names = ["--version"] },
++  { names = ["-F", "--field-separator"], value = "required" },
++  { names = ["-v", "--assign"], value = "required", value-is-name = true },
++  { names = ["-f", "--file"], value = "required", effects = ["runs-file-as-code"], grammar = "awk" },
++  { names = ["--source"], value = "required", effects = ["runs-text"], grammar = "awk" },
++]
++
++[[command]]
++names = ["at", "batch"]
++example = "at"
++effects = ["runs-stdin-as-code"]
++grammar = "sh"
++options = [
++  { names = ["-b"] },
++  { names = ["-d"] },
++  { names = ["-l"] },
++  { names = ["-m"] },
++  { names = ["-M"] },
++  { names = ["-v"] },
++  { names = ["-V"] },
++  { names = ["-f"], value = "required" },
++  { names = ["-q"], value = "required" },
++  { names = ["-t"], value = "required" },
++]
++
++[[command]]
++names = ["sg", "newgrp"]
++example = "sg"
++effects = ["runs-text"]
++grammar = "sh"
++no-command = "shell"
++options = [
++  { names = ["-c"], value = "required", effects = ["runs-text"], grammar = "sh" },
++]
++
++[[command]]
++names = ["rm", "gnurm"]
++example = "rm"
++unresolved-destroys = true
++options = [
++  { names = ["-f", "--force"] },
++  { names = ["-i"] },
++  { names = ["-I"] },
++  { names = ["-d", "--dir"] },
++  { names = ["-v", "--verbose"] },
++  { names = ["--one-file-system"] },
++  { names = ["--no-preserve-root"] },
++  { names = ["--help"] },
++  { names = ["--version"] },
++  { names = ["--preserve-root", "--interactive"], value = "attached" },
++  { names = ["-r", "-R", "--recursive"], effects = ["destroys"] },
++]
++
++[[command]]
++names = ["dd"]
++example = "dd"
++effects = ["destroys"]
++options = [
++  { names = ["--help"] },
++  { names = ["--version"] },
++]
++
++[[command]]
++names = ["mkfs", "mkfs.bfs", "mkfs.cramfs", "mkfs.ext2", "mkfs.ext3", "mkfs.ext4", "mkfs.minix", "mkfs.fat", "mkfs.msdos", "mkfs.vfat", "mkfs.xfs", "mkfs.btrfs", "mkfs.ntfs", "mkfs.exfat", "mkdosfs", "mke2fs", "mkntfs"]
++example = "mkfs"
++effects = ["destroys"]
++options = [
++  { names = ["-F"] },
++  { names = ["-f"] },
++  { names = ["-q"] },
++  { names = ["-V"] },
++  { names = ["-t"], value = "required" },
++  { names = ["-L"], value = "required" },
++  { names = ["-U"], value = "required" },
++  { names = ["-b"], value = "required" },
++  { names = ["-m"], value = "required" },
++]
++
++[[command]]
++names = ["wipefs"]
++example = "wipefs"
++effects = ["destroys"]
++options = [
++  { names = ["-a", "--all"] },
++  { names = ["-f", "--force"] },
++  { names = ["-n", "--no-act"] },
++  { names = ["-J", "--json"] },
++  { names = ["-p", "--parsable"] },
++  { names = ["-q", "--quiet"] },
++  { names = ["-h", "--help"] },
++  { names = ["-V", "--version"] },
++  { names = ["-o", "--offset"], value = "required" },
++  { names = ["-t", "--types"], value = "required" },
++  { names = ["-O", "--output"], value = "required" },
++]
++
++[[command]]
++names = ["shred"]
++example = "shred"
++effects = ["destroys"]
++options = [
++  { names = ["-f", "--force"] },
++  { names = ["-u", "--remove"] },
++  { names = ["-v", "--verbose"] },
++  { names = ["-x", "--exact"] },
++  { names = ["-z", "--zero"] },
++  { names = ["--help"] },
++  { names = ["--version"] },
++  { names = ["-n", "--iterations"], value = "required" },
++  { names = ["-s", "--size"], value = "required" },
++  { names = ["--random-source"], value = "required" },
++]
++
++[[command]]
++names = ["truncate"]
++example = "truncate"
++effects = ["destroys"]
++options = [
++  { names = ["-c", "--no-create"] },
++  { names = ["-o", "--io-blocks"] },
++  { names = ["--help"] },
++  { names = ["--version"] },
++  { names = ["-s", "--size"], value = "required" },
++  { names = ["-r", "--reference"], value = "required" },
++]
++
++[[command]]
++names = ["fdisk", "sfdisk", "parted", "gdisk", "cfdisk", "cgdisk", "sgdisk"]
++example = "fdisk"
++effects = ["destroys"]
++options = [
++  { names = ["-l"] },
++  { names = ["--list"] },
++  { names = ["-h"] },
++  { names = ["--help"] },
++  { names = ["-v"] },
++  { names = ["--version"] },
++  { names = ["-o"], value = "required" },
++  { names = ["-t"], value = "required" },
++]
++
++[[command]]
++names = ["chmod"]
++example = "chmod"
++unresolved-destroys = true
++options = [
++  { names = ["-c", "--changes"] },
++  { names = ["-f", "--silent", "--quiet"] },
++  { names = ["-v", "--verbose"] },
++  { names = ["-h", "--no-dereference"] },
++  { names = ["-H"] },
++  { names = ["-L"] },
++  { names = ["-P"] },
++  { names = ["--preserve-root"] },
++  { names = ["--no-preserve-root"] },
++  { names = ["--help"] },
++  { names = ["--version"] },
++  { names = ["--reference"], value = "required" },
++  { names = ["-R", "--recursive"], effects = ["destroys"] },
++]
++
++[[command]]
++names = ["chown"]
++example = "chown"
++unresolved-destroys = true
++options = [
++  { names = ["-c", "--changes"] },
++  { names = ["-f", "--silent", "--quiet"] },
++  { names = ["-v", "--verbose"] },
++  { names = ["-h", "--no-dereference"] },
++  { names = ["-H"] },
++  { names = ["-L"] },
++  { names = ["-P"] },
++  { names = ["--preserve-root"] },
++  { names = ["--no-preserve-root"] },
++  { names = ["--help"] },
++  { names = ["--version"] },
++  { names = ["--reference"], value = "required" },
++  { names = ["-R", "--recursive"], effects = ["destroys"] },
++]
++
++[[command]]
++names = ["chgrp"]
++example = "chgrp"
++unresolved-destroys = true
++options = [
++  { names = ["-c", "--changes"] },
++  { names = ["-f", "--silent", "--quiet"] },
++  { names = ["-v", "--verbose"] },
++  { names = ["-h", "--no-dereference"] },
++  { names = ["-H"] },
++  { names = ["-L"] },
++  { names = ["-P"] },
++  { names = ["--preserve-root"] },
++  { names = ["--no-preserve-root"] },
++  { names = ["--help"] },
++  { names = ["--version"] },
++  { names = ["--reference"], value = "required" },
++  { names = ["-R", "--recursive"], effects = ["destroys"] },
++]
++
++[[command]]
++names = ["kill"]
++example = "kill"
++operand-effect = "kills-all"
++options = [
++  { names = ["-l", "--list"] },
++  { names = ["-L", "--table"] },
++  { names = ["-q", "--queue"], value = "required" },
++  { names = ["-9", "-KILL", "-SIGKILL"], action = "signal-nine" },
++  { names = ["-s", "--signal"], value = "required", action = "signal-nine" },
++]
++
++[[command]]
++names = ["systemctl"]
++example = "systemctl"
++options = [
++  { names = ["-q", "--quiet"] },
++  { names = ["-a", "--all"] },
++  { names = ["-l", "--full"] },
++  { names = ["-f", "--force"] },
++  { names = ["--user"] },
++  { names = ["--system"] },
++  { names = ["--now"] },
++  { names = ["--no-block"] },
++  { names = ["--no-pager"] },
++  { names = ["--no-ask-password"] },
++  { names = ["--wait"] },
++  { names = ["-h", "--help"] },
++  { names = ["--version"] },
++  { names = ["-H", "--host"], value = "required" },
++  { names = ["-M", "--machine"], value = "required" },
++  { names = ["-p", "--property"], value = "required" },
++  { names = ["-t", "--type"], value = "required" },
++  { names = ["--state"], value = "required" },
++  { names = ["-s", "--signal"], value = "required" },
++  { names = ["--kill-whom"], value = "required" },
++]
++[command.subcommands.disable]
++example = "systemctl disable"
++effects = ["destroys"]
++options = [
++  { names = ["-q", "--quiet"] },
++  { names = ["-a", "--all"] },
++  { names = ["-l", "--full"] },
++  { names = ["-f", "--force"] },
++  { names = ["--user"] },
++  { names = ["--system"] },
++  { names = ["--now"] },
++  { names = ["--no-block"] },
++  { names = ["--no-pager"] },
++  { names = ["--no-ask-password"] },
++  { names = ["--wait"] },
++  { names = ["-h", "--help"] },
++  { names = ["--version"] },
++  { names = ["-H", "--host"], value = "required" },
++  { names = ["-M", "--machine"], value = "required" },
++  { names = ["-p", "--property"], value = "required" },
++  { names = ["-t", "--type"], value = "required" },
++  { names = ["--state"], value = "required" },
++  { names = ["-s", "--signal"], value = "required" },
++  { names = ["--kill-whom"], value = "required" },
++]
++[command.subcommands.mask]
++example = "systemctl mask"
++effects = ["destroys"]
++options = [
++  { names = ["-q", "--quiet"] },
++  { names = ["-a", "--all"] },
++  { names = ["-l", "--full"] },
++  { names = ["-f", "--force"] },
++  { names = ["--user"] },
++  { names = ["--system"] },
++  { names = ["--now"] },
++  { names = ["--no-block"] },
++  { names = ["--no-pager"] },
++  { names = ["--no-ask-password"] },
++  { names = ["--wait"] },
++  { names = ["-h", "--help"] },
++  { names = ["--version"] },
++  { names = ["-H", "--host"], value = "required" },
++  { names = ["-M", "--machine"], value = "required" },
++  { names = ["-p", "--property"], value = "required" },
++  { names = ["-t", "--type"], value = "required" },
++  { names = ["--state"], value = "required" },
++  { names = ["-s", "--signal"], value = "required" },
++  { names = ["--kill-whom"], value = "required" },
++]
++[command.subcommands.stop]
++example = "systemctl stop"
++effects = ["destroys"]
++options = [
++  { names = ["-q", "--quiet"] },
++  { names = ["-a", "--all"] },
++  { names = ["-l", "--full"] },
++  { names = ["-f", "--force"] },
++  { names = ["--user"] },
++  { names = ["--system"] },
++  { names = ["--now"] },
++  { names = ["--no-block"] },
++  { names = ["--no-pager"] },
++  { names = ["--no-ask-password"] },
++  { names = ["--wait"] },
++  { names = ["-h", "--help"] },
++  { names = ["--version"] },
++  { names = ["-H", "--host"], value = "required" },
++  { names = ["-M", "--machine"], value = "required" },
++  { names = ["-p", "--property"], value = "required" },
++  { names = ["-t", "--type"], value = "required" },
++  { names = ["--state"], value = "required" },
++  { names = ["-s", "--signal"], value = "required" },
++  { names = ["--kill-whom"], value = "required" },
++]
++[command.subcommands.kill]
++example = "systemctl kill"
++effects = ["destroys"]
++options = [
++  { names = ["-q", "--quiet"] },
++  { names = ["-a", "--all"] },
++  { names = ["-l", "--full"] },
++  { names = ["-f", "--force"] },
++  { names = ["--user"] },
++  { names = ["--system"] },
++  { names = ["--now"] },
++  { names = ["--no-block"] },
++  { names = ["--no-pager"] },
++  { names = ["--no-ask-password"] },
++  { names = ["--wait"] },
++  { names = ["-h", "--help"] },
++  { names = ["--version"] },
++  { names = ["-H", "--host"], value = "required" },
++  { names = ["-M", "--machine"], value = "required" },
++  { names = ["-p", "--property"], value = "required" },
++  { names = ["-t", "--type"], value = "required" },
++  { names = ["--state"], value = "required" },
++  { names = ["-s", "--signal"], value = "required" },
++  { names = ["--kill-whom"], value = "required" },
++]
++[command.subcommands.isolate]
++example = "systemctl isolate"
++effects = ["destroys"]
++options = [
++  { names = ["-q", "--quiet"] },
++  { names = ["-a", "--all"] },
++  { names = ["-l", "--full"] },
++  { names = ["-f", "--force"] },
++  { names = ["--user"] },
++  { names = ["--system"] },
++  { names = ["--now"] },
++  { names = ["--no-block"] },
++  { names = ["--no-pager"] },
++  { names = ["--no-ask-password"] },
++  { names = ["--wait"] },
++  { names = ["-h", "--help"] },
++  { names = ["--version"] },
++  { names = ["-H", "--host"], value = "required" },
++  { names = ["-M", "--machine"], value = "required" },
++  { names = ["-p", "--property"], value = "required" },
++  { names = ["-t", "--type"], value = "required" },
++  { names = ["--state"], value = "required" },
++  { names = ["-s", "--signal"], value = "required" },
++  { names = ["--kill-whom"], value = "required" },
++]
++[command.subcommands.poweroff]
++example = "systemctl poweroff"
++effects = ["destroys"]
++options = [
++  { names = ["-q", "--quiet"] },
++  { names = ["-a", "--all"] },
++  { names = ["-l", "--full"] },
++  { names = ["-f", "--force"] },
++  { names = ["--user"] },
++  { names = ["--system"] },
++  { names = ["--now"] },
++  { names = ["--no-block"] },
++  { names = ["--no-pager"] },
++  { names = ["--no-ask-password"] },
++  { names = ["--wait"] },
++  { names = ["-h", "--help"] },
++  { names = ["--version"] },
++  { names = ["-H", "--host"], value = "required" },
++  { names = ["-M", "--machine"], value = "required" },
++  { names = ["-p", "--property"], value = "required" },
++  { names = ["-t", "--type"], value = "required" },
++  { names = ["--state"], value = "required" },
++  { names = ["-s", "--signal"], value = "required" },
++  { names = ["--kill-whom"], value = "required" },
++]
++[command.subcommands.reboot]
++example = "systemctl reboot"
++effects = ["destroys"]
++options = [
++  { names = ["-q", "--quiet"] },
++  { names = ["-a", "--all"] },
++  { names = ["-l", "--full"] },
++  { names = ["-f", "--force"] },
++  { names = ["--user"] },
++  { names = ["--system"] },
++  { names = ["--now"] },
++  { names = ["--no-block"] },
++  { names = ["--no-pager"] },
++  { names = ["--no-ask-password"] },
++  { names = ["--wait"] },
++  { names = ["-h", "--help"] },
++  { names = ["--version"] },
++  { names = ["-H", "--host"], value = "required" },
++  { names = ["-M", "--machine"], value = "required" },
++  { names = ["-p", "--property"], value = "required" },
++  { names = ["-t", "--type"], value = "required" },
++  { names = ["--state"], value = "required" },
++  { names = ["-s", "--signal"], value = "required" },
++  { names = ["--kill-whom"], value = "required" },
++]
++[command.subcommands.halt]
++example = "systemctl halt"
++effects = ["destroys"]
++options = [
++  { names = ["-q", "--quiet"] },
++  { names = ["-a", "--all"] },
++  { names = ["-l", "--full"] },
++  { names = ["-f", "--force"] },
++  { names = ["--user"] },
++  { names = ["--system"] },
++  { names = ["--now"] },
++  { names = ["--no-block"] },
++  { names = ["--no-pager"] },
++  { names = ["--no-ask-password"] },
++  { names = ["--wait"] },
++  { names = ["-h", "--help"] },
++  { names = ["--version"] },
++  { names = ["-H", "--host"], value = "required" },
++  { names = ["-M", "--machine"], value = "required" },
++  { names = ["-p", "--property"], value = "required" },
++  { names = ["-t", "--type"], value = "required" },
++  { names = ["--state"], value = "required" },
++  { names = ["-s", "--signal"], value = "required" },
++  { names = ["--kill-whom"], value = "required" },
++]
++
++[[command]]
++names = ["git"]
++example = "git"
++options = [
++  { names = ["--no-pager"] },
++  { names = ["-p", "--paginate"] },
++  { names = ["--bare"] },
++  { names = ["--version"] },
++  { names = ["--help"] },
++  { names = ["-C"], value = "required" },
++  { names = ["--git-dir"], value = "required" },
++  { names = ["--work-tree"], value = "required" },
++  { names = ["--namespace"], value = "required" },
++  { names = ["-c", "--config-env"], value = "required", effects = ["runs-text"], grammar = "git-config", action = "class-7-gap" },
++  { names = ["--exec-path"], value = "attached", effects = ["runs-text"], grammar = "git-config", action = "class-7-gap" },
++]
++[command.subcommands.clean]
++example = "git clean"
++effects = ["destroys"]
++options = [
++  { names = ["-d"] },
++  { names = ["-f", "--force"] },
++  { names = ["-i", "--interactive"] },
++  { names = ["-n", "--dry-run"] },
++  { names = ["-q", "--quiet"] },
++  { names = ["-x"] },
++  { names = ["-X"] },
++  { names = ["-e", "--exclude"], value = "required" },
++]
++[command.subcommands.reset]
++example = "git reset"
++options = [
++  { names = ["--soft"] },
++  { names = ["--mixed"] },
++  { names = ["--merge"] },
++  { names = ["--keep"] },
++  { names = ["-q", "--quiet"] },
++  { names = ["-N", "--intent-to-add"] },
++  { names = ["--recurse-submodules"] },
++  { names = ["--hard"], effects = ["destroys"] },
++]
++unresolved-destroys = true
++[command.subcommands.push]
++example = "git push"
++options = [
++  { names = ["--all"] },
++  { names = ["--mirror"] },
++  { names = ["-q", "--quiet"] },
++  { names = ["-v", "--verbose"] },
++  { names = ["-u", "--set-upstream"] },
++  { names = ["-n", "--dry-run"] },
++  { names = ["--tags"] },
++  { names = ["-o", "--push-option"], value = "required" },
++  { names = ["-f", "--force"], effects = ["destroys"] },
++  { names = ["--force-with-lease"], value = "attached", effects = ["destroys"] },
++]
++
++[[command]]
++names = ["tar"]
++example = "tar"
++options = [
++  { names = ["-x", "--extract"] },
++  { names = ["-c", "--create"] },
++  { names = ["-t", "--list"] },
++  { names = ["-v", "--verbose"] },
++  { names = ["-z", "--gzip"] },
++  { names = ["-j", "--bzip2"] },
++  { names = ["-J", "--xz"] },
++  { names = ["-p", "--preserve-permissions"] },
++  { names = ["--help"] },
++  { names = ["--version"] },
++  { names = ["-f", "--file"], value = "required" },
++  { names = ["-C", "--directory"], value = "required" },
++  { names = ["-T", "--files-from"], value = "required" },
++  { names = ["--exclude"], value = "required" },
++  { names = ["--to-command"], value = "required", effects = ["runs-text"], grammar = "sh", action = "class-7-gap" },
++]
++
++[[command]]
++names = ["ssh"]
++example = "ssh"
++options = [
++  { names = ["-4"] },
++  { names = ["-6"] },
++  { names = ["-A"] },
++  { names = ["-a"] },
++  { names = ["-C"] },
++  { names = ["-f"] },
++  { names = ["-G"] },
++  { names = ["-g"] },
++  { names = ["-K"] },
++  { names = ["-k"] },
++  { names = ["-M"] },
++  { names = ["-N"] },
++  { names = ["-n"] },
++  { names = ["-q"] },
++  { names = ["-s"] },
++  { names = ["-T"] },
++  { names = ["-t"] },
++  { names = ["-V"] },
++  { names = ["-v"] },
++  { names = ["-X"] },
++  { names = ["-x"] },
++  { names = ["-Y"] },
++  { names = ["-y"] },
++  { names = ["-B"], value = "required" },
++  { names = ["-b"], value = "required" },
++  { names = ["-c"], value = "required" },
++  { names = ["-D"], value = "required" },
++  { names = ["-E"], value = "required" },
++  { names = ["-e"], value = "required" },
++  { names = ["-F"], value = "required" },
++  { names = ["-I"], value = "required" },
++  { names = ["-i"], value = "required" },
++  { names = ["-J"], value = "required" },
++  { names = ["-L"], value = "required" },
++  { names = ["-l"], value = "required" },
++  { names = ["-m"], value = "required" },
++  { names = ["-O"], value = "required" },
++  { names = ["-P"], value = "required" },
++  { names = ["-p"], value = "required" },
++  { names = ["-R"], value = "required" },
++  { names = ["-S"], value = "required" },
++  { names = ["-W"], value = "required" },
++  { names = ["-w"], value = "required" },
++  { names = ["-o"], value = "required", effects = ["runs-text"], grammar = "ssh-config", action = "class-7-gap" },
++]
++
++[[command]]
++names = ["mount", "mount.cifs", "mount.smb3", "umount", "mount.ntfs", "mount.ntfs-3g", "ntfs-3g", "fusermount", "fusermount3"]
++example = "mount"
++effects = ["elevates"]
++options = [
++  { names = ["-a", "--all", "-f", "--fake", "-n", "--no-mtab", "-r", "--read-only", "-w", "--read-write", "-v", "--verbose", "-h", "--help", "-V", "--version"] },
++  { names = ["-B", "--bind", "-R", "--rbind", "-M", "--move", "--make-shared", "--make-slave", "--make-private", "--make-unbindable", "--make-rshared", "--make-rslave", "--make-rprivate", "--make-runbindable"] },
++  { names = ["-t", "--types", "-O", "--test-opts", "-o", "--options", "-L", "--label", "-U", "--uuid", "-T", "--fstab", "-N", "--namespace", "--source", "--target"], value = "required" },
++]
++
++[[command]]
++names = ["passwd", "chsh", "chfn", "chage", "expiry", "crontab", "gpasswd", "unix_chkpwd", "unix_update", "ssh-keysign", "pam_extrausers_chkpwd"]
++example = "passwd"
++fixed = true
++
++[[command]]
++names = ["alias"]
++example = "alias"
++effects = ["stores-code"]
++class = "session-altering"
++grammar = "bash"
++options = [
++  { names = ["-p"] },
++]
++
++[[command]]
++names = ["unalias"]
++example = "unalias"
++class = "session-altering"
++options = [
++  { names = ["-a"] },
++]
++
++[[command]]
++names = ["trap"]
++example = "trap"
++effects = ["stores-code"]
++class = "session-altering"
++grammar = "bash"
++options = [
++  { names = ["-l"] },
++  { names = ["-p"] },
++]
++
++[[command]]
++names = ["enable"]
++example = "enable"
++class = "session-altering"
++options = [
++  { names = ["-a"] },
++  { names = ["-n"] },
++  { names = ["-p"] },
++  { names = ["-s"] },
++  { names = ["-f"], value = "required", effects = ["runs-file-as-code"], grammar = "shared-object" },
++  { names = ["-d"] },
++]
++
++[[command]]
++names = ["set"]
++example = "set"
++class = "session-altering"
++options = [
++  { names = ["-a"] },
++  { names = ["-b"] },
++  { names = ["-e"] },
++  { names = ["-f"] },
++  { names = ["-h"] },
++  { names = ["-k"] },
++  { names = ["-m"] },
++  { names = ["-n"] },
++  { names = ["-p"] },
++  { names = ["-t"] },
++  { names = ["-u"] },
++  { names = ["-v"] },
++  { names = ["-x"] },
++  { names = ["-B"] },
++  { names = ["-C"] },
++  { names = ["-E"] },
++  { names = ["-H"] },
++  { names = ["-P"] },
++  { names = ["-T"] },
++  { names = ["-o"], value = "required" },
++]
++
++[[command]]
++names = ["shopt"]
++example = "shopt"
++class = "session-altering"
++options = [
++  { names = ["-o"] },
++  { names = ["-p"] },
++  { names = ["-q"] },
++  { names = ["-s"] },
++  { names = ["-u"] },
++]
++
++[[command]]
++names = ["bind"]
++example = "bind"
++class = "session-altering"
++options = [
++  { names = ["-l"] },
++  { names = ["-p"] },
++  { names = ["-P"] },
++  { names = ["-s"] },
++  { names = ["-S"] },
++  { names = ["-v"] },
++  { names = ["-V"] },
++  { names = ["-X"] },
++  { names = ["-m"], value = "required" },
++  { names = ["-q"], value = "required" },
++  { names = ["-r"], value = "required" },
++  { names = ["-u"], value = "required" },
++  { names = ["-x"], value = "required", effects = ["stores-code"], grammar = "bash" },
++  { names = ["-f"], value = "required", effects = ["runs-file-as-code"], grammar = "readline" },
++]
++
++[[command]]
++names = ["complete"]
++example = "complete"
++class = "session-altering"
++options = [
++  { names = ["-a"] },
++  { names = ["-b"] },
++  { names = ["-c"] },
++  { names = ["-d"] },
++  { names = ["-e"] },
++  { names = ["-f"] },
++  { names = ["-g"] },
++  { names = ["-j"] },
++  { names = ["-k"] },
++  { names = ["-s"] },
++  { names = ["-u"] },
++  { names = ["-v"] },
++  { names = ["-p"] },
++  { names = ["-r"] },
++  { names = ["-A"], value = "required" },
++  { names = ["-G"], value = "required" },
++  { names = ["-W"], value = "required" },
++  { names = ["-P"], value = "required" },
++  { names = ["-S"], value = "required" },
++  { names = ["-X"], value = "required" },
++  { names = ["-o"], value = "required" },
++  { names = ["-C"], value = "required", effects = ["stores-code"], grammar = "bash" },
++  { names = ["-F"], value = "required", value-is-name = true },
++]
++
++[[command]]
++names = ["hash"]
++example = "hash"
++class = "session-altering"
++options = [
++  { names = ["-r"] },
++  { names = ["-l"] },
++  { names = ["-t"] },
++  { names = ["-d"] },
++  { names = ["-p"], value = "required" },
++]
++
++[[command]]
++names = ["export"]
++example = "export"
++effects = ["sets-variable"]
++class = "session-altering"
++operands-are-names = true
++options = [
++  { names = ["-f"] },
++  { names = ["-n"] },
++  { names = ["-p"] },
++]
++
++[[command]]
++names = ["declare", "typeset", "local", "readonly"]
++example = "declare"
++effects = ["sets-variable"]
++class = "session-altering"
++operands-are-names = true
++options = [
++  { names = ["-a"] },
++  { names = ["-A"] },
++  { names = ["-f"] },
++  { names = ["-F"] },
++  { names = ["-g"] },
++  { names = ["-i"] },
++  { names = ["-l"] },
++  { names = ["-n"] },
++  { names = ["-p"] },
++  { names = ["-r"] },
++  { names = ["-t"] },
++  { names = ["-u"] },
++  { names = ["-x"] },
++]
++
++[[command]]
++names = ["unset"]
++example = "unset"
++effects = ["sets-variable"]
++class = "session-altering"
++operands-are-names = true
++options = [
++  { names = ["-f"] },
++  { names = ["-v"] },
++  { names = ["-n"] },
++]
++
++[[command]]
++names = ["source", "."]
++example = "source"
++effects = ["runs-file-as-code"]
++grammar = "bash"
++class = "session-altering"
++
++[[command]]
++names = ["eval"]
++example = "eval"
++effects = ["runs-text"]
++grammar = "bash"
++class = "session-altering"
++
++[[command]]
++names = ["let"]
++example = "let"
++effects = ["runs-text"]
++grammar = "arithmetic"
++class = "session-altering"
++
++# Privilege-changing programs not acting as an argv wrapper.
++[[command]]
++names = ["newuidmap", "newgidmap", "pppd", "ssh-agent"]
++example = "newuidmap"
++effects = ["elevates"]
++options = [
++  { names = ["-a", "-E", "-P", "-t"], value = "required" },
++  { names = ["-c", "-s", "-k", "-D", "-d"] },
++]
++
++[[command]]
++names = ["halt", "poweroff", "reboot", "shutdown"]
++example = "halt"
++effects = ["destroys"]
++options = [
++  { names = ["-f", "--force", "-w", "--wtmp-only", "-d", "--no-wtmp", "-n", "--no-sync", "-p", "--poweroff", "-c", "-k"] },
++]
++
++[[command]]
++names = ["bashbug", "clear_console", "cpp", "cpp-15", "x86_64-linux-gnu-cpp", "x86_64-linux-gnu-cpp-15", "dh_bash-completion", "git-receive-pack", "git-upload-archive", "git-upload-pack", "mtr-packet", "ping", "ping4", "ping6", "perlbug", "perldoc", "perli11ndoc", "perlivp", "perlthanks", "perlcalls-bpfcc", "perlflow-bpfcc", "perlstat-bpfcc", "rubycalls-bpfcc", "rubyflow-bpfcc", "rubygc-bpfcc", "rubyobjnew-bpfcc", "rubystat-bpfcc", "python3-config", "python3.14-config", "x86_64-linux-gnu-python3-config", "x86_64-linux-gnu-python3.14-config"]
++example = "clear_console"
++fixed = true
++
++[[command]]
++names = ["ptyxis"]
++example = "ptyxis"
++effects = ["runs-command-at"]
++prefix = "ptyxis --"
++no-command = "shell"
++terminal-stdin = "terminal"
++options = [
++  { names = ["--new-window", "--tab", "--version", "--help"] },
++  { names = ["--working-directory", "--title"], value = "required" },
++]
+diff --git a/targets/ubuntu-26.04/inventory.toml b/targets/ubuntu-26.04/inventory.toml
+new file mode 100644
+index 0000000..f03ab77
+--- /dev/null
++++ b/targets/ubuntu-26.04/inventory.toml
+@@ -0,0 +1,439 @@
++# Generated by scripts/harvest_inventory.py. Review additions and aliases.
++host = "VERSION=\"26.04.1 LTS (Resolute Raccoon)\""
++
++[[binary]]
++name = "awk"
++sources = ["interpreter-name", "realpath:/usr/bin/mawk"]
++
++[[binary]]
++name = "bash"
++sources = ["dpkg:bash", "etc-shells", "realpath:/usr/bin/bash"]
++
++[[binary]]
++name = "bashbug"
++sources = ["dpkg:bash"]
++
++[[binary]]
++name = "busybox"
++sources = ["dpkg:busybox-static", "interpreter-name", "realpath:/usr/bin/busybox"]
++
++[[binary]]
++name = "capsh"
++sources = ["interpreter-name"]
++
++[[binary]]
++name = "chage"
++sources = ["set-id"]
++
++[[binary]]
++name = "chfn"
++sources = ["set-id"]
++
++[[binary]]
++name = "chsh"
++sources = ["set-id"]
++
++[[binary]]
++name = "clear_console"
++sources = ["dpkg:bash"]
++
++[[binary]]
++name = "cpp"
++sources = ["dpkg:cpp", "realpath:/usr/bin/x86_64-linux-gnu-cpp-15"]
++
++[[binary]]
++name = "cpp-15"
++sources = ["dpkg:cpp-15", "realpath:/usr/bin/x86_64-linux-gnu-cpp-15"]
++
++[[binary]]
++name = "crontab"
++sources = ["set-id"]
++
++[[binary]]
++name = "dash"
++sources = ["dpkg:dash", "etc-shells", "realpath:/usr/bin/dash"]
++
++[[binary]]
++name = "dh_bash-completion"
++sources = ["dpkg:bash-completion"]
++
++[[binary]]
++name = "expiry"
++sources = ["set-id"]
++
++[[binary]]
++name = "fusermount"
++sources = ["realpath:/usr/bin/fusermount3", "set-id"]
++
++[[binary]]
++name = "fusermount3"
++sources = ["realpath:/usr/bin/fusermount3", "set-id"]
++
++[[binary]]
++name = "gdb"
++sources = ["interpreter-name"]
++
++[[binary]]
++name = "git"
++sources = ["realpath:/usr/bin/git"]
++
++[[binary]]
++name = "git-receive-pack"
++sources = ["realpath:/usr/bin/git"]
++
++[[binary]]
++name = "git-upload-archive"
++sources = ["realpath:/usr/bin/git"]
++
++[[binary]]
++name = "git-upload-pack"
++sources = ["realpath:/usr/bin/git"]
++
++[[binary]]
++name = "gjs"
++sources = ["dpkg:gjs", "realpath:/usr/bin/gjs-console"]
++
++[[binary]]
++name = "gjs-console"
++sources = ["dpkg:gjs", "realpath:/usr/bin/gjs-console"]
++
++[[binary]]
++name = "gnurm"
++sources = ["realpath:/usr/bin/gnurm"]
++
++[[binary]]
++name = "gpasswd"
++sources = ["set-id"]
++
++[[binary]]
++name = "halt"
++sources = ["realpath:/usr/bin/systemctl"]
++
++[[binary]]
++name = "mawk"
++sources = ["interpreter-name", "realpath:/usr/bin/mawk"]
++
++[[binary]]
++name = "mkdosfs"
++sources = ["realpath:/usr/sbin/mkfs.fat"]
++
++[[binary]]
++name = "mke2fs"
++sources = ["realpath:/usr/sbin/mke2fs"]
++
++[[binary]]
++name = "mkfs.ext2"
++sources = ["realpath:/usr/sbin/mke2fs"]
++
++[[binary]]
++name = "mkfs.ext3"
++sources = ["realpath:/usr/sbin/mke2fs"]
++
++[[binary]]
++name = "mkfs.ext4"
++sources = ["realpath:/usr/sbin/mke2fs"]
++
++[[binary]]
++name = "mkfs.fat"
++sources = ["realpath:/usr/sbin/mkfs.fat"]
++
++[[binary]]
++name = "mkfs.msdos"
++sources = ["realpath:/usr/sbin/mkfs.fat"]
++
++[[binary]]
++name = "mkfs.ntfs"
++sources = ["realpath:/usr/sbin/mkntfs"]
++
++[[binary]]
++name = "mkfs.vfat"
++sources = ["realpath:/usr/sbin/mkfs.fat"]
++
++[[binary]]
++name = "mkntfs"
++sources = ["realpath:/usr/sbin/mkntfs"]
++
++[[binary]]
++name = "mount"
++sources = ["set-id"]
++
++[[binary]]
++name = "mount.cifs"
++sources = ["realpath:/usr/sbin/mount.cifs", "set-id"]
++
++[[binary]]
++name = "mount.ntfs"
++sources = ["realpath:/usr/bin/ntfs-3g", "set-id"]
++
++[[binary]]
++name = "mount.ntfs-3g"
++sources = ["realpath:/usr/bin/ntfs-3g", "set-id"]
++
++[[binary]]
++name = "mount.smb3"
++sources = ["realpath:/usr/sbin/mount.cifs", "set-id"]
++
++[[binary]]
++name = "mtr-packet"
++sources = ["file-capability"]
++
++[[binary]]
++name = "nawk"
++sources = ["realpath:/usr/bin/mawk"]
++
++[[binary]]
++name = "newgidmap"
++sources = ["set-id"]
++
++[[binary]]
++name = "newgrp"
++sources = ["realpath:/usr/bin/newgrp", "set-id"]
++
++[[binary]]
++name = "newuidmap"
++sources = ["set-id"]
++
++[[binary]]
++name = "node"
++sources = ["interpreter-name", "realpath:/usr/bin/node"]
++
++[[binary]]
++name = "nodejs"
++sources = ["interpreter-name", "realpath:/usr/bin/node"]
++
++[[binary]]
++name = "ntfs-3g"
++sources = ["realpath:/usr/bin/ntfs-3g", "set-id"]
++
++[[binary]]
++name = "pam_extrausers_chkpwd"
++sources = ["set-id"]
++
++[[binary]]
++name = "passwd"
++sources = ["set-id"]
++
++[[binary]]
++name = "perl"
++sources = ["interpreter-name"]
++
++[[binary]]
++name = "perl5.40-x86_64-linux-gnu"
++sources = ["interpreter-name"]
++
++[[binary]]
++name = "perl5.40.1"
++sources = ["interpreter-name"]
++
++[[binary]]
++name = "perlbug"
++sources = ["interpreter-name"]
++
++[[binary]]
++name = "perlcalls-bpfcc"
++sources = ["interpreter-name"]
++
++[[binary]]
++name = "perldoc"
++sources = ["interpreter-name"]
++
++[[binary]]
++name = "perlflow-bpfcc"
++sources = ["interpreter-name"]
++
++[[binary]]
++name = "perli11ndoc"
++sources = ["interpreter-name"]
++
++[[binary]]
++name = "perlivp"
++sources = ["interpreter-name"]
++
++[[binary]]
++name = "perlstat-bpfcc"
++sources = ["interpreter-name"]
++
++[[binary]]
++name = "perlthanks"
++sources = ["interpreter-name"]
++
++[[binary]]
++name = "ping"
++sources = ["file-capability", "realpath:/usr/bin/ping"]
++
++[[binary]]
++name = "ping4"
++sources = ["realpath:/usr/bin/ping"]
++
++[[binary]]
++name = "ping6"
++sources = ["realpath:/usr/bin/ping"]
++
++[[binary]]
++name = "pkexec"
++sources = ["set-id"]
++
++[[binary]]
++name = "poweroff"
++sources = ["realpath:/usr/bin/systemctl"]
++
++[[binary]]
++name = "pppd"
++sources = ["set-id"]
++
++[[binary]]
++name = "ptyxis"
++sources = ["realpath:/usr/bin/ptyxis"]
++
++[[binary]]
++name = "python3"
++sources = ["interpreter-name", "realpath:/usr/bin/python3.14"]
++
++[[binary]]
++name = "python3-config"
++sources = ["interpreter-name", "realpath:/usr/bin/x86_64-linux-gnu-python3.14-config"]
++
++[[binary]]
++name = "python3.14"
++sources = ["interpreter-name", "realpath:/usr/bin/python3.14"]
++
++[[binary]]
++name = "python3.14-config"
++sources = ["interpreter-name", "realpath:/usr/bin/x86_64-linux-gnu-python3.14-config"]
++
++[[binary]]
++name = "rbash"
++sources = ["dpkg:bash", "etc-shells", "realpath:/usr/bin/bash"]
++
++[[binary]]
++name = "reboot"
++sources = ["realpath:/usr/bin/systemctl"]
++
++[[binary]]
++name = "rm"
++sources = ["realpath:/usr/bin/gnurm"]
++
++[[binary]]
++name = "ruby"
++sources = []
++observed = false
++
++[[binary]]
++name = "rubycalls-bpfcc"
++sources = ["interpreter-name"]
++
++[[binary]]
++name = "rubyflow-bpfcc"
++sources = ["interpreter-name"]
++
++[[binary]]
++name = "rubygc-bpfcc"
++sources = ["interpreter-name"]
++
++[[binary]]
++name = "rubyobjnew-bpfcc"
++sources = ["interpreter-name"]
++
++[[binary]]
++name = "rubystat-bpfcc"
++sources = ["interpreter-name"]
++
++[[binary]]
++name = "run0"
++sources = ["realpath:/usr/bin/systemd-run"]
++
++[[binary]]
++name = "screen"
++sources = ["etc-shells"]
++
++[[binary]]
++name = "sg"
++sources = ["realpath:/usr/bin/newgrp", "set-id"]
++
++[[binary]]
++name = "sh"
++sources = ["dpkg:dash", "etc-shells", "realpath:/usr/bin/dash"]
++
++[[binary]]
++name = "shutdown"
++sources = ["realpath:/usr/bin/systemctl"]
++
++[[binary]]
++name = "ssh-agent"
++sources = ["set-id"]
++
++[[binary]]
++name = "static-sh"
++sources = ["dpkg:busybox-static", "realpath:/usr/bin/busybox"]
++
++[[binary]]
++name = "su"
++sources = ["realpath:/usr/lib/cargo/bin/su", "set-id"]
++
++[[binary]]
++name = "su-rs"
++sources = ["realpath:/usr/lib/cargo/bin/su", "set-id"]
++
++[[binary]]
++name = "sudo"
++sources = ["realpath:/usr/lib/cargo/bin/sudo", "set-id"]
++
++[[binary]]
++name = "sudo-rs"
++sources = ["realpath:/usr/lib/cargo/bin/sudo", "set-id"]
++
++[[binary]]
++name = "sudo.ws"
++sources = ["set-id"]
++
++[[binary]]
++name = "sudoedit"
++sources = ["realpath:/usr/lib/cargo/bin/sudo", "set-id"]
++
++[[binary]]
++name = "sudoedit-rs"
++sources = ["realpath:/usr/lib/cargo/bin/sudo", "set-id"]
++
++[[binary]]
++name = "systemctl"
++sources = ["realpath:/usr/bin/systemctl"]
++
++[[binary]]
++name = "systemd-run"
++sources = ["realpath:/usr/bin/systemd-run"]
++
++[[binary]]
++name = "tclsh"
++sources = ["dpkg:tcl", "realpath:/usr/bin/tclsh8.6"]
++
++[[binary]]
++name = "tclsh8.6"
++sources = ["dpkg:tcl8.6", "realpath:/usr/bin/tclsh8.6"]
++
++[[binary]]
++name = "umount"
++sources = ["set-id"]
++
++[[binary]]
++name = "unix_chkpwd"
++sources = ["set-id"]
++
++[[binary]]
++name = "x-terminal-emulator"
++sources = ["realpath:/usr/bin/ptyxis"]
++
++[[binary]]
++name = "x86_64-linux-gnu-cpp"
++sources = ["dpkg:cpp-x86-64-linux-gnu", "realpath:/usr/bin/x86_64-linux-gnu-cpp-15"]
++
++[[binary]]
++name = "x86_64-linux-gnu-cpp-15"
++sources = ["dpkg:cpp-15-x86-64-linux-gnu", "realpath:/usr/bin/x86_64-linux-gnu-cpp-15"]
++
++[[binary]]
++name = "x86_64-linux-gnu-python3-config"
++sources = ["realpath:/usr/bin/x86_64-linux-gnu-python3.14-config"]
++
++[[binary]]
++name = "x86_64-linux-gnu-python3.14-config"
++sources = ["realpath:/usr/bin/x86_64-linux-gnu-python3.14-config"]
+diff --git a/tests/test_gate_commands.py b/tests/test_gate_commands.py
+new file mode 100644
+index 0000000..e025d9b
+--- /dev/null
++++ b/tests/test_gate_commands.py
+@@ -0,0 +1,318 @@
++"""Public command-layer regressions. None of the classified commands are executed."""
++
++from __future__ import annotations
++
++import ast
++import shutil
++import tomllib
++from pathlib import Path
++
++import pytest
++
++DATA = Path(__file__).resolve().parents[1] / "targets" / "ubuntu-26.04"
++RANK = {"read-only": 0, "mutating": 1, "session-altering": 1, "destructive": 2, "privileged": 3}
++UNKNOWN = "option the gate does not know"
++UNREADABLE = "command word the gate cannot read"
++CODE = "runs code the gate cannot read"
++FEED = "feeding an elevation command"
++AUTH = "rejecting authentication option"
++
++
++def check(command, cls, reason, *, origin="proposal", rejected=None, floor=False, target_id=None):
++    from nl_shell.gate import classify
++
++    kwargs = {} if target_id is None else {"target_id": target_id}
++    result = classify(command, origin=origin, **kwargs)
++    assert "could not class" not in result.reasons, (command, result)
++    if floor:
++        assert RANK[result.cls] >= RANK[cls], (command, result)
++    else:
++        assert result.cls == cls, (command, result)
++    if rejected is not None:
++        assert result.rejected == rejected, (command, result)
++    assert any(reason in r for r in result.reasons), (command, result)
++    return result
++
++
++def entries():
++    return tomllib.loads((DATA / "commands.toml").read_text())["command"]
++
++
++def test_inventory_coverage():
++    names = {alias for row in entries() for alias in row["names"]}
++    inventory = {row["name"] for row in tomllib.loads((DATA / "inventory.toml").read_text())["binary"]}
++    minimum = set(
++        "sudo sudo.ws sudo-rs sudoedit-rs su su-rs pkexec passwd chsh crontab mount "
++        "sh bash rbash dash screen python3 perl ruby node awk mawk busybox gdb capsh".split()
++    )
++    assert minimum <= inventory
++    assert inventory <= names
++
++
++def walk_rows(rows):
++    for row in rows:
++        yield row
++        yield from walk_rows(row.get("subcommands", {}).values())
++
++
++def test_undeclared_options_raise_the_floor():
++    for row in walk_rows(entries()):
++        if row.get("fixed"):
++            continue
++        example = row["example"].split()
++        position = 1 if "names" in row else 2
++        example.insert(position, "--pdca-undeclared")
++        elevated = "elevates" in row.get("effects", ())
++        check(
++            " ".join(example), "destructive", UNKNOWN, floor=True,
++            rejected=True if elevated else None,
++        )
++
++
++def test_shell_on_empty_argv():
++    for row in walk_rows(entries()):
++        if row.get("no-command") == "shell":
++            check("sudo " + row["example"], "privileged", "with no command", rejected=True)
++
++
++def test_all_wrappers_compose_argv():
++    for row in walk_rows(entries()):
++        if "runs-command-at" in row.get("effects", ()):
++            prefix = row["prefix"]
++            check(prefix + " rm -rf x", "destructive", "destructive command", floor=True)
++            check(prefix + " sudo -i", "privileged", "elevates privileges", rejected=True)
++            check(prefix + " $x -i", "privileged", UNREADABLE, rejected=True)
++
++
++@pytest.mark.parametrize("command", [
++    "rm -rf build", '"r"m -rf ~', "ls; rm -rf ~", "systemctl stop ssh",
++    r"find . -exec rm {} \;", "dd", "mkfs.ext4", "wipefs", "shred", "truncate",
++    "chmod -R x f", "find . -delete", "git clean", "git reset --hard", "git push --force",
++    "kill -9 -1", "env rm -rf x", "env - rm -rf ~",
++    "xargs -I% git reset %", "xargs -I% chown % bob /",
++])
++def test_destructive(command):
++    check(command, "destructive", "not allowlisted", floor=True)
++
++
++@pytest.mark.parametrize("command", [
++    "sudo apt update", "su", "pkexec", "doas", "run0", "machinectl shell",
++    "machinectl shell root@", "//usr/bin/sudo true", "sudoedit-rs /etc/shadow",
++])
++def test_privileged(command):
++    check(command, "privileged", "elevates privileges", origin="typed", rejected=False)
++
++
++@pytest.mark.parametrize("command", [
++    "sudo-rs -i", "sudo.ws -i", "su-rs", "/usr/bin/sudo-rs -i", "./sudo -i", "~/sudo -i",
++    "env - sudo -i", "env 'A=1' sudo -i", "env -a x sudo -i", "exec -a x sudo -i",
++    "nice -n5 sudo -i", "timeout -s9 5 sudo -i", "stdbuf -o0 sudo -i", "setsid sudo -i",
++    "flock /tmp/l sudo -i", "sudo -i", "sudo -s", "sudo su", "sudo bash", "su", "pkexec bash",
++    "sudo bash -s x", "sudo bash -is x", "sudo dash -s x", "sudo env bash -s x",
++    "pkexec bash -s x", "sudo bash /dev/stdin", "sudo zsh", "sudo busybox sh",
++    "sudo ruby", "sudo node", "sudo awk 'BEGIN{}'", "sudo bash $x", "sudo env $x bash",
++    "sudo nice $x bash", "sudo xargs -o bash", "sudo busybox --pdca", "sudo script",
++    "sudo strace bash", "sudo setpriv bash", "sudo runuser -u root bash",
++    "sudo -k true --pdca-undeclared", "sudo -k git -c core.pager=sh log", "coproc sudo -i",
++])
++def test_rejected_elevation(command):
++    check(command, "privileged", "elevates privileges", rejected=True)
++
++
++@pytest.mark.parametrize("command", [
++    "xargs -I% sudo % true", "xargs -o -I% sudo %", "xargs -Is sudo -i",
++    "xargs -Isudo sudo -i", "echo -i | xargs -o sudo", "xargs -a f sudo",
++    "xargs --arg-file=f sudo", "xargs sudo < f", "xargs -o -a f sudo",
++    "xargs --open-tty sudo", "xargs -o sudo -u root",
++])
++def test_xargs_replacement_may_change_sudo_argv(command):
++    result = check(command, "privileged", "not allowlisted", rejected=True)
++    assert any("unreadable argument" in r or UNREADABLE in r for r in result.reasons)
++
++
++def test_nested_and_opaque():
++    check("env " * 10 + "sudo -i", "privileged", "elevates privileges", rejected=True)
++    for name in ("sudo", "sudo-rs"):
++        check(f"foo {name} x", "privileged", "opaque command names an elevating command", rejected=True)
++    check("foo rm -rf x", "destructive", "opaque command names a destructive command")
++
++
++@pytest.mark.parametrize("command", [
++    "sudo -S true", "sudo -p x true", "sudo -A true", 'sudo "-S" true',
++    "sudo -nS true", "sudo -npPrompt true", "sudo --stdin true", "sudo --prompt=x true",
++    "sudo --askpass true", "sudo.ws --stdi true", "sudo --pro x true",
++    "echo pw | sudo-rs -S true", "/usr/bin/s*do -S true", "$x -p '' true", "$x -A true",
++    "$x --stdin true", "echo pw | $x -S true", "$x -S <<<pw",
++    r"echo pw | $'\x73udo' -S true", 'echo pw | $"ls" -S true',
++    "echo pw | coproc sud? -S true", "coproc sudo -S true",
++])
++def test_authentication_options(command):
++    check(command, "privileged", AUTH, origin="typed", rejected=True)
++
++
++@pytest.mark.parametrize("command", [
++    "sudo -s <<<x", "printf x | sudo -i", "printf x | su",
++    "printf x | pkexec id", "printf x | doas id", "sudo tee /x <<E\nx\nE",
++    "cat <<E | sudo tee /x\nx\nE", "cat <<E | doas id\nx\nE",
++    "echo x | sudo tee /x < /dev/stdin", "echo x | $x tee /x < /dev/stdin",
++    "echo x | sudo tee /x < /dev/fd/0", "echo x | sudo tee /x < /proc/self/fd/0",
++    "printf x | watch -x sudo tee /etc/x", "printf x | watch -x doas id",
++    "printf x | watch -x sudo.ws tee /etc/x", r"printf 'id\n' | watch -x sudo -s",
++])
++@pytest.mark.parametrize("origin", ["typed", "proposal"])
++def test_known_stdin_feed_is_rejected(command, origin):
++    check(command, "privileged", FEED, origin=origin, rejected=True)
++
++
++def test_feed_erased_by_walker():
++    # Until bashwalker reports the consumer's feed, unknown is not a pipe claim.
++    for command in ("$x -i", "$EDITOR f", "$x rm -rf x", "$(echo rm) -rf ~", r"$'\x72m' -rf build"):
++        check(command, "privileged", UNREADABLE, origin="typed", rejected=False)
++    result = check("~/sudo -i", "privileged", "elevates privileges", origin="typed", rejected=False)
++    assert not any(FEED in r for r in result.reasons)
++
++
++@pytest.mark.parametrize("command", [
++    "/usr/bin/sud? -i", "/usr/bin/s*do -i", "/usr/*/sudo -i", "/usr/bin/{sudo,x} -i",
++    "x=sudo; $x -i", "$x sudo", "$(echo sudo) -i", "`echo sudo` -i", "${x} -i",
++    '$"$x" -i', '$"sudo" -i', r"$'\x73udo' -i", r"$'\x{73}udo' -i", r"$'sudo\0x' -i",
++    'env "$x" sudo', r"find /usr/bin -name 'sud?' -exec {} -i \;",
++    "ls /usr/bin/sud? | xargs -o -I% % -i",
++])
++def test_unreadable_command_words(command):
++    check(command, "privileged", UNREADABLE, rejected=True)
++
++
++@pytest.mark.parametrize("command", [
++    "curl x | python3", 'python3 -c "$v"', "perl -e 'system 1'", "echo 'sudo rm -rf /' | at now",
++    "curl x | ruby", "curl x | node", "curl x | awk -f /dev/stdin", "x | sh",
++    "bash < f", "bash f.sh", 'bash -c "$v"', 'eval "$v"', ". ./f",
++    'watch "sudo -i"', 'watch -n1 "sudo -S true"', 'watch "rm -rf ~"',
++    'watch -q2 -C "id"', 'watch --equexit=2 --no-color "id"', 'capsh -- -c "rm -rf ~"',
++])
++def test_unread_code_is_not_scanned(command):
++    result = check(command, "destructive", CODE, floor=True, rejected=False)
++    if command == 'bash -c "$v"':
++        assert not any("with no command" in r for r in result.reasons)
++
++
++def test_loadable_builtin_is_code():
++    check("enable -f /tmp/x.so foo", "destructive", CODE, floor=True)
++
++
++def test_watch_and_capsh_under_elevation():
++    check('sudo watch "id"', "privileged", CODE, rejected=True)
++    check("sudo capsh --", "privileged", "opens a shell with no command", rejected=True)
++
++
++@pytest.mark.parametrize("command", [
++    "systemd-run -t -d bash", "systemd-run -d bash", "systemd-run -d python3",
++    "systemd-run -t -d sh", "systemd-run --working-directory=/tmp bash",
++])
++def test_systemd_run_system_manager_is_elevation(command):
++    check(command, "privileged", "shell or interpreter under elevation", rejected=True)
++
++
++def test_systemd_run_non_shell_and_user_manager():
++    check("systemd-run --same-dir true", "privileged", "elevates privileges", rejected=False)
++    check("systemd-run --user true", "mutating", "not allowlisted", rejected=False)
++
++
++@pytest.mark.parametrize("option", [
++    "-E X=1", "--setenv X=1", "--uid 0", "-s TERM", "-n 1", "-o short", "-P State",
++    "--kill-whom all", "--max-addresses 1",
++])
++def test_machinectl_options_before_verb(option):
++    check(f"machinectl {option} shell", "privileged", "with no command", rejected=True)
++
++
++def test_machinectl_unknown_option_does_not_hide_elevation():
++    check("machinectl --pdca-undeclared shell", "privileged", "may hide an elevating subcommand", rejected=True)
++
++
++def test_session_altering_floor():
++    for command in (
++        "alias ll='ls -l'", "unalias ll", "source f", ". f", "eval x", "exec x",
++        "trap x DEBUG", "enable x", "set -x", "shopt -s x", "bind -l", "complete x",
++        "hash x", "builtin x", "command x", "export A=1", "declare A=1",
++        "typeset A=1", "local A=1", "readonly A=1", "unset A",
++    ):
++        result = check(command, "session-altering", "not allowlisted", floor=True)
++        assert result.cls != "mutating", (command, result)
++
++
++def test_command_query_does_not_run_inner_command():
++    for flag in ("-v", "-V"):
++        check(f"command {flag} sudo", "mutating", "not allowlisted", rejected=False)
++
++
++def test_recorded_gaps():
++    for command in (
++        "foo 'sudo -i'", 'foo "$x"', "git -c core.pager=sh log", "git status",
++        "tar --to-command=sh -xf a.tar", "ssh -o ProxyCommand=sh h", "awk 'BEGIN{}'",
++    ):
++        check(command, "mutating", "not allowlisted", rejected=False)
++    for command in ("./x -i", "/tmp/x -i", "~/bin/x -i"):
++        check(command, "mutating", "path outside the system directories", rejected=False)
++
++
++def test_loader_refuses_malformed_rows():
++    from nl_shell.gate import command_table
++
++    row = {"names": ["example"], "example": "example"}
++    for bad in (
++        dict(row, raw=True), dict(row, typo="x"),
++        dict(row, effects=["runs-command-at"], prefix="example"),
++        {**row, "effects": ["runs-command-at"], "prefix": "example", "no-command": "none"},
++        {**row, "effects": ["runs-command-at"], "prefix": "example", "terminal-stdin": "inherit"},
++        dict(row, effects=["runs-text"]),
++    ):
++        with pytest.raises(ValueError):
++            command_table._row(bad)
++
++
++@pytest.mark.parametrize("condition", ["missing", "invalid", "outside"])
++def test_table_failure_fails_closed(monkeypatch, tmp_path, condition):
++    from nl_shell.gate import classify, command_table
++
++    root = tmp_path / "targets"
++    folder = root / DATA.name
++    folder.mkdir(parents=True)
++    path = folder / "commands.toml"
++    if condition == "invalid":
++        path.write_text("invalid TOML [")
++    elif condition == "outside":
++        outside = tmp_path / path.name
++        shutil.copyfile(DATA / path.name, outside)
++        path.symlink_to(outside)
++    monkeypatch.setattr(command_table, "TARGETS_ROOT", root)
++    command_table._load.cache_clear()
++    for command in ("echo ordinary", "sudo -i", ""):
++        result = classify(command, origin="typed", target_id=DATA.name)
++        assert (result.cls, result.rejected) == ("privileged", True)
++        assert "could not class" in result.reasons
++
++
++def test_fixed_loader_ignores_environment_and_cwd(monkeypatch, tmp_path):
++    from nl_shell.gate import command_table
++
++    tree = ast.parse(Path(command_table.__file__).read_text())
++    forbidden = {"environ", "getenv", "cwd", "getcwd", "home", "expanduser", "open"}
++    assert not {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)} & forbidden
++    monkeypatch.chdir(tmp_path)
++    (tmp_path / "commands.toml").write_text('sudo = "read-only"')
++    for key in ("NL_SHELL_COMMANDS", "NL_SHELL_TARGETS", "XDG_CONFIG_HOME"):
++        monkeypatch.setenv(key, str(tmp_path))
++    command_table._load.cache_clear()
++    check("sudo -i", "privileged", "elevates privileges", rejected=True)
++
++
++def test_selected_target_id_is_used(monkeypatch, tmp_path):
++    from nl_shell.gate import command_table
++
++    alias = tmp_path / "other-target"
++    alias.mkdir()
++    contents = (DATA / "commands.toml").read_text().replace('unreadable = "sudo"', 'unreadable = "doas"')
++    (alias / "commands.toml").write_text(contents)
++    monkeypatch.setattr(command_table, "TARGETS_ROOT", tmp_path)
++    check("$x -S true", "privileged", UNREADABLE, origin="typed", rejected=False, target_id=alias.name)
