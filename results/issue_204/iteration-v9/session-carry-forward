@@ -1,0 +1,24 @@
+Keep the slice and design; fix these bugs, each with tests:
+1. watch row: without -x/--exec, watch runs its args as sh -c text -> add a runs-text (sh) effect
+   (decision B, >= destructive; rejected under elevation). Tests: watch "sudo -i",
+   watch -n1 "sudo -S true", watch "rm -rf ~" (proposal), sudo watch "id".
+   Also -q/--equexit takes a required <cycles> value (watch --help); add -C/--no-color.
+2. capsh: add a row (no command / `--` opens a shell; `-- -c …` is runs-text bash) and name it
+   in harvest_inventory.py. Tests: `sudo capsh --` rejected; `capsh -- -c "rm -rf ~"` >= destructive.
+3. Typed pipe into an unreadable command word (D.3: `echo x | $x tee /x`, `git log | $PAGER`,
+   `cat <<E | $x tee /x`) needs a bashwalker fix (follow-up issue, see SUMMARY §10). Record it as
+   a known gap; remove those 3 assertions from test_feed_erased_by_walker; reword the spec §5
+   bullet so it points to the §4.1 gap and matches the threat model. Typed `$x -i` / `$EDITOR f`
+   stay privileged, not rejected.
+4. `~/sudo -i` (typed, no pipe) is rejected with a false "pipe feeding" reason: apply the same
+   unknown-stdin policy as item 3 and give a truthful reason.
+5. `bash -c "$v"` reports "opens a shell with no command"; fix the reason text.
+6. TARGET_ID: no OS name in src/nl_shell (ADR-0023; test_no_os_name_in_package_code stays as is).
+   Follow the target.toml pattern: code holds only generic constants (e.g. COMMANDS_FILE =
+   "commands.toml"); the per-OS value comes from the active target that cli already selects
+   (targets.select), optionally overridden by a key in that target's target.toml. Passing the
+   selected target from cli/session into the gate is allowed (scope widened for this). Still no
+   free path argument; refuse paths outside TARGETS_ROOT; no "only folder" guessing.
+7. Pager/editor shell escapes under sudo (vi, less, man, nano, systemctl edit, visudo, journalctl,
+   git -p), socat/ssh, and docker/lxd group membership: out of scope here; record them as a
+   §4.1 known gap (spec and threat model), do not build rows for them.
