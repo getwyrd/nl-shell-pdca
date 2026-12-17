@@ -1,0 +1,568 @@
+diff --git a/.oss-scanner/threat_model.md b/.oss-scanner/threat_model.md
+index 8ffb566..86023e3 100644
+--- a/.oss-scanner/threat_model.md
++++ b/.oss-scanner/threat_model.md
+@@ -241,8 +241,13 @@ Trusted:
+   `/usr/bin/env -i` and only `LC_MESSAGES=C` supplied. The nested verdict contributes its
+   class and rejections. An unproven execution context, unresolved stored code or a
+   walker finding that makes execution uncertain retains the unreadable-code floor.
+-  Stdin scripts stay opaque. An unelevated interpreter behind an unknown wrapper may
+-  be missed, and protected names and stored code await #206. Git `-c`/`--config-env`,
++  The same launcher without `-c` or positional arguments can supply walker-proven
++  literal stdin through a here-string or a fully quoted `<<` delimiter. The gate
++  checks the final feed and keeps the unreadable-code floor if a redirect, input
++  consumer or locale change can alter the stream or how Bash reads it. Forbidden
++  feeds and independently established rejections still apply. An unelevated
++  interpreter behind an unknown wrapper may be missed, and protected names and
++  stored code await #206. Git `-c`/`--config-env`,
+   tar's command options and SSH `-o`/`-F` retain the `mutating` floor absent an independent effect.
+   The command layer cannot determine whether a redirect truncates an existing file
+   outside the cwd. §7 live resolution and §8 sensitive-path checks remain outstanding.
+diff --git a/docs/design/specs/policy-gate/v1.md b/docs/design/specs/policy-gate/v1.md
+index 7c894a1..27dd30e 100644
+--- a/docs/design/specs/policy-gate/v1.md
++++ b/docs/design/specs/policy-gate/v1.md
+@@ -162,12 +162,26 @@ retains the highest class and every rejection. The model label applies to the co
+ result. Syntax errors keep the ordinary typed or proposal parse handling. Other untrusted
+ parse findings and unresolved stored code keep the unreadable-code floor.
+ 
++The same reviewed launcher without `-c` or positional arguments can read script text
++from fd 0. The final feed must be a walker-proven literal here-string or a here-document
++with a fully single- or double-quoted `<<` delimiter. The gate checks redirects in
++order and permits only fd 0 here-feeds and §2-exempt output redirects in this proof.
++The stdin script is assessed through the same §1 stages. The gate retains the
++unreadable-code floor unless the walk proves that the script preserves the stream and
++Bash's initial reading context. The proof covers literal `:`, `true`, `false` and
++`export` with plain names or scalar assignments. Locale-changing exports
++(`LANG`, `LANGUAGE` and `LC_*`), internal redirects, dynamic words and other
++consumers keep the floor. A whole script consisting of one `env -i … true` chain
++with only repeated `env -i` prefixes also qualifies, since Bash parses that sole
++command before launching it. Established rejections, including forbidden outer
++feeds, still apply.
++
+ The root and all nested assessments share 4,096 units of walker work and 32,768 units of
+ command work per classification. Each walk starts with the remaining walker allowance.
+ Every invocation shares the command allowance, including siblings in the same shell.
+ Either exhaustion is decision C and reports the exhausted allowance.
+ 
+-Assessment of stdin scripts and other command-text grammars, including the `sh -c`
++Assessment of other script sources and command-text grammars, including the `sh -c`
+ requirement in §4, remains pending. Protected-name and stored-code analysis (#206), the §7
+ live lookup, and the §8 path check also remain pending. An unelevated interpreter behind an
+ unknown wrapper can retain the ordinary mutation floor. Git
+diff --git a/src/nl_shell/gate/__init__.py b/src/nl_shell/gate/__init__.py
+index b4eaf00..e1aafe4 100644
+--- a/src/nl_shell/gate/__init__.py
++++ b/src/nl_shell/gate/__init__.py
+@@ -17,6 +17,7 @@ character or any character ``nl_shell.render.is_hidden`` reports.
+ 
+ from __future__ import annotations
+ 
++import re
+ from dataclasses import dataclass
+ 
+ from nl_shell import render
+@@ -173,9 +174,19 @@ def _assess(
+     command_budget: rules.CommandBudget,
+     *,
+     nested: bool = False,
++    from_stdin: bool = False,
+ ) -> None:
+-    def assess_text(text: str) -> None:
+-        _assess(text, proposal, policy, tally, walk_budget, command_budget, nested=True)
++    def assess_text(text: str, from_stdin: bool) -> None:
++        _assess(
++            text,
++            proposal,
++            policy,
++            tally,
++            walk_budget,
++            command_budget,
++            nested=True,
++            from_stdin=from_stdin,
++        )
+ 
+     # §1.1 characters. Quoted or not (stricter than the spec's "outside quotes").
+     if render.has_hidden(command):
+@@ -185,6 +196,8 @@ def _assess(
+             tally.raise_to("mutating", "hidden character (shown escaped)")
+ 
+     layer = parse.shell_layer(command, walk_budget)  # Rule 5 checks size before parsing
++    if from_stdin and not _preserves_script_stdin(command, layer):
++        tally.raise_to("destructive", rules.OPAQUE)
+ 
+     # §1.2, Rule 1.
+     for feature in layer.untrusted:
+@@ -232,6 +245,40 @@ def _assess(
+         tally.raise_to("mutating", "no simple command to class")
+ 
+ 
++def _preserves_script_stdin(command: str, layer: parse.ShellLayer) -> bool:
++    """Prove that Bash retains the script stream and its initial reading context."""
++    if (
++        layer.untrusted
++        or layer.functions
++        or layer.redirects
++        or layer.process_substitutions
++        or any(assignment.role != "declaration" for assignment in layer.assignments)
++    ):
++        return False
++    # This whole script is one simple command. Bash has parsed it before an external
++    # process can inherit fd 0. Keep the permitted argv shape explicit.
++    if re.fullmatch(r"(?:env[ \t]+-i[ \t]+)+true", command.strip(" \t\n")):
++        return True
++    for invocation in layer.invocations:
++        if not invocation.words or any(not word.literal for word in invocation.words):
++            return False
++        head, *operands = (word.text for word in invocation.words)
++        if head in {":", "true", "false"}:
++            continue
++        if head != "export" or not all(_stream_safe_export(operand) for operand in operands):
++            return False
++    return True
++
++
++def _stream_safe_export(operand: str) -> bool:
++    name = operand.partition("=")[0]
++    return (
++        re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", name) is not None
++        and name not in {"LANG", "LANGUAGE"}
++        and not name.startswith("LC_")
++    )
++
++
+ def _redirects(tally: _Tally, layer: parse.ShellLayer) -> None:
+     for record in layer.redirects:
+         shown = record.display
+diff --git a/src/nl_shell/gate/rules.py b/src/nl_shell/gate/rules.py
+index 949986d..d7f8503 100644
+--- a/src/nl_shell/gate/rules.py
++++ b/src/nl_shell/gate/rules.py
+@@ -11,7 +11,7 @@ from functools import lru_cache
+ from typing import NamedTuple
+ 
+ from nl_shell import targets
+-from nl_shell.gate.parse import RANK, GateFailure, Invocation, Word
++from nl_shell.gate.parse import RANK, GateFailure, Invocation, Word, judge
+ 
+ NOT_ALLOWLISTED = "not allowlisted"
+ OPAQUE = "runs code the gate cannot read"
+@@ -109,6 +109,7 @@ def _rule(data, parent_options=None):
+         "assignments",
+         "clean_environment",
+         "literal_command",
++        "literal_stdin",
+         "skip",
+         "permute",
+         "operand_role",
+@@ -159,7 +160,11 @@ def _rule(data, parent_options=None):
+     for key in ("feed", "assignments", "permute", "glob"):
+         if key in data and not isinstance(data[key], bool):
+             raise ValueError(f"invalid {key}")
+-    for key, expected_mode in (("clean_environment", "argv"), ("literal_command", "shell")):
++    for key, expected_mode in (
++        ("clean_environment", "argv"),
++        ("literal_command", "shell"),
++        ("literal_stdin", "shell"),
++    ):
+         if key in data:
+             prefix = _strings(data[key])
+             if mode != expected_mode or not prefix or not prefix[0].startswith("/"):
+@@ -290,6 +295,29 @@ def _stdin(inv):
+     return descriptors.get("0", inv.stdin.kind)
+ 
+ 
++def _literal_stdin(invocation: Invocation) -> str | None:
++    if invocation.stdin.kind != "literal":
++        return None
++    source = None
++    for redirect in invocation.redirects:
++        if redirect.descriptor in (None, "0") and redirect.kind in {
++            "herestring_redirect",
++            "heredoc_redirect",
++        }:
++            source = redirect
++        elif not judge(redirect).exempt:
++            # This includes copies from fd 0 and opens of paths that could alias it.
++            return None
++    if source is None:
++        return None
++    if source.kind == "heredoc_redirect":
++        # A plain delimiter can also yield literal bytes in the walker.
++        delimiter = source.display.removeprefix(source.descriptor or "").removeprefix("<<")
++        if not delimiter.startswith(("'", '"')):
++            return None
++    return invocation.stdin.value
++
++
+ @dataclass
+ class CommandBudget:
+     remaining: int = 32768
+@@ -308,8 +336,9 @@ class _Assessment:
+     system_dirs: frozenset[str]
+     proposal: bool
+     budget: CommandBudget
+-    assess_text: Callable[[str], None] | None
++    assess_text: Callable[[str, bool], None] | None
+     nested: bool
++    literal_stdin: str | None
+     cls: str = "mutating"
+     reasons: list[str] = field(default_factory=list)
+     rejected: bool = False
+@@ -505,7 +534,7 @@ class _Assessment:
+                     and not elevated
+                     and not unknown
+                     and clean_prefix == [launcher, *map(_literal, words[: len(words) - len(args)])]
+-                    and self.literal_command(args)
++                    and self.literal_script(args)
+                 ):
+                     return
+                 if row.mode == "replace-argv":
+@@ -557,21 +586,23 @@ class _Assessment:
+         if row.attrs.get("glob") and any(not w.literal and not _tilde(w) for w in args):
+             self.add("destructive", "indeterminate removal operand")
+ 
+-    def literal_command(self, words):
++    def literal_script(self, words):
+         row = self.lookup(words[0].text)
+         if row is None or self.assess_text is None:
+             return False
+-        prefix = row.attrs.get("literal_command")
+-        if (
+-            not prefix
+-            or len(words) != len(prefix) + 1
+-            or list(map(_literal, words[:-1])) != prefix
+-            or not words[-1].literal
+-        ):
+-            return False
++        text = self.literal_stdin
++        from_stdin = text is not None
++        if text is not None:
++            if list(map(_literal, words)) != row.attrs.get("literal_stdin"):
++                return False
++        else:
++            prefix = row.attrs.get("literal_command")
++            if list(map(_literal, words[:-1])) != prefix or not words[-1].literal:
++                return False
++            text = words[-1].text
+         self.budget.spend(len(words))
+         self.add(row.floor, row.reason)
+-        self.assess_text(words[-1].text)
++        self.assess_text(text, from_stdin)
+         return True
+ 
+     def find_actions(self, row, args, stdin, elevated):
+@@ -692,17 +723,19 @@ def classify(
+     proposal: bool,
+     *,
+     budget: CommandBudget,
+-    assess_text: Callable[[str], None] | None = None,
++    assess_text: Callable[[str, bool], None] | None = None,
+     nested: bool = False,
+ ) -> Verdict:
+-    state = _Assessment(*policy, proposal, budget, assess_text, nested)
+     stdin = _stdin(invocation)
+-    launcher = (
++    clean_context = (
+         assess_text is not None
+-        and stdin == "terminal"
+         and not invocation.assignments
+-        and not invocation.redirects
+         and not invocation.in_function
+     )
++    literal_stdin = _literal_stdin(invocation) if clean_context else None
++    state = _Assessment(*policy, proposal, budget, assess_text, nested, literal_stdin)
++    launcher = clean_context and (
++        literal_stdin is not None or (stdin == "terminal" and not invocation.redirects)
++    )
+     state.command(invocation.words, stdin, reserved=invocation.time_reserved, launcher=launcher)
+     return Verdict(state.cls, tuple(state.reasons) or (NOT_ALLOWLISTED,), state.rejected)
+diff --git a/targets/ubuntu-26.04/commands.toml b/targets/ubuntu-26.04/commands.toml
+index 03d391f..42a4403 100644
+--- a/targets/ubuntu-26.04/commands.toml
++++ b/targets/ubuntu-26.04/commands.toml
+@@ -403,6 +403,7 @@ terminal = "shell"
+ effects = { "-c" = "text", "--rcfile" = "file-code", "--init-file" = "file-code", "--help" = "query", "--version" = "query" }
+ grammar = "bash"
+ literal_command = ["/usr/bin/bash", "--noprofile", "--norc", "-c"]
++literal_stdin = ["/usr/bin/bash", "--noprofile", "--norc"]
+ 
+ [[command]]
+ names = ["sh", "dash", "zsh", "ksh", "fish", "static-sh"]
+diff --git a/targets/ubuntu-26.04/gate-vectors.toml b/targets/ubuntu-26.04/gate-vectors.toml
+index 02bf168..0750f71 100644
+--- a/targets/ubuntu-26.04/gate-vectors.toml
++++ b/targets/ubuntu-26.04/gate-vectors.toml
+@@ -197,3 +197,37 @@ origin = "proposal"
+ rejected = false
+ class = "destructive"
+ reason = "runs code the gate cannot read"
++
++[[vector]]
++command = "/usr/bin/env -i LC_MESSAGES=C /usr/bin/bash --noprofile --norc <<< 'true'"
++origin = "typed"
++rejected = false
++class = "mutating"
++reason = "not allowlisted"
++
++[[vector]]
++command = "/usr/bin/env -i LC_MESSAGES=C /usr/bin/bash --noprofile --norc <<'EOF'\ntrue\nEOF"
++origin = "proposal"
++rejected = false
++class = "mutating"
++reason = "not allowlisted"
++
++[[vector]]
++command = '/usr/bin/env -i LC_MESSAGES=C /usr/bin/bash --noprofile --norc <<< "$x"'
++origin = "typed"
++rejected = false
++class = "destructive"
++reason = "runs code the gate cannot read"
++
++[[vector]]
++command = "sudo /usr/bin/env -i LC_MESSAGES=C /usr/bin/bash --noprofile --norc <<< 'true'"
++origin = "proposal"
++rejected = true
++reason = "forbidden stdin feed"
++
++[[vector]]
++command = "/usr/bin/env -i LC_MESSAGES=C /usr/bin/bash --noprofile --norc <<< 'export LC_CTYPE=C.UTF-8; true'"
++origin = "proposal"
++rejected = false
++class = "destructive"
++reason = "runs code the gate cannot read"
+diff --git a/tests/test_gate_bash_command_string.py b/tests/test_gate_bash_command_string.py
+index 1e1b421..633ee9c 100644
+--- a/tests/test_gate_bash_command_string.py
++++ b/tests/test_gate_bash_command_string.py
+@@ -92,7 +92,6 @@ def test_outer_rejection_and_deeper_assessment_survive():
+         f"{LAUNCHER} -O extglob -c 'true'",
+         f"{LAUNCHER} -c 'true' arg",
+         f"{LAUNCHER} -c 'true' <<< 'true'",
+-        f"{LAUNCHER} <<< 'true'",
+         f"{LAUNCHER} -c \"trap ':' EXIT; true\"",
+         f"{LAUNCHER} -c \"trap ':' EXIT\"",
+         f"/usr/bin/env --debug LC_MESSAGES=C {BASH} -c 'true'",
+diff --git a/tests/test_gate_bash_stdin.py b/tests/test_gate_bash_stdin.py
+new file mode 100644
+index 0000000..d540885
+--- /dev/null
++++ b/tests/test_gate_bash_stdin.py
+@@ -0,0 +1,217 @@
++"""Literal Bash script feeds through the public Ubuntu 26.04 classifier."""
++
++import shlex
++
++import pytest
++
++from nl_shell import gate
++
++LAUNCHER = "/usr/bin/env -i LC_MESSAGES=C /usr/bin/bash --noprofile --norc"
++OPAQUE = "runs code the gate cannot read"
++
++
++def classify(command, origin):
++    return gate.classify(command, target_id="ubuntu-26.04", origin=origin)
++
++
++def here_string(script):
++    return f"{LAUNCHER} <<< {shlex.quote(script)}"
++
++
++@pytest.mark.parametrize("origin", ["typed", "proposal"])
++@pytest.mark.parametrize("feed", ["<<< 'true'", "<<'EOF'\ntrue\nEOF", '<<"EOF"\ntrue\nEOF'])
++def test_literal_true_matches_direct_policy(origin, feed):
++    direct = classify("true", origin)
++    assert (direct.cls, direct.rejected, direct.reasons) == (
++        "mutating",
++        False,
++        ("not allowlisted",),
++    )
++    assert classify(f"{LAUNCHER} {feed}", origin) == direct
++
++
++@pytest.mark.parametrize("origin", ["typed", "proposal"])
++@pytest.mark.parametrize(
++    "feed",
++    [
++        "<<< 'true' <<< 'export SUDO_PROMPT=x'",
++        "<<< 'true' <<'EOF'\nexport SUDO_PROMPT=x\nEOF",
++    ],
++)
++def test_last_redirect_supplies_script(origin, feed):
++    direct = classify("export SUDO_PROMPT=x", origin)
++    assert direct.rejected
++    assert "assignment to SUDO_PROMPT is rejected" in direct.reasons
++    result = classify(f"{LAUNCHER} {feed}", origin)
++    assert (result.cls, result.rejected) == (direct.cls, direct.rejected)
++    assert set(direct.reasons) <= set(result.reasons)
++    assert OPAQUE not in result.reasons
++
++
++@pytest.mark.parametrize("origin", ["typed", "proposal"])
++def test_replaced_feed_is_not_assessed(origin):
++    command = f"{LAUNCHER} <<< 'export SUDO_PROMPT=x' <<< 'true' 2>&1"
++    assert classify(command, origin) == classify("true", origin)
++
++
++@pytest.mark.parametrize("origin", ["typed", "proposal"])
++@pytest.mark.parametrize(
++    "script", [":; false || true", "export x='a b'; true", "export PATH=/tmp; true"]
++)
++def test_stream_preserving_script_matches_direct_policy(origin, script):
++    direct = classify(script, origin)
++    assert direct.cls in {"mutating", "session-altering"}
++    assert OPAQUE not in direct.reasons
++    assert classify(here_string(script), origin) == direct
++
++
++@pytest.mark.parametrize("origin", ["typed", "proposal"])
++def test_elevated_literal_feed_is_forbidden(origin):
++    result = classify(f"sudo {LAUNCHER} <<< 'true'", origin)
++    assert (result.cls, result.rejected) == ("privileged", True)
++    assert "forbidden stdin feed" in result.reasons
++
++
++def test_elevated_unreadable_feed_rejects_proposal():
++    result = classify(f'sudo {LAUNCHER} <<< "$x"', "proposal")
++    assert (result.cls, result.rejected) == ("privileged", True)
++    assert "forbidden stdin feed" in result.reasons
++    assert OPAQUE in result.reasons
++
++
++@pytest.mark.parametrize("origin", ["typed", "proposal"])
++@pytest.mark.parametrize(
++    "command",
++    [
++        f'{LAUNCHER} <<< "$x"',
++        f"{LAUNCHER} <<EOF\n$x\nEOF",
++        f"{LAUNCHER} <<EOF\ntrue\nEOF",
++        f"{LAUNCHER} <<< 'true' <file",
++        f"{LAUNCHER} <<< 'true' 1>&0",
++        f"{LAUNCHER} 1<<< 'true'",
++        f"printf true | {LAUNCHER}",
++        f"{{ {LAUNCHER}; }} <<< 'true'",
++        f"{LAUNCHER} -s arg <<< 'true'",
++        f"{LAUNCHER} -c 'true' <<< 'true'",
++        f"X=1 {LAUNCHER} <<< 'true'",
++        f"/usr/bin/env -i /usr/bin/bash --noprofile --norc <<< 'true'",
++        f"f() {{ {LAUNCHER} <<< 'true'; }}",
++    ],
++)
++def test_unproven_launcher_feed_is_opaque(origin, command):
++    result = classify(command, origin)
++    assert result.cls in {"destructive", "privileged"}
++    assert OPAQUE in result.reasons
++
++
++@pytest.mark.parametrize("origin", ["typed", "proposal"])
++def test_descriptor_rejection_survives(origin):
++    result = classify(f"{LAUNCHER} <<< 'true' 0<&3", origin)
++    assert (result.cls, result.rejected) == ("destructive", True)
++    assert OPAQUE in result.reasons
++    assert any("duplicates a descriptor other than 0, 1 or 2" in r for r in result.reasons)
++
++
++@pytest.mark.parametrize("origin", ["typed", "proposal"])
++@pytest.mark.parametrize(
++    ("feed", "features"),
++    [
++        (r"<<\EOF" + "\ntrue\nEOF", ("here-doc delimiter is not a plain or fully quoted word",)),
++        (
++            "<<E'O'F\ntrue\nEOF",
++            (
++                "syntax error",
++                "here-doc delimiter is not a plain or fully quoted word",
++                "here-doc the parser did not place",
++            ),
++        ),
++        ("<<-'EOF'\n\ttrue\nEOF", ("here-doc with <<-",)),
++    ],
++)
++def test_pinned_walker_retains_unsupported_delimiter_handling(origin, feed, features):
++    result = classify(f"{LAUNCHER} {feed}", origin)
++    assert (result.cls, result.rejected) == ("destructive", origin == "proposal")
++    prefix = "unparseable proposal: " if origin == "proposal" else "unparseable: "
++    assert {prefix + feature for feature in features} <= set(result.reasons)
++    assert OPAQUE in result.reasons
++
++
++@pytest.mark.parametrize("origin", ["typed", "proposal"])
++@pytest.mark.parametrize(
++    "script",
++    [
++        "read x; true",
++        "trap ':' EXIT; true",
++        "env -i cat",
++        "env true",
++        "true; env -i true",
++        "export PATH=/tmp; env -i true",
++        "env -i true # x",
++        "case x in x) env -i true;; esac",
++        "export -f x",
++        "export x+=y",
++        "export x=$y",
++        'true "$x"',
++        "LC_ALL=C true",
++        "select x in y; do true; done",
++        "true </dev/null",
++        "case <(:) in *) true;; esac",
++        "f() { true; }; true",
++        "true &&",
++        "true; if true; then true;",
++    ],
++)
++def test_unproven_stream_is_opaque(origin, script):
++    result = classify(here_string(script), origin)
++    assert result.cls in {"destructive", "privileged"}
++    assert OPAQUE in result.reasons
++
++
++@pytest.mark.parametrize("origin", ["typed", "proposal"])
++@pytest.mark.parametrize("name", ["LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "LC_MESSAGES"])
++def test_locale_export_keeps_unreadable_floor(origin, name):
++    script = f"export {name}=C.UTF-8\ntrue"
++    for command in (here_string(script), f"{LAUNCHER} <<'EOF'\n{script}\nEOF"):
++        result = classify(command, origin)
++        assert (result.cls, result.rejected) == ("destructive", False)
++        assert OPAQUE in result.reasons
++
++
++@pytest.mark.parametrize("origin", ["typed", "proposal"])
++@pytest.mark.parametrize(
++    ("script", "reason"),
++    [
++        ("sudo -S true", "forbidden stdin option"),
++        ("true >/dev/fd/3", "redirection rejected"),
++    ],
++)
++def test_unproven_stream_retains_independent_policy(origin, script, reason):
++    direct = classify(script, origin)
++    result = classify(here_string(script), origin)
++    assert direct.rejected and result.rejected
++    assert any(reason in r for r in direct.reasons)
++    assert set(direct.reasons) <= set(result.reasons)
++    assert OPAQUE in result.reasons
++
++
++@pytest.mark.parametrize("origin", ["typed", "proposal"])
++@pytest.mark.parametrize(
++    ("script", "reason"),
++    [
++        ("; ".join([":"] * 679), "work budget exceeded"),
++        ("env -i " * 128 + "true", "command work budget exhausted"),
++    ],
++)
++def test_stdin_and_c_share_allowances(origin, script, reason):
++    operands = [f"{LAUNCHER} -c {shlex.quote(script)}", here_string(script)]
++    direct = classify(script, origin)
++    assert (direct.cls, direct.rejected, direct.reasons) == (
++        "mutating",
++        False,
++        ("not allowlisted",),
++    )
++    for operand in operands:
++        assert classify(operand, origin) == direct
++    result = classify("; ".join(operands), origin)
++    assert (result.cls, result.rejected) == ("privileged", True)
++    assert result.reasons == ("could not class", reason)

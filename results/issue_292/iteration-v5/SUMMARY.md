@@ -1,0 +1,133 @@
+# Result — issue 292 / gate-classify-literal-bash-stdin
+
+## 1. Spec (from brief.md)              ← Check verifies against THIS
+- Defect / goal: The policy treats a script supplied to the reviewed clean Bash launcher on stdin as unreadable code. The command layer reduces the literal input fact to its feed classification and has no proof that the full script bytes reach Bash unchanged. [Issue #284](https://github.com/getwyrd/nl-shell/issues/284)
+- Success criterion: `tests/test_gate_bash_stdin.py` exercises the public Ubuntu 26.04 classifier for typed and proposal origins. The clean launcher with `<<< 'true'` or a fully single- or double-quoted `<<` delimiter and literal body `true` returns `mutating`, `rejected=False`, and the same reasons as direct `true` (`not allowlisted`). The acceptance cases verify policy and rejection parity for established scripts, decision B for an unproven effective stream, and #291’s shared limits across `-c` and stdin assessments.
+- Repo + branch target: getwyrd/nl-shell @ main
+- Scope (one logical fix) / out of scope: Extend #291’s assessment and limits to literal here-strings and here-docs with fully single- or double-quoted `<<` delimiters when the complete script reaching Bash can be established. Cover effective stdin after redirects and retain decision B for uncertain execution or stream changes. Backslash-quoted and partly quoted delimiters, and the tab-stripping `<<-` form, stay opaque under the pinned walker. Other script sources, standalone dependency changes, other grammars, immediate `eval`, runtime command-word handling, decision B′ and #206’s stored-code interpretation and protected variables are out of scope. Change the reviewed target row where needed to express the stdin behaviour. Update vectors, draft spec §4.1 and the threat model in the same patch. In `tests/test_gate_bash_command_string.py`, update only #291’s transition guard for the now-supported bare here-string and keep its `-c` controls. T3 runs both files and the vector table, while T2 checks the threat-model touch.
+
+## 2. Disposition claimed               ← sign-off confirms or overrides
+- Outcome: new-feature
+- Confidence: medium
+- Recommendation: (set by Do)
+
+## 3. Correctness (Check — chain)
+- C1 Spec: none — brief.md
+- C2 Reproduction (red pre-fix): none — (no gate configured)
+- C3 Change: none — patch.diff
+- C4 fix verified: bundle test red pre-fix, green post-fix (pytest): pass — C4 PASS — red without the fix (37 of 146 failed), green with it
+- C5 Causal adequacy: none — reviewer + human sign-off
+
+## 4. Conformance (Check — stack)
+- T1 Structure: none — (no gate configured)
+- T2 security-relevant change also updates the threat model: pass — security-relevant paths touched and the threat model updated: docs/design/specs/policy-gate/v1.md src/nl_shell/gate/__in
+- T3 runtime: the whole nl-shell pytest suite on the patched worktree: pass — T3 PASS — nl-shell suite green
+- T4 PR body has a user-impact opener + tracker id in both artifacts: deferred — pr-description.md not drafted yet — the substantive T4 audit of the contribution artifacts runs at publish
+- T4 host docs checks: immutability, checker tests, links, and ADR index: pass — adr_index: 30 ADRs, 0 problems
+- T5 Judgment: none — reviewer + human sign-off
+- T5 judgment: → see §5.
+
+## 5. Advisory review (artifact-only, decorrelated)
+Reviewer ran without build-notes.md. Summary:
+
+Task under review (#292, getwyrd/nl-shell): make the policy gate classify a literal script fed on stdin (here-string or fully quoted `<<` here-doc) to the reviewed clean Bash launcher on ubuntu-26.04 by the bytes Bash actually executes, not as `runs code the gate cannot read`. It extends #291's `-c` assessment and shared work budgets and keeps the opaque floor whenever the stream or execution is unproven.
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | PASS | The brief gives a falsifiable criterion: three feed forms, both origins, parity with direct `true`. It also lists acceptance cases, scope exclusions and the #291 ordering note. #291's `literal_command` path is present on base `6f22152` (`src/nl_shell/gate/rules.py:599-601`), so the prerequisite is met. |
+| C2 Reproduction (red pre-fix) | PASS | I reverted the production hunks in `$PDCA_TARGET` and kept both test files. Result: 37 of 146 failed, including `test_literal_true` for all three feeds and both origins (`destructive` instead of `mutating`). This matches `gate-logs/C4-verify.log`. The red does not depend on the one-line removal in #291's guard (`tests/test_gate_bash_command_string.py:95`). |
+| C3 Change | PASS | The change covers what the brief scopes: the stream proof (`src/nl_shell/gate/script_stdin.py:11-90`), loader and launcher wiring (`rules.py:587-605`, `:729-737`; `__init__.py:199-200`, `:237`), the Ubuntu row (`targets/ubuntu-26.04/commands.toml:407-416`), vectors, spec §4.1 and the threat model. Per iteration 4, the Ubuntu lookup and allowance facts now sit in the target row. Nothing outside scope was found. |
+| C4 Verification (red→green) | PASS | I re-ran red→green in place: 37 of 146 fail without the fix and all 146 pass with it. With `test_policy_gate.py` (vector conformance) included, 336 pass. Tests ran under a freshly installed `bashwalker==0.2.1` and tree-sitter pins. This agrees with `gate-logs/C4-verify.log`. |
+| C5 Causal adequacy | PASS | The fix removes the cause: the command layer collapsed a literal stdin into a "feed" class. Now the effective literal bytes (`script_stdin.py:11-30`) feed the same nested `_assess` as `-c`. This is not a capability probe or guard, so the symptom-guard smell test does not fire. My adversarial probes all kept the opaque floor: POSIXLY_CORRECT, BASH_COMPAT, SHELLOPTS, PS4, BASH_ENV, `&`, `\|`, `false \|\| env -i true`, a group redirect, `2>&1`, `>out`, an fd 3 here-string, a here-string before a later here-doc, and a `$'…'` with `read`. A later here-string correctly supersedes an earlier here-doc. |
+| T1 Structure | PASS | The new logic is a small module (`src/nl_shell/gate/script_stdin.py`). The target facts are declared in TOML and strictly validated by `_stdin_policy` (`rules.py:100-114`), which rejects unknown or missing keys and non-Bash rows. The `-c` branch keeps the same semantics: the list-equality check implies the old length check. |
+| T2 Shape | PASS | The threat-model touch gate passed (`gate-logs/T2-threat-model.log`). `.oss-scanner/threat_model.md:244-250` and spec `docs/design/specs/policy-gate/v1.md:165-177` describe the new trust boundary, the reviewed non-readers and the shared budgets. |
+| T3 Runtime | PASS | `gate-logs/T3-suite.log`: 2269 passed, 2 skipped, exit 0 on the patched worktree. My local re-run of the stdin, `-c` and vector files gave 336 passed. |
+| T4 Contribution | N/A | T4-contribution is deferred: `pr-description.md` is drafted after Check and the gate re-runs it at publish. Host-docs passed separately (`gate-logs/host-docs.log`: immutability OK, 0 broken links, 30 ADRs with 0 problems). |
+| T5 Judgment | PASS | Earlier carry-forwards asked for each guard to be pinned by a test, and the tests now do that. `test_unproven_stream_is_opaque` covers the identifier, `env` shape, single-invocation, `command.split` and locale guards, and `test_selected_target_can_withdraw_stdin_allowance` withdraws each TOML allowance. The allowlist is minimal (`:`, `true`, `false`, `export`, and a standalone `env -i…true`), and the declaration regex excludes LANG, LANGUAGE, LOCPATH, BASH_XTRACEFD and LC_*. I found no implementation defect to send back. |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | You need to decide whether trusting the lookup in the new `commands.toml:407-416` row is acceptable policy. I checked it on this host (Ubuntu 26.04.1, bash 5.3.9): the clean launcher's initial PATH is `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`, so `env` resolves to `/usr/bin/env` only while no `/usr/local/{sbin,bin}/env` exists (the row comment states this without qualification). `env -i env -i true` exits 0. This matters because a root-planted `/usr/local/bin/env` would read the remaining script on fd 0 unseen. You also need to confirm the deliberately narrow allowance (most real stdin scripts stay `destructive`/opaque) is the intended product outcome for #292. The prior-art check is recorded by path in the brief (#204/#282, #289/#290, #291; closed #227 touched only a workflow file), but I could not query GitHub from this sandbox to re-verify it. |
+<!-- pdca:leaf-complete -->
+
+### Advisory — adversary
+
+# Adversarial review: #292 gate-classify-literal-bash-stdin
+
+**Evidence re-run.** I re-ran the bundle tests at `$PDCA_TARGET` (`tests/test_gate_bash_stdin.py` and `tests/test_gate_bash_command_string.py`) with the harness `.venv` (bashwalker 0.2.1) and `PYTHONPATH=$PDCA_TARGET/src`. All 146 passed, matching the C4 green leg. The frozen red leg (`gate-logs/C4-verify.log`) fails for the right reason: `test_literal_true` gets `cls: 'destructive' != 'mutating'`, not an import or loader error. That is 37 of 146 failures, all in the new file. Every test goes through the public `gate.classify(..., target_id="ubuntu-26.04")`, so there is no parallel re-implementation. The withdraw-allowance test monkeypatches `TARGETS_ROOT`. It cannot leak into other tests, because `rules._decode` is `lru_cache`d on file *contents* (`src/nl_shell/gate/rules.py:224`), not on target id.
+
+**What I tried and could not refute.** I ran about 70 crafted inputs through the classifier. None of them lowered a verdict below the conservative floor in an unsafe way:
+- **Locale and declarations:** `export LC_ALL`, `export LC_ALL; true`, `POSIXLY_CORRECT`, `BASH_COMPAT`, `SHELLOPTS`, `PS4`, `BASH_ENV` and `BASH_XTRACEFD` (with no value) all stay opaque. They are caught either by the name filter or by the walker's own untrusted findings.
+- **Script shape:** `true &`, `true; exit`, `exit`, `true # x`, `export -- x=1`, `export x=a\ b`, line continuations, `$'…'`, a nested launcher inside the stream, and a duplicated or reordered `env -i` chain all stay opaque. The source-coverage walk in `preserves_stream` (`src/nl_shell/gate/script_stdin.py:44-73`) gives a strong guarantee: every byte of the script is either a literal word of an allowlisted command or a whitespace/`;`/`&&`/`||`/newline separator.
+- **Launcher shape:** `exec L`, `command L`, `nohup L`, `time L`, `L -- <<<`, reordered `--norc --noprofile`, and `PATH=. L` stay opaque.
+- **Supported feed forms:** `<< 'EOF'` (with a space), `0<<<'true'` and a redirect placed before the command all classify correctly as `mutating`.
+- **Feed overrides:** `<<<'true' 3<<<'x'` is refused by the walker itself. `L <<< 'true' | cat` and `cat | L <<< 'true'` resolve to the here-string, which is correct.
+
+- NEEDS-HUMAN [human] — The target-declared lookup claim at `targets/ubuntu-26.04/commands.toml:412` ("In this launcher's initial PATH, env resolves to /usr/bin/env") is not what the gate itself trusts. The clean launcher's Bash default PATH on this host is `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`, which I checked with `env -i bash --noprofile --norc -c 'echo $PATH'`. The target's own `system_dirs` (`targets/ubuntu-26.04/commands.toml:7`) contains no `/usr/local` entry. Concrete case: on a host with an admin-installed `/usr/local/bin/env` (or `/usr/local/sbin/env`), `L <<< 'env -i true'` is classified `mutating` with no unreadable-code reason. In reality it runs an unreviewed program that shares Bash's fd 0 and can read the rest of the script stream, which is exactly the hole `standalone_lookup` exists to close. #291's `-c 'env -i true'` already makes the same assumption, so this predates the patch. However, this patch writes it down as a reviewed fact in the target row and builds the stdin-stream proof on it. A human should decide whether `/usr/local` counts as trusted for this target. If it does not, either drop the `lookup_prefix` allowance or require that the resolved directories be in `system_dirs`.
+- Note (not filed): several guards survive single-point mutation across `test_gate_bash_stdin.py`, `test_gate_bash_command_string.py` and `test_policy_gate.py` (336 tests). As far as I can tell, each one is an *equivalent* mutant under the pinned walker, not a coverage hole:
+  - `script_stdin.py:16`: the descriptor check. The walker already refuses `3<<<`.
+  - `script_stdin.py:28`: the last-feed equality check. It is implied by the all-fd-0 loop.
+  - `script_stdin.py:44`: the `layer.redirects`/`functions`/`process_substitutions` checks. Any of these leaves source bytes uncovered, so `_END` fails anyway.
+  - `script_stdin.py:98`: the value charset. Value bytes cannot affect the stream once the names are filtered and no child is allowed after a declaration.
+  - `extra == 0`: implied by the tuple comparison.
+  - `rules.py:736`: `not invocation.in_function`. `layer.functions` already nulls `trusted_launcher`, and the guard predates this patch.
+
+  These are defence-in-depth checks. I could not find an input that tells them apart, so I am not routing them back to Do. A test pinning `layer.redirects` alone would only matter if the coverage walk were later loosened.
+- Note (not filed): `L <<< 'export SUDO_PROMPT'` (no value) is `session-altering` with `rejected=False`. This matches direct `export SUDO_PROMPT`, so stdin keeps parity with direct execution. The missing rejection of a value-less protected export predates this patch and is #206's scope.
+- Note (not filed): keeping `L <<< 'true' 2>/dev/null` and `>out` opaque is stricter than it needs to be, but it is fail-safe and matches the spec text added at `docs/design/specs/policy-gate/v1.md:168-169`.
+
+**Verdict.** I attacked the evidence (red/green, production path, tautology), the stream proof (coverage walk, locale, lookup, feed ordering, elevation and inheritance), and the target-row loader. I could not refute the fix as implemented. The one open item is the `/usr/local` lookup assumption above: it is about how far the target should be trusted, not a logic slip.
+
+<!-- pdca:leaf-complete -->
+
+### Advisory — security-review
+
+# Security review (advisory): gate-classify-literal-bash-stdin (#292)
+
+**Attacker-reachable inputs this diff touches:** the command text passed to `nl_shell.gate.classify`. That means model proposals (threat model item 5) and typed or retrieved text (items 4 and 6) that use the clean Bash launcher with a here-string or here-document. It also means the literal script bytes carried in that feed, which the gate now reads as code rather than treating as opaque. The rubric is `.oss-scanner/threat_model.md`, which is present. The patch updates it at lines 244-249. `AGENTS.md` has no reviewer protocol that changes this review.
+
+## Findings
+
+No finding. Every attacker-shaped path I traced keeps the unreadable-code floor or keeps its independent rejection. Details:
+
+- **Supplying the script** (`src/nl_shell/gate/script_stdin.py:249-268`). Only local fd 0 `<<<` feeds or `<<` with a quoted delimiter qualify, and the last redirect must be the effective stdin. Anything else returns `None` and falls back to the old opaque path: an `n>`/`n<&` redirect on another fd, an unquoted or `<<-` heredoc, a pipe, a feed placed on an enclosing compound (`invocation.redirects` empty), or a walk the parser could not trust (`trusted_launcher=None` at `__init__.py:221`). Tested cases: `<<< 'true' <file`, `1>&0`, `0<&3`, `true | L`, `<<EOF`, `<<\EOF`, `<<E'O'F`, `<<-'EOF'`.
+- **Launcher identity** (`rules.py:590-596`, `:528-536`). The stdin path needs an exact literal argv `("/usr/bin/bash","--noprofile","--norc")` behind the existing `clean_environment` prefix, with `not elevated`. So `-s arg`, `-c … <<<`, `PATH=. L`, `sudo L` and a dynamic or `command`/`exec` wrapper do not qualify. The `-c` refactor at `rules.py:597-601` is equivalent to the old length and `not prefix` checks, because a `None` or shorter prefix never equals `words[:-1]`.
+- **Stream preservation** (`script_stdin.py:279-321`). The script is matched token by token against its source. Only literal simple commands joined by `;`, `&&`, `||` or a newline pass. Anything else fails: compounds, `!`, assignment prefixes, `time`, comments, `&`, `|`, redirects, functions and substitutions. Commands are limited to `:`/`true`/`false`, `export` with plain scalar operands, or a single `env -i … true` chain. I looked for exported names that could change how Bash reads the rest of the script. Locale variables and `BASH_XTRACEFD` are excluded. `SHELLOPTS` and `BASHOPTS` are readonly. `PS4` needs `set -x`, which is unreachable. `BASH_ENV` and `PATH` can only reach a child or a lookup, and the standalone rule (`len(layer.invocations) != 1`) blocks that. `POSIXLY_CORRECT` and `BASH_COMPAT` cannot turn `:`/`true`/`false`/`export` with literal words into a reader. I found no input that leaves fd 0 readable by script code.
+- **Policy parity.** The script still goes through the full `_assess` pipeline, so protected assignments (`export SUDO_PROMPT=x`), descriptor rejections and §5 still apply. `inherited_feed` (`rules.py:730-731`) turns a nested `sudo` on the inherited fd 0 into `forbidden stdin feed`. This is tested (`test_nested_elevation_receives_only_inherited_feed`, `test_outer_elevation_keeps_feed_rejection`). Budgets are shared through the same `walk_budget`/`command_budget`, and the 8 KiB limit on the outer text covers the size of the script.
+- **Tests cover the attacker cases, not only the friendly path.** `tests/test_gate_bash_stdin.py:129-157` includes readers, locale exports, `BASH_XTRACEFD`, the PATH-then-env lookup trick, comment and `case` evasions, substitutions and redirects. C4 shows 37 of 146 tests red without the fix; T3 is green (2269 passed).
+
+Not filed (no security effect): `LANGUAGE` and `LOCPATH` in the denylist at `script_stdin.py:337` have no test of their own. Neither variable changes how Bash decodes script bytes: with `LC_MESSAGES=C`, gettext ignores `LANGUAGE`, and Bash does not re-read the locale when `LOCPATH` changes. So the exclusion is defence in depth, and removing it would not open a hole.
+
+Unconfirmed by execution: `bashwalker` is not installed in this sandbox (`ModuleNotFoundError`), so I could not run my extra probes (`export POSIXLY_CORRECT=1; true`, `export BASH_COMPAT=31; true`, `L 0<<< 'true'`, `L <<< 'true' &`, `timeout 5 L <<< 'true'`). The conclusions above come from reading the source. None of them depends on a finding, so no NEEDS-HUMAN is raised.
+
+<!-- pdca:leaf-complete -->
+
+## 6. NEEDS-HUMAN — items the human must clear before sign-off
+- [ ] Validation — fitness-to-purpose — You need to decide whether trusting the lookup in the new `commands.toml:407-416` row is acceptable policy. I checked it on this host (Ubuntu 26.04.1, bash 5.3.9): the clean launcher's initial PATH is `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`, so `env` resolves to `/usr/bin/env` only while no `/usr/local/{sbin,bin}/env` exists (the row comment states this without qualification). `env -i env -i true` exits 0. This matters because a root-planted `/usr/local/bin/env` would read the remaining script on fd 0 unseen. You also need to confirm the deliberately narrow allowance (most real stdin scripts stay `destructive`/opaque) is the intended product outcome for #292. The prior-art check is recorded by path in the brief (#204/#282, #289/#290, #291; closed #227 touched only a workflow file), but I could not query GitHub from this sandbox to re-verify it.
+- [ ] The target-declared lookup claim at `targets/ubuntu-26.04/commands.toml:412` ("In this launcher's initial PATH, env resolves to /usr/bin/env") is not what the gate itself trusts. The clean launcher's Bash default PATH on this host is `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`, which I checked with `env -i bash --noprofile --norc -c 'echo $PATH'`. The target's own `system_dirs` (`targets/ubuntu-26.04/commands.toml:7`) contains no `/usr/local` entry. Concrete case: on a host with an admin-installed `/usr/local/bin/env` (or `/usr/local/sbin/env`), `L <<< 'env -i true'` is classified `mutating` with no unreadable-code reason. In reality it runs an unreviewed program that shares Bash's fd 0 and can read the rest of the script stream, which is exactly the hole `standalone_lookup` exists to close. #291's `-c 'env -i true'` already makes the same assumption, so this predates the patch. However, this patch writes it down as a reviewed fact in the target row and builds the stdin-stream proof on it. A human should decide whether `/usr/local` counts as trusted for this target. If it does not, either drop the `lookup_prefix` allowance or require that the resolved directories be in `system_dirs`.
+- [ ] external dependency: local-socket-listeners — the sandbox denied local TCP and Unix socket operations, blocking a green full-suite T3 result.
+- [ ] **The tracker record is missing, so the problem statement could not be checked against the thread.** The sandbox has only `brief.md` and `dependency-state.json`. There is no `notes.json` and no `sources/`. So I could not confirm that the brief's defect ("treats a script supplied … on stdin as unreadable code") matches Issue #284, or check for a maintainer constraint or a failed earlier attempt that the brief ignores. The code-side framing does hold up. `rules.py:267-268` reduces `inv.stdin.kind == "literal"` to the bare token `"feed"` and drops the bytes. A `mode="shell"` row with no readable script falls through to `code()`/`default()` and gets `OPAQUE = "runs code the gate cannot read"` (`rules.py:16`, `:375`, `:380`). Someone needs to confirm the thread before sign-off.
+- [ ] **The prerequisite has not landed, but the plan treats its output as an existing base.** `dependency-state.json` lists `"291": {"exists": true, "state": "PLANNED"}`. The brief still says "Use the folded base for Do and C4". It cites "`child-1` supplies bounded immediate Bash assessment on the folded base". It also requires "Update the first child's here-string expectation" in a test file that does not exist yet: `tests/test_gate_bash*` matches nothing in the target. `Repo + branch target: getwyrd/nl-shell @ main` is also not the base Do will actually work from. If 291 is revised or dropped, the red leg, the "command-string child's test preserves that verdict" falsifiability line and the T3 two-file run have nothing to stand on. Either make the target the 291 branch explicitly (`Stacks on`) or hold this bundle until 291 is merged.
+- [ ] **`bashwalker-work-count` does not resolve.** `External dependencies: tree-sitter-bash, bashwalker-work-count`, but `pyproject.toml:20` pins `bashwalker==0.2.1` and has no such package or extra. The only work budget in the target is the gate's own `_Assessment.remaining = 32768` / `spend()` (`rules.py:295-307`). The brief also puts "standalone dependency changes" out of scope. So either the budget-exhaustion fixtures depend on a walker capability that nothing in this bundle or in 291 is declared to supply, or the name is a phantom. Say which one, and which bashwalker version exposes the walker work count, or drop the entry.
+- [ ] **Parts of the success criterion are open-ended and cannot be falsified as written.** "Retain decision B whenever the effective script stream cannot be established, including when it could be consumed, replaced or modified" and "uncertainty about code that may run before Bash returns" do not list any cases. A reviewer cannot tell when coverage is complete. Name the concrete inputs that must stay `destructive`/OPAQUE, for example:
+- [ ] **"An equivalent quoted literal here-document" is ambiguous.** Bash treats `<<'EOF'`, `<<"EOF"`, `<<\EOF` and partly quoted delimiters (`<<E'O'F`) the same way: no expansion in the body. `<<-` also strips leading tabs, so the bytes Bash runs differ from the source text. The criterion and the falsifiability line ("walker reports literal stdin of `true` followed by a newline for both") check only one form. State which delimiter forms are in scope and whether `<<-` is in scope or must stay OPAQUE. The invariant says to classify "the literal bytes Bash is proven to execute", which tab-stripping puts at risk.
+- [ ] **The scope covers several deliverables, not one fix.** It includes:
+- [ ] size backstop — this slice is behaving oversized: 4 round(s) already spent (threshold 2). Recommend answering `iterate-plan` at sign-off and authoring the split in the re-plan (`pdca split`), rather than `iterate-do`: a slice that is too big yields implementation-shaped findings every round, and splitting authors briefs, which is Plan's beat.
+- [ ] T5 Judgment — Decision needed: should the "script cannot read its own stdin" proof stay as a hard-coded allowlist in target-agnostic gate code (src/nl_shell/gate/__init__.py:249-280)? It allows only `:`/`true`/`false`, chains of `env -i … true`, and a single literal `export`. Both special cases match the acceptance fixtures (the 128×`env -i` budget case and `export SUDO_PROMPT`/`PATH`). It also assumes Ubuntu's `/usr/bin/true` ignores stdin. Why it matters: the result is safe (fails closed), but it encodes target facts outside the target row and lifts the floor for very little beyond the tests. Accept it as is, or move the "stdin-inert" property into commands.toml data.
+- [ ] external dependency: ipv4-loopback-listener — the sandbox denies socket creation for the reader fixture, blocking a complete T3 result on both the effective base and the patched tree
+
+## 7. Proven / not proven
+- Proven by which oracle: gates overall = pass (stub oracles).
+- Unproven / needs manual run: anything flagged in §6.
+
+## 8. Ready-to-ship attachments
+- patch.diff
+- tracker-comment.md     (ALWAYS, every tracker item)
+- build-notes.md         (builder rationale — for the human, not the reviewer)
+
+## 9. Check sign-off                     ← human completes Check here
+- Disposition confirmed / overridden:
+- Outcome: iterated-to-Do
+- Iteration delta (if iterating): Resolve the Ubuntu default PATH trust gap for literal Bash stdin. Preserve the unreadable-code verdict unless executable lookup is guaranteed to resolve to a reviewed executable under the target trust policy. Align the target rule and its documentation with that guarantee, and preserve regression coverage for shared walker and command budgets.
+- By / date: Eduard Ralph / 2026-12-13
+
+## 10. Act candidates (hints for the next Act review)
+- Plan advisory: 6 finding(s); brief revised: yes (plan-advisory-*.md)
+- (empty is the common case)
