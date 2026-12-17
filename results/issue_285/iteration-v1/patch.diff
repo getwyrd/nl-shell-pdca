@@ -1,0 +1,1068 @@
+diff --git a/.oss-scanner/threat_model.md b/.oss-scanner/threat_model.md
+index 19a58bf..e329b68 100644
+--- a/.oss-scanner/threat_model.md
++++ b/.oss-scanner/threat_model.md
+@@ -248,8 +248,16 @@ Trusted:
+   script matches the target's reviewed stream-preserving forms. External executables in
+   those forms require exact absolute paths at every step because a default PATH can
+   resolve a bare name outside the reviewed directories. An unelevated interpreter behind
+-  an unknown wrapper may be missed, and protected names and stored code await #206. Git `-c`/`--config-env`,
+-  tar's command options and SSH `-o`/`-F` retain the `mutating` floor absent an independent effect.
++  an unknown wrapper may be missed. Reviewed `env -S` text becomes literal argv using
++  the target's uutils quote and escape rules. A supplied clean Bash launcher shares both
++  budgets. The reviewed command-string and Bash stdin forms can forward explicit
++  positional words. Filesystem substitutions and input-derived words remain unresolved,
++  and `find` and `xargs` retain their minimum class for nonliteral commands. Reviewed builtin
++  arithmetic and subscripted names keep the unreadable-code floor when unresolved.
++  Partial shell text can establish an independent raise or rejection while retaining
++  that floor. Additional protected-name and stored-code analysis awaits #206.
++  Git `-c`/`--config-env`, tar's command options and SSH `-o`/`-F` retain the `mutating`
++  floor absent an independent effect.
+   The command layer cannot determine whether a redirect truncates an existing file
+   outside the cwd. §7 live resolution and §8 sensitive-path checks remain outstanding.
+   No allowlist entry is active.
+diff --git a/docs/design/specs/policy-gate/v1.md b/docs/design/specs/policy-gate/v1.md
+index 8fc8c33..445b669 100644
+--- a/docs/design/specs/policy-gate/v1.md
++++ b/docs/design/specs/policy-gate/v1.md
+@@ -145,10 +145,15 @@ whose only unresolved parts have that quoting may contribute its walker-decoded
+ to this conservative check. An option or command boundary needs literal evidence.
+ 
+ The selected grammar distinguishes positional argv, option values, text, file and stdin
+-code, shell opening and stored code. An executable payload that the gate cannot read
+-raises the result to at least `destructive`. Its words are never split or evaluated.
+-A whole word can independently identify elevation. A possible elevation behind an
+-unclassified wrapper rejects a proposal. An unreadable command word is `privileged` and
++code, shell opening and stored code. Decision B classifies unreadable executable code as
++at least `destructive` with “runs code the gate cannot read”. Decision B′ retains that
++reason and floor and adds raises or rejections from independently established facts.
++For Ubuntu 26.04 Bash and the reviewed `sh` rows, a single simple `-c` template can
++establish a literal command and options before trailing parameter holes. A hole in the
++command word or syntax outside the reviewed template leaves decision B in effect.
++For example, the fixed `sudo -i` prefix in `bash -c "sudo -i $x"` opens a shell and
++rejects a proposal. A whole word can independently identify elevation. A possible
++elevation behind an unclassified wrapper rejects a proposal. An unreadable command word is `privileged` and
+ rejects a proposal. Typed input is also rejected when a forbidden option or feed is
+ established. Typed `git log | $PAGER` is `privileged` and may proceed to privileged
+ confirmation. For this invocation bashwalker 0.2.0 reports stdin as `unknown`.
+@@ -162,11 +167,29 @@ retains the highest class and every rejection. The model label applies to the co
+ result. Syntax errors keep the ordinary typed or proposal parse handling. Other untrusted
+ parse findings and unresolved stored code keep the unreadable-code floor.
+ 
++For that Bash launcher and the Ubuntu 26.04 `sh` and `dash` rows with `-c`, a single
++`$0` command with simple fixed arguments or a standalone `"$@"` can establish argv
++from explicit positional words. `$0` uses the first argument after the command string
++and must be a single literal word that needs neither splitting nor glob expansion.
++`"$@"` skips that first argument. An unproven effective command retains decision B.
++`find` substitutions and `xargs` replacement or input-supplied arguments stay unresolved
++and retain the §4 floor. Fixed positional words beside those substitutions can still
++establish the command and its policies.
++
++Ubuntu 26.04 `env -S` and `--split-string` use the reviewed literal uutils split-string
++grammar. Unquoted whitespace and `\_` delimit words, and quoting and escapes determine
++literal argv. Variable expansion and unreadable syntax keep decision B. A reviewed
++split can supply the clean Bash launcher and uses the same assessment and budgets.
++
+ With the same clean launcher ending at `--norc`, Bash can instead take its script from
+ fd 0. The walker must establish the final bytes after a sequence of literal here-strings
+ or here-documents with fully single- or double-quoted `<<` delimiters on fd 0. The last
+ feed supplies the script. Other redirects, descriptor copies and uncertain feeds retain
+ the unreadable-code floor. An established feed to an elevating command still rejects.
++The reviewed `-s --` form can take explicit positional arguments for a standalone
++`"$@"` script. A forwarded no-argument builtin from the stream-preserving list can
++retain its ordinary class. Other commands in that form retain the unreadable-code
++floor alongside independent raises and rejections.
+ 
+ Because Bash and the commands it starts share the script descriptor, §1 also assesses
+ whether the whole script preserves that input. Ubuntu's `literal_stdin` row lists the
+@@ -183,11 +206,18 @@ command work per classification. Each walk starts with the remaining walker allo
+ Every invocation shares the command allowance, including siblings in the same shell.
+ Either exhaustion is decision C and reports the exhausted allowance.
+ 
+-Assessment of other stdin scripts and command-text grammars, including the `sh -c`
+-requirement in §4, remains pending. Protected-name and stored-code analysis (#206), the §7
+-live lookup, and the §8 path check also remain pending. An unelevated interpreter behind an
+-unknown wrapper can retain the ordinary mutation floor. Git
+-configuration options, tar's command option and the SSH configuration-file option retain
++Reviewed builtin operands include literal numeric expressions in `let` and integer
++declarations, and literal numeric subscripts in named operand positions. A location-free
++walker arithmetic finding can be discharged when the whole input is a single reviewed
++numeric invocation. Unknown arithmetic or subscripts keep decision B and independent
++walker rejections. An explicit arithmetic assignment to a §5 protected name also
++supplies the corresponding rejection reason.
++
++Other command-text grammars, file-backed scripts, standalone arithmetic and
++`[[ -v … ]]` walker coverage remain outside this assessment. Additional protected-name
++and stored-code analysis (#206), the §7 live lookup, and the §8 path check remain pending.
++An unelevated interpreter behind an unknown wrapper can retain the ordinary mutation
++floor. Git configuration options, tar's command option and the SSH configuration-file option retain
+ that floor in the absence of an independent effect. Existing-file truncation outside the
+ cwd remains a §4 requirement awaiting path-sensitive redirect assessment.
+ 
+diff --git a/src/nl_shell/gate/__init__.py b/src/nl_shell/gate/__init__.py
+index ceac2c4..774f0f2 100644
+--- a/src/nl_shell/gate/__init__.py
++++ b/src/nl_shell/gate/__init__.py
+@@ -20,7 +20,7 @@ from __future__ import annotations
+ from dataclasses import dataclass
+ 
+ from nl_shell import render
+-from nl_shell.gate import live, parse, rules, sensitive, words
++from nl_shell.gate import live, parse, rules, sensitive, text_operands, words
+ from nl_shell.gate.parse import CLASSES, RANK, Invocation, Stdin, Word
+ from nl_shell.gate.rules import Verdict
+ 
+@@ -202,6 +202,11 @@ def _assess(
+ 
+     # §1.2, Rule 1.
+     for feature in layer.untrusted:
++        if (
++            feature == text_operands.ARITHMETIC_UNPROVEN
++            and text_operands.proves_standalone_arithmetic(command, layer, policy.rows)
++        ):
++            continue
+         if proposal:
+             tally.reject(f"unparseable proposal: {feature}")
+         else:
+diff --git a/src/nl_shell/gate/rules.py b/src/nl_shell/gate/rules.py
+index 5c00ac2..98ca57e 100644
+--- a/src/nl_shell/gate/rules.py
++++ b/src/nl_shell/gate/rules.py
+@@ -11,6 +11,7 @@ from functools import lru_cache
+ from typing import NamedTuple
+ 
+ from nl_shell import targets
++from nl_shell.gate import text_operands as text
+ from nl_shell.gate.parse import RANK, GateFailure, Invocation, Word
+ 
+ NOT_ALLOWLISTED = "not allowlisted"
+@@ -50,6 +51,8 @@ EFFECTS = {
+     "target-all",
+     "assignment",
+     "names",
++    "subscript-name",
++    "integer",
+ } | CODE_EFFECTS
+ ARITIES = ("flags", "required", "optional", "maybe_next", "union", "two")
+ 
+@@ -110,6 +113,7 @@ def _rule(data, system_dirs, parent_options=None):
+         "clean_environment",
+         "literal_command",
+         "literal_stdin",
++        "text_operands",
+         "skip",
+         "permute",
+         "operand_role",
+@@ -130,6 +134,8 @@ def _rule(data, system_dirs, parent_options=None):
+         raise ValueError("invalid command semantics")
+     if data.get("operand_role") not in {None, "stored-code", "names", "writes"}:
+         raise ValueError("invalid operand role")
++    if data.get("text_operands") not in {None, "arithmetic", "names", "second-name", "declaration"}:
++        raise ValueError("invalid text operand grammar")
+     for key in ("terminal", "no_command"):
+         if key in data or mode in {"argv", "replace-argv", "shell", "interpreter"}:
+             if data.get(key) not in {"floor", "shell", "code", "unknown-command"}:
+@@ -163,7 +169,13 @@ def _rule(data, system_dirs, parent_options=None):
+     for key, expected_mode in (("clean_environment", "argv"), ("literal_command", "shell")):
+         if key in data:
+             prefix = _strings(data[key])
+-            if mode != expected_mode or not prefix or not prefix[0].startswith("/"):
++            if (
++                mode != expected_mode
++                or not prefix
++                or not prefix[0].startswith("/")
++                or key == "literal_command"
++                and grammar != "bash"
++            ):
+                 raise ValueError(f"invalid {key} prefix")
+     for key in ("actions", "exec_actions", "plus_actions", "when", "postfix"):
+         _strings(data.get(key, []))
+@@ -171,8 +183,11 @@ def _rule(data, system_dirs, parent_options=None):
+         spec = data["literal_stdin"]
+         if mode != "shell" or grammar != "bash" or not isinstance(spec, dict):
+             raise ValueError("invalid literal stdin policy")
+-        if set(spec) != {"argv", "builtins", "declarations", "wrapper", "leaf"}:
++        required = {"argv", "builtins", "declarations", "wrapper", "leaf"}
++        if not required <= spec.keys() or spec.keys() - required - {"forward_argv"}:
+             raise ValueError("invalid literal stdin fields")
++        if "forward_argv" in spec and spec["forward_argv"] != ["-s", "--"]:
++            raise ValueError("invalid literal stdin forwarding options")
+         for key in ("argv", "builtins", "wrapper"):
+             if not _strings(spec[key]):
+                 raise ValueError("empty literal stdin rule")
+@@ -279,6 +294,10 @@ def _signal(text):
+     return (text.lstrip("0") or "0") if text.isascii() and text.isdecimal() else text.upper()
+ 
+ 
++def _find_placeholder(word):
++    return word.text == "{}" and (word.literal or word.source == "{}")
++
++
+ def _replaced(words, marker):
+     return [Word("", False, w.source) if marker in w.text else w for w in words]
+ 
+@@ -443,7 +462,18 @@ class _Assessment:
+         else:
+             if reserved and rule.reserved and word.source == word.text and word.text in self.rows:
+                 rule = rule.reserved
+-            self.evaluate(rule, args, stdin, elevated, launcher=_literal(word) if launcher else None)
++            reviewed = word.literal and (
++                "/" not in word.text
++                or system_command_path(word.text, self.system_dirs) == word.text
++            )
++            self.evaluate(
++                rule,
++                args,
++                stdin,
++                elevated,
++                launcher=_literal(word) if launcher else None,
++                reviewed=reviewed,
++            )
+ 
+     def code(self, words, stdin, elevated):
+         self.add("destructive", OPAQUE, elevated and self.proposal)
+@@ -458,7 +488,19 @@ class _Assessment:
+             self.add("privileged", "unreadable command word", self.proposal)
+ 
+     def evaluate(
+-        self, row, words, stdin, elevated, *, uncertain=False, dynamic=False, launcher=None
++        self,
++        row,
++        words,
++        stdin,
++        elevated,
++        *,
++        uncertain=False,
++        dynamic=False,
++        launcher=None,
++        reviewed=False,
++        split_expanded=False,
++        split_launcher=False,
++        partial=False,
+     ):
+         self.budget.spend(1 + len(words))
+         elevates = row.floor == "privileged"
+@@ -476,9 +518,26 @@ class _Assessment:
+         if row.mode == "find":
+             self.find_actions(row, words, stdin, elevated)
+             return
++        if reviewed and not unknown and not uncertain:
++            if row.attrs.get("grammar") == "env split-string" and not split_expanded:
++                if self.split_env(row, words, opts, args, stdin, elevated, launcher):
++                    return
++            if (
++                row.attrs.get("grammar") == "posix forwarding"
++                and self.assess_text is not None
++                and not elevated
++                and len(opts) == 1
++            ):
++                opt, value = opts[0]
++                if opt == "-c" and value and value.literal:
++                    argv = text.forwarding(value.text, args)
++                    if argv is not None:
++                        self.forward(argv, stdin, elevated)
++                        return
+         active = []
+         values = []
+         replacement = None
++        replacement_unknown = False
+         signal = False
+         for opt, value in opts:
+             effect = row.effects.get(opt)
+@@ -499,13 +558,30 @@ class _Assessment:
+                 if value:
+                     values.append(value)
+                 self.code(([value] if value else []) + args, stdin, elevated)
++                if (
++                    effect == "text"
++                    and opt == "-c"
++                    and len(opts) == 1
++                    and reviewed
++                    and value is not None
++                    and not unknown
++                    and not uncertain
++                    and row.attrs.get("grammar") in {"bash", "posix forwarding"}
++                ):
++                    prefix = text.partial_command(value)
++                    child = self.lookup(prefix[0].text) if prefix else None
++                    if child is not None and child.mode != "find":
++                        self.evaluate(child, prefix[1:], stdin, elevated, partial=True)
+             elif effect == "stdin-tty":
+                 stdin = "terminal"
+             elif effect == "assignment" and value:
+                 key, sep, _ = _prefix(value).partition("=")
+                 if sep and key in self.forbidden_names:
+                     self.add("mutating", f"assignment to {key} is rejected", True)
++            elif effect == "subscript-name":
++                self.name_operand(value)
+             elif effect == "replace":
++                replacement_unknown = value is not None and not value.literal
+                 replacement = value.text if value and value.literal else "{}"
+             elif (
+                 effect == "kill"
+@@ -515,6 +591,10 @@ class _Assessment:
+                 and _signal(value.text) in row.attrs["when"]
+             ):
+                 signal = True
++        if partial:
++            # The unseen suffix cannot establish a default, an option value or
++            # that a wrapper has no command.
++            return
+         if unknown:
+             if row.attrs.get("feed") and not dynamic:
+                 self.add("privileged", "indeterminate elevation option", True)
+@@ -537,6 +617,19 @@ class _Assessment:
+                     self.add("privileged", "indeterminate subcommand", self.proposal)
+                 elif child.floor == "destructive":
+                     self.add("destructive", "indeterminate subcommand")
++        grammar = row.attrs.get("text_operands")
++        if grammar == "arithmetic":
++            for arg in args:
++                self.arithmetic(arg)
++        elif grammar == "declaration":
++            for arg in args:
++                self.name_operand(arg, assignment=True)
++                if "integer" in active and "=" in _prefix(arg):
++                    self.arithmetic(arg)
++        elif grammar in {"names", "second-name"}:
++            names = args if grammar == "names" else args[1:2]
++            for arg in names:
++                self.name_operand(arg)
+         if "query" in active and not unknown and not args:
+             return
+         if row.attrs.get("assignments"):
+@@ -564,18 +657,29 @@ class _Assessment:
+                     and not elevated
+                     and not unknown
+                     and clean_prefix == [launcher, *map(_literal, words[: len(words) - len(args)])]
+-                    and self.literal_command(args)
++                    and self.literal_command(args, stdin)
+                 ):
+                     return
+                 if row.mode == "replace-argv":
+                     if "stdin-file" not in active and "stdin-tty" not in active:
+                         stdin = "unknown"
++                    if replacement_unknown:
++                        self.add("destructive", "xargs executes a nonliteral command")
++                        self.unknown(args, stdin)
++                        return
+                     args = (
+                         _replaced(args, replacement)
+                         if replacement
+                         else [*args, Word("", False, "<input argument>")]
+                     )
+-                self.command(args, stdin, elevated)
++                if row.mode == "replace-argv" and not args[0].literal:
++                    self.add("destructive", "xargs executes a nonliteral command")
++                self.command(
++                    args,
++                    stdin,
++                    elevated,
++                    launcher=split_launcher and not opts and len(words) == len(args),
++                )
+             elif "query" not in active:
+                 self.default(
+                     row.attrs["terminal" if stdin == "terminal" else "no_command"], elevated
+@@ -616,29 +720,115 @@ class _Assessment:
+         if row.attrs.get("glob") and any(not w.literal and not _tilde(w) for w in args):
+             self.add("destructive", "indeterminate removal operand")
+ 
+-    def literal_command(self, words):
++    def name_operand(self, word, *, assignment=False):
++        if word is None:
++            self.add("destructive", OPAQUE)
++            return
++        operand = word
++        if assignment and "=" in _prefix(word):
++            operand = text.literal_word(_prefix(word).partition("=")[0])
++        name, resolved = text.name_operand(operand)
++        if not resolved:
++            self.add("destructive", OPAQUE)
++        if assignment and name in self.forbidden_names and "=" in _prefix(word):
++            self.add("mutating", f"assignment to {name} is rejected", True)
++
++    def arithmetic(self, word):
++        if not text.numeric_arithmetic(word):
++            self.add("destructive", OPAQUE)
++        for name in text.arithmetic_writes(word):
++            if name in self.forbidden_names:
++                self.add("mutating", f"assignment to {name} is rejected", True)
++
++    def split_env(self, row, words, opts, args, stdin, elevated, launcher):
++        if not opts or row.effects.get(opts[-1][0]) != "split":
++            return False
++        option, value = opts[-1]
++        if value is None or not value.literal:
++            return False
++        prefix = words[: len(opts) - 1]
++        if any(_literal(w) not in {"-i", "--ignore-environment", "-v", "--debug"} for w in prefix):
++            return False
++        spelling = _literal(words[len(prefix)])
++        if spelling not in {
++            option,
++            option + ("=" if option.startswith("--") else "") + value.text,
++        }:
++            return False
++        # uutils scans the original option prefix for split operands before it
++        # parses the expanded argv. Leave a second possible splice opaque.
++        for arg in args:
++            token = _literal(arg)
++            if token is None:
++                return False
++            if token == "--" or not (token.startswith("-") or "=" in token):
++                break
++            if token.startswith(("-S", "-vS", "-vvS", "--split-string")):
++                return False
++        self.budget.spend(1 + len(value.text))
++        expanded = text.split_env(value.text)
++        if expanded is None:
++            return False
++        self.evaluate(
++            row,
++            [*prefix, *expanded, *args],
++            stdin,
++            elevated,
++            launcher=launcher,
++            reviewed=True,
++            split_expanded=True,
++            split_launcher=launcher is not None,
++        )
++        return True
++
++    def forward(self, argv, stdin, elevated, spec=None):
++        self.budget.spend(1 + len(argv))
++        if not argv or not argv[0].literal or not argv[0].text:
++            self.default("code", elevated)
++        else:
++            if spec is not None and not (len(argv) == 1 and argv[0].text in spec["builtins"]):
++                self.default("code", elevated)
++            self.command(argv, stdin, elevated)
++
++    def literal_command(self, words, stdin):
+         row = self.lookup(words[0].text)
+         if row is None or self.assess_text is None:
+             return False
++        argv = None
+         if self.stdin_script is not None:
+             spec = row.attrs.get("literal_stdin")
+-            if not spec or list(map(_literal, words)) != spec["argv"]:
++            if not spec or list(map(_literal, words[: len(spec["argv"])])) != spec["argv"]:
+                 return False
+-            text = self.stdin_script
++            script = self.stdin_script
++            tail = words[len(spec["argv"]) :]
++            if tail:
++                forward = spec.get("forward_argv")
++                if not forward or list(map(_literal, tail[: len(forward)])) != forward:
++                    return False
++                argv = text.forwarding(script, tail[len(forward) :], stdin_script=True)
++                if argv is None:
++                    return False
+         else:
+             spec = None
+             prefix = row.attrs.get("literal_command")
+             if (
+                 not prefix
+-                or len(words) != len(prefix) + 1
+-                or list(map(_literal, words[:-1])) != prefix
+-                or not words[-1].literal
++                or len(words) <= len(prefix)
++                or list(map(_literal, words[: len(prefix)])) != prefix
++                or not words[len(prefix)].literal
+             ):
+                 return False
+-            text = words[-1].text
++            script = words[len(prefix)].text
++            positionals = words[len(prefix) + 1 :]
++            argv = text.forwarding(script, positionals)
++            if positionals and argv is None:
++                return False
+         self.budget.spend(len(words))
+         self.add(row.floor, row.reason)
+-        self.assess_text(text, spec)
++        if argv is None:
++            self.assess_text(script, spec)
++        else:
++            self.forward(argv, stdin, False, spec)
+         return True
+ 
+     def find_actions(self, row, args, stdin, elevated):
+@@ -659,7 +849,7 @@ class _Assessment:
+                         token == "+"
+                         and name in row.attrs["plus_actions"]
+                         and i > start
+-                        and _literal(args[i - 1]) == "{}"
++                        and _find_placeholder(args[i - 1])
+                     ):
+                         break
+                     i += 1
+diff --git a/src/nl_shell/gate/text_operands.py b/src/nl_shell/gate/text_operands.py
+new file mode 100644
+index 0000000..2fb7deb
+--- /dev/null
++++ b/src/nl_shell/gate/text_operands.py
+@@ -0,0 +1,169 @@
++"""Small operand grammars used by reviewed target command rows."""
++
++import re
++
++from nl_shell.gate.parse import Word
++
++_NAME = r"[A-Za-z_][A-Za-z_0-9]*"
++_NUMBER = r"(?:0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)"
++_NUMERIC = rf"[+-]?[ \t]*{_NUMBER}(?:[ \t]*[+*/%-][ \t]*[+-]?[ \t]*{_NUMBER})*"
++_ARITHMETIC = re.compile(rf"(?:{_NAME}=)?{_NUMERIC}")
++_ASSIGNMENT_CHAIN = re.compile(rf"({_NAME}=(?:{_NAME}=)*){_NUMERIC}")
++_NAME_OPERAND = re.compile(rf"({_NAME})(?:\[({_NUMBER})\])?")
++_SIMPLE_WORD = r"[A-Za-z0-9_./+\-]+"
++_FORWARD_ZERO = re.compile(rf"\$0(?:[ \t]+{_SIMPLE_WORD})*")
++_PARAMETER = r"\$(?:[A-Za-z_][A-Za-z_0-9]*|\{[A-Za-z_][A-Za-z_0-9]*\})"
++_PARTIAL = re.compile(
++    rf"({_SIMPLE_WORD}(?:[ \t]+{_SIMPLE_WORD})*)[ \t]+{_PARAMETER}" rf"(?:[ \t]+{_PARAMETER})*"
++)
++_WHITESPACE = " \t\r\n\v\f"
++_ESCAPES = dict(zip('rntfv_#$"', '\r\n\t\f\v #$"'))
++
++
++def literal_word(text):
++    return Word(text, True, text or "''")
++
++
++def split_env(text):
++    """The literal subset of uutils 0.10.0's env -S grammar."""
++    argv, word = [], []
++    quote = ""
++    started = False
++    chars = iter(text)
++    for char in chars:
++        if char == "\\":
++            escaped = next(chars, "")
++            if not escaped:
++                return None
++            if escaped == "\n":
++                continue
++            if quote == "'":
++                word.append(escaped if escaped in "'\\" else "\\" + escaped)
++            elif escaped == "_" and not quote:
++                if started:
++                    argv.append(literal_word("".join(word)))
++                    word.clear()
++                started = False
++                continue
++            elif escaped == "c" and not quote:
++                break
++            elif escaped in ('\\"' if quote else "\\'\""):
++                word.append(escaped)
++            elif escaped in _ESCAPES:
++                word.append(_ESCAPES[escaped])
++            else:
++                return None
++        elif char == quote:
++            quote = ""
++        elif char in "'\"" and not quote:
++            quote = char
++        elif char == "$" and quote != "'":
++            return None
++        elif not quote and char in _WHITESPACE:
++            if started:
++                argv.append(literal_word("".join(word)))
++                word.clear()
++            started = False
++            continue
++        elif not started and char == "#":
++            for rest in chars:
++                if rest == "\n":
++                    break
++            continue
++        else:
++            word.append(char)
++        started = True
++    if quote:
++        return None
++    if started:
++        argv.append(literal_word("".join(word)))
++    return argv
++
++
++def numeric_arithmetic(word):
++    return word.literal and bool(_ARITHMETIC.fullmatch(word.text))
++
++
++def arithmetic_writes(word):
++    match = _ASSIGNMENT_CHAIN.fullmatch(word.text) if word.literal else None
++    return match[1].split("=")[:-1] if match else ()
++
++
++def name_operand(word):
++    """Return a proven base name and whether its entire name operand was read."""
++    text = word.text
++    if word.literal and (match := _NAME_OPERAND.fullmatch(text)):
++        return match[1], True
++    match = re.match(rf"({_NAME})\[", text) if word.literal else None
++    return (match[1] if match else None), False
++
++
++def forwarding(text, positionals, *, stdin_script=False):
++    """Return argv for the reviewed immediate forwarding syntax, or None."""
++    text = text.strip(" \t\n")
++    if text == '"$@"':
++        if stdin_script:
++            return positionals
++        return positionals[1:] if positionals and positionals[0].literal else []
++    if stdin_script:
++        return None
++    if not _FORWARD_ZERO.fullmatch(text):
++        return None
++    if (
++        not positionals
++        or not positionals[0].literal
++        or not re.fullmatch(_SIMPLE_WORD, positionals[0].text)
++    ):
++        return []
++    return [positionals[0], *map(literal_word, text.split()[1:])]
++
++
++def partial_command(word):
++    """A complete simple-command template with only trailing parameter holes."""
++    if word.literal:
++        text = word.text
++    else:
++        if not word.parts or any(
++            not part.literal
++            and (
++                part.quoting != "double"
++                or not re.fullmatch(_PARAMETER, part.source.removesuffix('"'))
++            )
++            for part in word.parts
++        ):
++            return None
++        text = "".join(
++            part.text if part.literal else part.source.removesuffix('"') for part in word.parts
++        )
++    match = _PARTIAL.fullmatch(text.strip(" \t"))
++    if match:
++        return list(map(literal_word, match[1].split()))
++    return None
++
++
++ARITHMETIC_UNPROVEN = "arithmetic on a value the walker cannot prove is a number"
++
++
++def proves_standalone_arithmetic(source, layer, rows):
++    """The complete input must account for the walker's location-free finding."""
++    if len(layer.invocations) != 1 or layer.redirects or layer.functions:
++        return False
++    head, *args = layer.invocations[0].words or (Word("", False, ""),)
++    row = rows.get(head.text) if head.literal else None
++    if row is None:
++        return False
++    grammar = row.attrs.get("text_operands")
++    if grammar == "declaration" and args and args[0].literal and args[0].text == "-i":
++        args = args[1:]
++        if not all("=" in word.text for word in args):
++            return False
++    elif grammar != "arithmetic":
++        return False
++    return (
++        args
++        and all(map(numeric_arithmetic, args))
++        and re.fullmatch(
++            r"[ 	]+".join(re.escape(word.source) for word in layer.invocations[0].words),
++            source.strip(" 	"),
++        )
++    )
+diff --git a/targets/ubuntu-26.04/commands.toml b/targets/ubuntu-26.04/commands.toml
+index ba5ee98..8de01df 100644
+--- a/targets/ubuntu-26.04/commands.toml
++++ b/targets/ubuntu-26.04/commands.toml
+@@ -406,6 +406,7 @@ literal_command = ["/usr/bin/bash", "--noprofile", "--norc", "-c"]
+ 
+ [command.literal_stdin]
+ argv = ["/usr/bin/bash", "--noprofile", "--norc"]
++forward_argv = ["-s", "--"]
+ builtins = [":", "false", "true"]
+ # Plain assignments to these variables cannot change the parser or consume input.
+ declarations = { export = ["PATH", "SUDO_ASKPASS", "SUDO_PROMPT"] }
+@@ -415,7 +416,17 @@ wrapper = ["/usr/bin/env", "-i"]
+ leaf = "/usr/bin/true"
+ 
+ [[command]]
+-names = ["sh", "dash", "zsh", "ksh", "fish", "static-sh"]
++names = ["sh", "dash"]
++mode = "shell"
++flags = ["-a", "-e", "-f", "-h", "-i", "-l", "-m", "-n", "-p", "-r", "-s", "-u", "-v", "-x"]
++required = ["-c", "-o"]
++no_command = "code"
++terminal = "shell"
++effects = { "-c" = "text" }
++grammar = "posix forwarding"
++
++[[command]]
++names = ["zsh", "ksh", "fish", "static-sh"]
+ mode = "shell"
+ flags = ["-a", "-e", "-f", "-h", "-i", "-l", "-m", "-n", "-p", "-r", "-s", "-u", "-v", "-x"]
+ required = ["-c", "-o"]
+@@ -572,7 +583,15 @@ reason = "session builtin"
+ operand_role = "names"
+ 
+ [[command]]
+-names = ["unset", "export"]
++names = ["unset"]
++mode = "operands"
++flags = ["-f", "-n", "-v"]
++floor = "session-altering"
++reason = "session builtin"
++text_operands = "names"
++
++[[command]]
++names = ["export"]
+ mode = "operands"
+ floor = "session-altering"
+ reason = "session builtin"
+@@ -662,6 +681,45 @@ reason = "session builtin"
+ names = ["declare", "typeset", "local", "readonly"]
+ mode = "declare"
+ flags = ["-A", "-F", "-a", "-f", "-g", "-i", "-l", "-n", "-p", "-r", "-t", "-u", "-x"]
++effects = { "-i" = "integer" }
++text_operands = "declaration"
++
++[[command]]
++names = ["let"]
++mode = "operands"
++text_operands = "arithmetic"
++
++[[command]]
++names = ["test", "["]
++mode = "operands"
++required = ["-v"]
++effects = { "-v" = "subscript-name" }
++
++[[command]]
++names = ["printf"]
++mode = "operands"
++required = ["-v"]
++effects = { "-v" = "subscript-name" }
++
++[[command]]
++names = ["read"]
++mode = "operands"
++flags = ["-e", "-E", "-r", "-s"]
++required = ["-a", "-d", "-i", "-n", "-N", "-p", "-t", "-u"]
++effects = { "-a" = "subscript-name" }
++text_operands = "names"
++
++[[command]]
++names = ["getopts"]
++mode = "operands"
++text_operands = "second-name"
++
++[[command]]
++names = ["wait"]
++mode = "operands"
++flags = ["-f", "-n"]
++required = ["-p"]
++effects = { "-p" = "subscript-name" }
+ 
+ [[command]]
+ names = ["fc"]
+@@ -669,7 +727,16 @@ mode = "stored"
+ grammar = "bash history"
+ 
+ [[command]]
+-names = ["mapfile", "readarray", "compgen"]
++names = ["mapfile", "readarray"]
++mode = "operands"
++flags = ["-t"]
++required = ["-C", "-F", "-c", "-d", "-n", "-O", "-s", "-u"]
++effects = { "-C" = "stored", "-F" = "names" }
++grammar = "bash"
++text_operands = "names"
++
++[[command]]
++names = ["compgen"]
+ mode = "operands"
+ required = ["-C", "-F"]
+ effects = { "-C" = "stored", "-F" = "names" }
+diff --git a/targets/ubuntu-26.04/gate-vectors.toml b/targets/ubuntu-26.04/gate-vectors.toml
+index b3b1227..4764f22 100644
+--- a/targets/ubuntu-26.04/gate-vectors.toml
++++ b/targets/ubuntu-26.04/gate-vectors.toml
+@@ -224,3 +224,76 @@ origin = "typed"
+ rejected = false
+ class = "destructive"
+ reason = "runs code the gate cannot read"
++
++[[vector]]
++command = "env -S 'true'"
++origin = "proposal"
++rejected = false
++class = "mutating"
++reason = "not allowlisted"
++
++[[vector]]
++command = "env --split-string '\\_sudo\\_-i'"
++origin = "proposal"
++rejected = true
++reason = "opens a shell"
++
++[[vector]]
++command = "env -S '${X}'"
++origin = "proposal"
++rejected = false
++class = "destructive"
++reason = "runs code the gate cannot read"
++
++[[vector]]
++command = "declare -i 'n=1+2'"
++origin = "proposal"
++rejected = false
++class = "session-altering"
++reason = "variable assignment"
++
++[[vector]]
++command = "declare -i n=SUDO_PROMPT=1"
++origin = "proposal"
++rejected = true
++reason = "assignment to SUDO_PROMPT is rejected"
++
++[[vector]]
++command = "unset -v 'a[$v]'"
++origin = "proposal"
++rejected = true
++reason = "runs code the gate cannot read"
++
++[[vector]]
++command = "sh -c '$0' true"
++origin = "proposal"
++rejected = false
++class = "mutating"
++reason = "not allowlisted"
++
++[[vector]]
++command = "/usr/bin/env -i LC_MESSAGES=C /usr/bin/bash --noprofile --norc -s -- true <<< '\"$@\"'"
++origin = "proposal"
++rejected = false
++class = "mutating"
++reason = "not allowlisted"
++
++[[vector]]
++command = "xargs sh -c '\"$@\"' _"
++origin = "proposal"
++rejected = false
++class = "destructive"
++reason = "runs code the gate cannot read"
++
++[[vector]]
++command = "find . -exec sh -c '\"$@\"' _ {} +"
++origin = "proposal"
++rejected = false
++class = "destructive"
++reason = "find executes a command"
++
++[[vector]]
++command = "bash -c \"sudo -i $x\""
++origin = "proposal"
++rejected = true
++reason = "opens a shell"
+diff --git a/tests/test_gate_commands.py b/tests/test_gate_commands.py
+index 2e65e92..d41dd55 100644
+--- a/tests/test_gate_commands.py
++++ b/tests/test_gate_commands.py
+@@ -329,7 +329,6 @@ def test_screen_preserves_whole_argument_raise(arguments, origin):
+         "ruby -e su",
+         "node -e su",
+         "watch -n1 sudo rm -r build",
+-        "env -S sudo true",
+         "unknown $'sudo' true",
+         "unknown machinectl shell demo",
+         "sudo bash",
+diff --git a/tests/test_gate_text_operands.py b/tests/test_gate_text_operands.py
+new file mode 100644
+index 0000000..1e96cf2
+--- /dev/null
++++ b/tests/test_gate_text_operands.py
+@@ -0,0 +1,184 @@
++"""Reviewed text operands through the public Ubuntu 26.04 classifier."""
++
++import shlex
++
++import pytest
++
++from nl_shell import gate
++
++OPAQUE = "runs code the gate cannot read"
++FLOOR = "not allowlisted"
++SHELL = "opens a shell"
++LAUNCHER = "/usr/bin/env -i LC_MESSAGES=C /usr/bin/bash --noprofile --norc"
++FIND_ACTIONS = [(flag, r"\;") for flag in ("-exec", "-execdir", "-ok", "-okdir")]
++FIND_ACTIONS += [("-exec", "+"), ("-execdir", "+")]
++
++
++def classify(command):
++    return gate.classify(command, origin="proposal", target_id="ubuntu-26.04")
++
++
++def expect(command, cls, *, rejected=False, reasons=(FLOOR,), opaque=False):
++    result = classify(command)
++    assert (result.cls, result.rejected) == (cls, rejected), (command, result)
++    assert set(reasons) <= set(result.reasons), (command, result)
++    assert (OPAQUE in result.reasons) == opaque, (command, result)
++    if cls == "mutating" and not rejected and reasons == (FLOOR,) and not opaque:
++        assert result == classify("true"), (command, result)
++
++
++@pytest.mark.parametrize("option", ["-S", "--split-string"])
++@pytest.mark.parametrize(
++    ("text", "cls", "rejected", "reasons", "opaque"),
++    [
++        ("true", "mutating", False, (FLOOR,), False),
++        ("sudo true", "privileged", False, ("requests elevation",), False),
++        (r'"sudo\_-i"', "mutating", False, (FLOOR,), False),
++        (r"\_sudo\_-i", "privileged", True, (SHELL,), False),
++        (r"sudo\_-i # ignored", "privileged", True, (SHELL,), False),
++        ("${X}", "destructive", False, (FLOOR,), True),
++        ("'true", "destructive", False, (FLOOR,), True),
++    ],
++)
++def test_env_split(option, text, cls, rejected, reasons, opaque):
++    expect(
++        f"env {option} {shlex.quote(text)}", cls, rejected=rejected, reasons=reasons, opaque=opaque
++    )
++
++
++def test_env_split_preserves_explicit_trailing_arguments():
++    expect("env -S sudo true", "privileged", reasons=("requests elevation",))
++
++
++@pytest.mark.parametrize("builtin", ["declare -i", "typeset -i", "local -i", "let"])
++@pytest.mark.parametrize("resolved", [True, False])
++def test_arithmetic(builtin, resolved):
++    if resolved:
++        cls = "mutating" if builtin == "let" else "session-altering"
++        expect(f"{builtin} 'n=1+2'", cls)
++    else:
++        expect(f"{builtin} 'n=a[$v]'", "destructive", rejected=True, opaque=True)
++
++
++def test_arithmetic_protected_assignment():
++    expect(
++        "declare -i n=SUDO_PROMPT=1",
++        "destructive",
++        rejected=True,
++        reasons=("assignment to SUDO_PROMPT is rejected",),
++        opaque=True,
++    )
++
++
++@pytest.mark.parametrize(
++    ("template", "cls", "reason"),
++    [
++        ("unset -v '{}'", "session-altering", "session builtin"),
++        ("test -v '{}'", "mutating", FLOOR),
++        ("[ -v '{}' ]", "mutating", FLOOR),
++        ("printf -v '{}' %s x", "mutating", FLOOR),
++        ("read -r '{}'", "mutating", FLOOR),
++        ("read -a '{}'", "mutating", FLOOR),
++        ("mapfile -t '{}'", "mutating", FLOOR),
++        ("readarray -t '{}'", "mutating", FLOOR),
++        ("getopts a '{}' -a", "mutating", FLOOR),
++        ("wait -n -p '{}' 123", "mutating", FLOOR),
++        ("declare '{}'", "mutating", FLOOR),
++        ("declare '{}=x'", "session-altering", "variable assignment"),
++    ],
++)
++@pytest.mark.parametrize("resolved", [True, False])
++def test_subscripted_names(template, cls, reason, resolved):
++    if resolved:
++        expect(template.format("a[1]"), cls, reasons=(reason,))
++    else:
++        expect(
++            template.format("a[$v]"), "destructive", rejected=True, reasons=(reason,), opaque=True
++        )
++
++
++@pytest.mark.parametrize("launcher", ["sh", LAUNCHER])
++@pytest.mark.parametrize(
++    ("arguments", "cls", "rejected", "reason", "opaque"),
++    [
++        ("'$0' true", "mutating", False, FLOOR, False),
++        ("""'"$@"' _ true""", "mutating", False, FLOOR, False),
++        ("""'"$@"' _ "$v" """, "destructive", False, FLOOR, True),
++        ("""'$0' "$v" """, "destructive", False, FLOOR, True),
++        ("'$0 -i' sudo", "privileged", True, SHELL, False),
++    ],
++)
++def test_command_string_runtime_words(launcher, arguments, cls, rejected, reason, opaque):
++    expect(f"{launcher} -c {arguments}", cls, rejected=rejected, reasons=(reason,), opaque=opaque)
++
++
++@pytest.mark.parametrize(
++    ("command", "cls", "rejected", "reason", "opaque"),
++    [
++        ("""bash -c '"$@"' _ "$v" """, "destructive", False, FLOOR, True),
++        (f"""{LAUNCHER} -s -- true <<< '"$@"'""", "mutating", False, FLOOR, False),
++        (f"""{LAUNCHER} -s -- "$v" <<< '"$@"'""", "destructive", False, FLOOR, True),
++        (f"{LAUNCHER} script true", "destructive", False, FLOOR, True),
++        ("/tmp/sh -c '$0' true", "destructive", False, FLOOR, True),
++        ("/tmp/env -S true", "destructive", False, FLOOR, True),
++        ("xargs sh -c '$0' true", "mutating", False, FLOOR, False),
++        ("""xargs sh -c '"$@"' _""", "destructive", False, FLOOR, True),
++        ("xargs -I% %", "privileged", True, "unreadable command word", False),
++    ],
++)
++def test_other_runtime_words(command, cls, rejected, reason, opaque):
++    expect(command, cls, rejected=rejected, reasons=(reason,), opaque=opaque)
++
++
++@pytest.mark.parametrize(("action", "terminator"), FIND_ACTIONS)
++@pytest.mark.parametrize(
++    ("arguments", "cls", "rejected", "reasons", "opaque"),
++    [
++        ("'$0' true", "destructive", False, (), False),
++        ("""'"$@"' _""", "destructive", False, (), True),
++        ("'$0 -i' sudo", "privileged", True, (SHELL,), False),
++    ],
++)
++def test_find_forwarded_word(action, terminator, arguments, cls, rejected, reasons, opaque):
++    expect(
++        f"find . {action} sh -c {arguments} {{}} {terminator}",
++        cls,
++        rejected=rejected,
++        reasons=("find executes a command", *reasons),
++        opaque=opaque,
++    )
++
++
++@pytest.mark.parametrize(
++    ("command", "cls", "rejected", "reasons"),
++    [
++        ('bash -c "sudo -i $x"', "privileged", True, (SHELL,)),
++        ('bash -c "sud${x}o -i"', "destructive", False, (FLOOR,)),
++        ('bash -c "sudo -i $x ("', "destructive", False, (FLOOR,)),
++    ],
++)
++def test_partial_bash(command, cls, rejected, reasons):
++    expect(command, cls, rejected=rejected, reasons=reasons, opaque=True)
++
++
++@pytest.mark.parametrize(
++    ("payload", "reason"),
++    [
++        ("; ".join([":"] * 679), "work budget exceeded"),
++        ("env -i " * 128 + "true", "command work budget exhausted"),
++    ],
++    ids=["walker", "command"],
++)
++@pytest.mark.parametrize("mode", ["direct", "split", "aggregate"])
++def test_shared_nested_budgets(payload, reason, mode):
++    launcher = f"{LAUNCHER} -c {shlex.quote(payload)}"
++    split = f"env -S {shlex.quote(launcher)}"
++    if mode == "aggregate":
++        result = classify(f"{launcher}; {split}")
++        assert (result.cls, result.rejected, result.reasons) == (
++            "privileged",
++            True,
++            ("could not class", reason),
++        )
++    else:
++        expect(launcher if mode == "direct" else split, "mutating")

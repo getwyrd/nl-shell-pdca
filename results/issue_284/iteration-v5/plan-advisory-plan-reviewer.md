@@ -1,0 +1,28 @@
+Bash was unavailable in this run (every command failed with `apply-seccomp: … Permission denied`); this review used Read, Grep and Glob only.
+
+# Plan review — issue #284 (gate-classify-literal-bash-text)
+
+I checked the root cause and found it holds. The cited code shows the defect as the brief states it:
+- `rules.py:504-506` sends every `shell`-mode argument to `code()`.
+- `code()` at `rules.py:374-376` adds `destructive` / OPAQUE.
+- `_stdin` at `rules.py:267-268` maps both `literal` and `pipe` to `"feed"`.
+- `parse.shell_layer` at `parse.py:212-229` calls `walk(source)` with no allowance argument.
+- `true` has no row in `commands.toml`, so the repro's `mutating` / "not allowlisted" is correct.
+- The bash and `eval` rows are at `commands.toml:395-403` and `:575-580`.
+- Spec `policy-gate/v1.md:156` says executable-text interpretation is deferred to #205, which matches the framing.
+
+The scope matches the scope in the issue body (text, stdin and the shared budget, plus rows, vectors, spec and threat model). I found no smuggled refactor. The remaining faults are below.
+
+- NEEDS-HUMAN — **The budget arithmetic contradicts itself, and the green case depends on which reading is right.** Regression evidence says "The two outer lines cost 11 units each". It then says "the two 680-statement bodies total 4,093 with the outer walk". But 2×2,041 + 11 = 4,093, so that total counts the outer walk as 11 units in all, not 22. If each outer line really costs 11 (22 for the joined command), the 680 case totals 4,104. That is over the 4,096 limit, so the "must classify normally" assertion would fail. The 681 case would be 4,110, not 4,099. The margin is only 3 units in both directions. The brief should say what the outer walk of the joined `…; …` command actually costs on the pinned walker, and state the totals to match. Better still, it could choose body sizes with a wider margin, so the red/green pair does not depend on one counting convention.
+
+- NEEDS-HUMAN — **The walker API the fix needs is not checked against the pin, and a pin change is out of scope.** The fix requires passing a remaining allowance into each walk and reading back the work spent. The brief says the adapter "calls the walker with its default allowance and discards the work count" (`parse.py:215`: `walked = walk(source)`). It also lists `bashwalker-work-count` as an external dependency. It never cites the `bashwalker==0.2.1` signature (`pyproject.toml:20`) showing that `walk` accepts a limit and returns a count. It does not cite the "effective default walk limit is 4,096" either. The target checkout has no installed walker to check against. Scope excludes "dependency pin changes", so if 0.2.1 does not expose both a limit and a count, Do has no path forward. The brief should cite the exact bashwalker 0.2.1 symbol or line for both before Do starts.
+
+- NEEDS-HUMAN — **No regression covers §5 feed rejection, which the stdin change most directly risks.** Today `_stdin` returns `"feed"` for `literal` stdin (`rules.py:267-268`). `evaluate` uses that value to reject feeds to elevating rows (`rules.py:396-397`; the `feed = true` rows are at `commands.toml:42…145`). Spec §5 (`policy-gate/v1.md:170-174`) requires rejecting "a walker-established pipe, here-document or here-string feeding `sudo`, `su`, `pkexec`, `doas` … including through an argv wrapper that passes stdin on". The brief changes how literal stdin to `bash` is treated. Its regressions cover only a "§5 rejection through a nested assessment" in general terms. It names no control such as `sudo bash <<<'true'`, `echo true | sudo bash` or `env sudo bash <<'END'…` for both origins. These should stay rejected with "forbidden stdin feed". The brief should add them, so the change cannot reclassify a feed to `sudo` as readable code.
+
+- NEEDS-HUMAN — **The dependency gate in the thread is replaced by an unverified claim.** The issue's ordering note says: "Plan exit stays blocked until the new dependency check passes and the effective base contains both changes". The brief declares no `Depends on`. It says instead that #204 (PR #282) and #289 (PR #290) "are ancestors of the verified main base" `a9af7af6ebe3`. This run had no `dependency-state.json`, and the target's `.git` is a worktree pointer, so I could not check ancestry here. The human should confirm that the dependency check the thread asks for actually ran against `a9af7af6ebe3`. The issue's own base was `eff3be440408`. Without that check, the claim stands on the planner's word.
+
+- NEEDS-HUMAN — **One success-criterion clause is not a pass/fail condition.** "Benign workloads within that allowance return their policy verdict" does not say which verdict. The criterion should name it for the 680-statement case: the class and reasons that the full policy gives for two literal `bash -c ':;…'` bodies, which is `mutating`, not rejected, with "not allowlisted" for `:` if `:` has no row. Otherwise a gate cannot tell "classified normally" apart from "some non-C verdict". It is also worth saying that the decision-B controls (nonliteral text, pipe, file stdin, expanding heredoc) already pass on base. The test file's red leg therefore rests entirely on the literal-text, literal-stdin and aggregate cases. The criterion should require each of those to fail individually on base, not just the file as a whole.
+
+> **pdca:** Bash was unavailable to this reviewer. The vendor sandbox could not start on this host, so every Bash call it made failed before running (`apply-seccomp: write /proc/self/setgroups (nested userns is capability-restricted; caller must provide CAP_SYS_ADMIN): Permission denied`) and it ran no commands; this review was delivered without Bash.
+
+<!-- pdca:leaf-complete -->

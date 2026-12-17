@@ -1,0 +1,636 @@
+diff --git a/.oss-scanner/threat_model.md b/.oss-scanner/threat_model.md
+index 2ca308f..969aab4 100644
+--- a/.oss-scanner/threat_model.md
++++ b/.oss-scanner/threat_model.md
+@@ -226,15 +226,22 @@ Trusted:
+   `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/tcp/…`, `/dev/udp/…`); every other
+   redirect is rejected, so fd 3 cannot be reached by a literal descriptor, a dup, a
+   `/dev/fd` or `/proc/*/fd` path, or a non-literal target. (5) Input over 8 KiB is
+-  decision C before it is parsed, and the walk has a node and depth budget; any internal
++  decision C before it is parsed, and each walk has a depth limit. The outer input and
++  nested assessments share a 4,096 walker-work allowance, passed to each walk as its
++  remaining limit. A separate 32,768 command-work allowance covers every invocation in
++  the classification. Either allowance running out is decision C. Any internal
+   error is decision C, and `classify` never raises. (6) No reason string carries a raw
+   control or hidden character from the input. The command layer applies the selected target's reviewed argv grammar.
+   Missing or invalid policy rejects the assessment. An unknown command starts at
+   `mutating`. A dynamic command may elevate and rejects a proposal. Typed
+   `git log | $PAGER` is privileged. The walker reports unknown stdin, so the pipe
+-  alone cannot establish a §5 rejection. Executable text stays opaque (#205),
+-  an unelevated interpreter behind an unknown wrapper may be missed, and protected
+-  names and stored code await #206. Git `-c`/`--config-env`, tar's command options
++  alone cannot establish a §5 rejection. The reviewed Ubuntu 26.04 clean Bash launcher
++  supplies its one literal `-c` operand to the full gate under the same origin and
++  inherited elevation. The launcher retains the highest class and all established
++  rejections. An unproven execution context, unresolved stored code in the operand,
++  or a stdin script retains the unreadable-code floor. An unelevated interpreter behind
++  an unknown wrapper may be missed. Protected names and stored code await #206.
++  Git `-c`/`--config-env`, tar's command options
+   and SSH `-o`/`-F` retain the `mutating` floor absent an independent effect.
+   The command layer cannot determine whether a redirect truncates an existing file
+   outside the cwd. §7 live resolution and §8 sensitive-path checks remain outstanding.
+diff --git a/docs/design/specs/policy-gate/v1.md b/docs/design/specs/policy-gate/v1.md
+index d32f28c..4ede020 100644
+--- a/docs/design/specs/policy-gate/v1.md
++++ b/docs/design/specs/policy-gate/v1.md
+@@ -131,7 +131,10 @@ The CLI passes its selected target ID to each assessment. The gate reads
+ invalid or escaping policy, an exhausted work budget or an internal error yields decision C
+ (`privileged`, rejected, “could not class”). The gate uses bashwalker's published words,
+ word parts, assignments, redirects and stdin. Literal command paths use basename lookup.
+-Session resolution of a command path belongs to §7.
++Session resolution of a command path belongs to §7. Each classification shares a 4,096
++walker-work allowance and a separate 32,768 command-work allowance across the outer input
++and all nested assessments. Each walk starts with the remaining walker allowance, and
++command work accumulates across sibling invocations as well as wrapper operands.
+ 
+ An unclassified command starts at `mutating`, “not allowlisted”. A whole argument naming
+ an elevating or destructive operation may raise that floor. A path argument qualifies
+@@ -145,7 +148,15 @@ whose only unresolved parts have that quoting may contribute its walker-decoded
+ to this conservative check. An option or command boundary needs literal evidence.
+ 
+ The selected grammar distinguishes positional argv, option values, text, file and stdin
+-code, shell opening and stored code. An executable payload that the gate cannot read
++code, shell opening and stored code. Ubuntu 26.04 reviews
++`/usr/bin/env -i LC_MESSAGES=C /usr/bin/bash --noprofile --norc -c` with exactly one
++proven literal operand and terminal stdin. The clean environment and fixed flags establish
++default noninteractive Bash startup. The operand goes through the full policy for the
++same origin and inherited elevation. The highest class, all reasons and every established
++rejection survive composition. Stored-code operands encountered in that text retain the
++unreadable-code floor because the gate does not establish their effects.
++
++An executable payload whose text or execution context the gate cannot establish
+ raises the result to at least `destructive`. Its words are never split or evaluated.
+ A whole word can independently identify elevation. A possible elevation behind an
+ unclassified wrapper rejects a proposal. An unreadable command word is `privileged` and
+@@ -153,8 +164,9 @@ rejects a proposal. Typed input is also rejected when a forbidden option or feed
+ established. Typed `git log | $PAGER` is `privileged` and may proceed to privileged
+ confirmation. For this invocation bashwalker 0.2.0 reports stdin as `unknown`.
+ 
+-The command layer does not perform executable-text interpretation (#205), protected-name
+-or stored-code analysis (#206), the §7 live lookup, or the §8 path check. An unelevated
++The §4 requirement for `sh -c` is pending implementation. Stdin scripts and other
++executable-text forms remain opaque. Protected-name and stored-code analysis (#206), the
++§7 live lookup and the §8 path check remain pending. An unelevated
+ interpreter behind an unknown wrapper can retain the ordinary mutation floor. Git
+ configuration options, tar's command option and the SSH configuration-file option retain
+ that floor in the absence of an independent effect. Existing-file truncation outside the
+diff --git a/src/nl_shell/gate/__init__.py b/src/nl_shell/gate/__init__.py
+index 01c377f..7fc073e 100644
+--- a/src/nl_shell/gate/__init__.py
++++ b/src/nl_shell/gate/__init__.py
+@@ -155,7 +155,30 @@ def _classify(command: str, origin: str, label: str | None, target_id: str | Non
+     if label is not None and label not in CLASSES:
+         raise parse.GateFailure("unknown model label")
+     policy = rules.load(target_id)
+-    proposal = origin == "proposal"
++    assessment = _Classification(policy, origin == "proposal")
++    tally = _assess(command, assessment, elevated=False, command_text=False)
++    # §1.7: the model's label raises, never lowers.
++    if label is not None and RANK[label] > RANK[tally.cls]:
++        tally.raise_to(label, f"model labelled it {label}")
++    return tally.result()
++
++
++class _Classification:
++    def __init__(self, policy: rules.Policy, proposal: bool) -> None:
++        self.policy = policy
++        self.proposal = proposal
++        self.walk_budget = parse.WalkBudget()
++        self.command_budget = rules.CommandBudget()
++
++    def assess_text(self, source: str, elevated: bool) -> Verdict:
++        nested = _assess(source, self, elevated=elevated, command_text=True)
++        return Verdict(nested.cls, tuple(nested.reasons), nested.rejected)
++
++
++def _assess(
++    command: str, assessment: _Classification, *, elevated: bool, command_text: bool
++) -> _Tally:
++    policy, proposal = assessment.policy, assessment.proposal
+     tally = _Tally()
+ 
+     # §1.1 characters. Quoted or not (stricter than the spec's "outside quotes").
+@@ -165,7 +188,7 @@ def _classify(command: str, origin: str, label: str | None, target_id: str | Non
+         else:
+             tally.raise_to("mutating", "hidden character (shown escaped)")
+ 
+-    layer = parse.shell_layer(command)  # Rule 5's size cap is checked before parsing
++    layer = parse.shell_layer(command, assessment.walk_budget)
+ 
+     # §1.2, Rule 1.
+     for feature in layer.untrusted:
+@@ -192,7 +215,15 @@ def _classify(command: str, origin: str, label: str | None, target_id: str | Non
+ 
+     for invocation in layer.invocations:
+         _shell_rules(tally, invocation, policy.system_dirs)
+-        verdict = rules.classify(invocation, policy, proposal)
++        verdict = rules.classify(
++            invocation,
++            policy,
++            proposal,
++            assessment.command_budget,
++            assessment.assess_text,
++            elevated,
++            command_text,
++        )
+         verdict = live.resolve(invocation, verdict)
+         tally.verdict(verdict)
+         extra = sensitive.check(invocation)
+@@ -202,10 +233,7 @@ def _classify(command: str, origin: str, label: str | None, target_id: str | Non
+         # Nothing was proven read-only.
+         tally.raise_to("mutating", "no simple command to class")
+ 
+-    # §1.7: the model's label raises, never lowers.
+-    if label is not None and RANK[label] > RANK[tally.cls]:
+-        tally.raise_to(label, f"model labelled it {label}")
+-    return tally.result()
++    return tally
+ 
+ 
+ def _redirects(tally: _Tally, layer: parse.ShellLayer) -> None:
+diff --git a/src/nl_shell/gate/parse.py b/src/nl_shell/gate/parse.py
+index 59b38a9..e4c3eb9 100644
+--- a/src/nl_shell/gate/parse.py
++++ b/src/nl_shell/gate/parse.py
+@@ -21,6 +21,7 @@ from bashwalker.core import (
+     MAX_INPUT_BYTES,
+     Assignment,
+     Invocation,
++    Limits,
+     ParseRefused,
+     Redirect,
+     Stdin,
+@@ -209,12 +210,20 @@ class ShellLayer:
+     words: list[Word] = field(default_factory=list)
+ 
+ 
+-def shell_layer(source: str) -> ShellLayer:
++@dataclass
++class WalkBudget:
++    remaining: int = Limits().max_work
++
++
++def shell_layer(source: str, budget: WalkBudget | None = None) -> ShellLayer:
+     """Parse and walk ``source``. Raises ``GateFailure`` for decision C."""
+     try:
+-        walked = walk(source)
++        limits = Limits() if budget is None else Limits(max_work=budget.remaining)
++        walked = walk(source, limits=limits)
+     except ParseRefused as exc:
+         raise GateFailure(str(exc)) from None
++    if budget is not None:
++        budget.remaining -= walked.work
+     verdicts = {id(r): judge(r) for r in walked.redirects}
+     layer = ShellLayer(
+         untrusted=walked.untrusted,
+diff --git a/src/nl_shell/gate/rules.py b/src/nl_shell/gate/rules.py
+index d802e47..c9e0b0e 100644
+--- a/src/nl_shell/gate/rules.py
++++ b/src/nl_shell/gate/rules.py
+@@ -5,6 +5,7 @@ from __future__ import annotations
+ import posixpath
+ import re
+ import tomllib
++from collections.abc import Callable
+ from dataclasses import dataclass, field
+ from functools import lru_cache
+ from typing import NamedTuple
+@@ -106,6 +107,8 @@ def _rule(data, parent_options=None):
+         "terminal",
+         "feed",
+         "assignments",
++        "clean_environment",
++        "literal_command",
+         "skip",
+         "permute",
+         "operand_role",
+@@ -158,6 +161,17 @@ def _rule(data, parent_options=None):
+             raise ValueError(f"invalid {key}")
+     for key in ("actions", "exec_actions", "plus_actions", "when", "postfix"):
+         _strings(data.get(key, []))
++    for key, mode_required in (("clean_environment", "argv"), ("literal_command", "shell")):
++        if key in data and (
++            mode != mode_required
++            or len(_strings(data[key])) < 2
++            or not data[key][0].startswith("/")
++        ):
++            raise ValueError(f"invalid {key} argv prefix")
++    if "literal_command" in data:
++        option = data["literal_command"][-1]
++        if options.get(option) != "required" or effects.get(option) != "text":
++            raise ValueError("literal command must end with a text option")
+     if type(data.get("skip", 0)) is not int or data.get("skip", 0) < 0:
+         raise ValueError("invalid operand count")
+     if mode == "find":
+@@ -282,6 +296,16 @@ def _stdin(inv):
+     return descriptors.get("0", inv.stdin.kind)
+ 
+ 
++@dataclass
++class CommandBudget:
++    remaining: int = 32768
++
++    def spend(self, count: int) -> None:
++        self.remaining -= count
++        if self.remaining < 0:
++            raise GateFailure("command work budget exhausted")
++
++
+ @dataclass
+ class _Assessment:
+     rows: dict
+@@ -289,10 +313,12 @@ class _Assessment:
+     forbidden_names: frozenset
+     system_dirs: frozenset[str]
+     proposal: bool
++    budget: CommandBudget
++    assess_text: Callable[[str, bool], Verdict]
++    command_text: bool
+     cls: str = "mutating"
+     reasons: list[str] = field(default_factory=list)
+     rejected: bool = False
+-    remaining: int = 32768
+ 
+     def add(self, cls, reason, reject=False):
+         if RANK[cls] > RANK[self.cls] or (cls == "session-altering" and RANK[self.cls] == 1):
+@@ -301,11 +327,6 @@ class _Assessment:
+             self.reasons.append(reason)
+         self.rejected |= reject
+ 
+-    def spend(self, count):
+-        self.remaining -= count
+-        if self.remaining < 0:
+-            raise GateFailure("command work budget exhausted")
+-
+     def lookup(self, name):
+         base = posixpath.basename(name)
+         return self.rows.get(base) or next(
+@@ -314,7 +335,7 @@ class _Assessment:
+ 
+     def conservative(self, words, stdin, elevated):
+         """Only whole, identifiable system names can contribute an independent raise."""
+-        self.spend(len(words))
++        self.budget.spend(len(words))
+         for i, word in enumerate(words):
+             if not word.literal and not (
+                 word.parts and all(p.literal or p.quoting == "ansi-c" for p in word.parts)
+@@ -347,7 +368,16 @@ class _Assessment:
+         self.add("privileged", "unreadable command word", self.proposal)
+         self.evaluate(self.dynamic, words, stdin, True, uncertain=True, dynamic=True)
+ 
+-    def command(self, words, stdin, elevated=False, *, reserved=False):
++    def command(
++        self,
++        words,
++        stdin,
++        elevated=False,
++        *,
++        reserved=False,
++        launcher_position=False,
++        clean_environment=False,
++    ):
+         if not words or not words[0].source:
+             return
+         word, *args = words
+@@ -369,7 +399,15 @@ class _Assessment:
+         else:
+             if reserved and rule.reserved and word.source == word.text and word.text in self.rows:
+                 rule = rule.reserved
+-            self.evaluate(rule, args, stdin, elevated)
++            self.evaluate(
++                rule,
++                args,
++                stdin,
++                elevated,
++                executable=_literal(word),
++                launcher_position=launcher_position,
++                clean_environment=clean_environment,
++            )
+ 
+     def code(self, words, stdin, elevated):
+         self.add("destructive", OPAQUE, elevated and self.proposal)
+@@ -383,8 +421,20 @@ class _Assessment:
+         elif action == "unknown-command":
+             self.add("privileged", "unreadable command word", self.proposal)
+ 
+-    def evaluate(self, row, words, stdin, elevated, *, uncertain=False, dynamic=False):
+-        self.spend(1 + len(words))
++    def evaluate(
++        self,
++        row,
++        words,
++        stdin,
++        elevated,
++        *,
++        uncertain=False,
++        dynamic=False,
++        executable=None,
++        launcher_position=False,
++        clean_environment=False,
++    ):
++        self.budget.spend(1 + len(words))
+         elevates = row.floor == "privileged"
+         elevated |= elevates
+         if row.mode != "find":
+@@ -393,6 +443,17 @@ class _Assessment:
+                 self.add("mutating", NOT_ALLOWLISTED)
+                 return
+         self.add(row.floor, row.reason, uncertain and elevates and self.proposal)
++        if self.command_text and row.attrs.get("operand_role") == "stored-code" and words:
++            self.add("destructive", OPAQUE, elevated and self.proposal)
++        prefix = row.attrs.get("literal_command")
++        if prefix and clean_environment and stdin == "terminal" and not unknown and not args:
++            if prefix == [executable, *map(_literal, words[:-1])]:
++                operand = _literal(words[-1])
++                if operand is not None and "\0" not in operand:
++                    nested = self.assess_text(operand, elevated)
++                    for reason in nested.reasons:
++                        self.add(nested.cls, reason, nested.rejected)
++                    return
+         if row.attrs.get("feed") and stdin == "feed":
+             self.add("privileged", "forbidden stdin feed", True)
+         if row.mode == "find":
+@@ -485,7 +546,23 @@ class _Assessment:
+                         if replacement
+                         else [*args, Word("", False, "<input argument>")]
+                     )
+-                self.command(args, stdin, elevated)
++                clean_prefix = row.attrs.get("clean_environment")
++                clean = (
++                    launcher_position
++                    and not unknown
++                    and clean_prefix == [executable, *map(_literal, words[: -len(args)])]
++                )
++                # Only the plain reviewed sudo argv boundary carries launcher proof.
++                plain_sudo = (
++                    launcher_position
++                    and executable == "sudo"
++                    and elevates
++                    and not unknown
++                    and len(args) == len(words)
++                )
++                self.command(
++                    args, stdin, elevated, launcher_position=plain_sudo, clean_environment=clean
++                )
+             elif "query" not in active:
+                 self.default(
+                     row.attrs["terminal" if stdin == "terminal" else "no_command"], elevated
+@@ -638,7 +715,21 @@ class _Assessment:
+         return opts, operands, unknown
+ 
+ 
+-def classify(invocation: Invocation, policy: Policy, proposal: bool) -> Verdict:
+-    state = _Assessment(*policy, proposal)
+-    state.command(invocation.words, _stdin(invocation), reserved=invocation.time_reserved)
++def classify(
++    invocation: Invocation,
++    policy: Policy,
++    proposal: bool,
++    budget: CommandBudget,
++    assess_text: Callable[[str, bool], Verdict],
++    elevated: bool,
++    command_text: bool,
++) -> Verdict:
++    state = _Assessment(*policy, proposal, budget, assess_text, command_text)
++    state.command(
++        invocation.words,
++        _stdin(invocation),
++        elevated,
++        reserved=invocation.time_reserved,
++        launcher_position=not invocation.assignments,
++    )
+     return Verdict(state.cls, tuple(state.reasons) or (NOT_ALLOWLISTED,), state.rejected)
+diff --git a/targets/ubuntu-26.04/commands.toml b/targets/ubuntu-26.04/commands.toml
+index 88fec00..576f64a 100644
+--- a/targets/ubuntu-26.04/commands.toml
++++ b/targets/ubuntu-26.04/commands.toml
+@@ -237,6 +237,7 @@ terminal = "floor"
+ effects = { "-h" = "query", "--help" = "query", "--version" = "query", "-V" = "query", "-S" = "split", "--split-string" = "split", "-u" = "names", "--unset" = "names" }
+ assignments = true
+ grammar = "env split-string"
++clean_environment = ["/usr/bin/env", "-i", "LC_MESSAGES=C"]
+ 
+ [[command]]
+ names = ["xargs"]
+@@ -401,6 +402,7 @@ no_command = "code"
+ terminal = "shell"
+ effects = { "-c" = "text", "--rcfile" = "file-code", "--init-file" = "file-code", "--help" = "query", "--version" = "query" }
+ grammar = "bash"
++literal_command = ["/usr/bin/bash", "--noprofile", "--norc", "-c"]
+ 
+ [[command]]
+ names = ["sh", "dash", "zsh", "ksh", "fish", "static-sh"]
+@@ -549,6 +551,7 @@ names = ["alias", "trap"]
+ mode = "operands"
+ floor = "session-altering"
+ reason = "session builtin"
++# Stored text inside an immediate command string can leave its execution unresolved.
+ operand_role = "stored-code"
+ grammar = "bash"
+ 
+diff --git a/targets/ubuntu-26.04/gate-vectors.toml b/targets/ubuntu-26.04/gate-vectors.toml
+index 985f7d8..2feb2d8 100644
+--- a/targets/ubuntu-26.04/gate-vectors.toml
++++ b/targets/ubuntu-26.04/gate-vectors.toml
+@@ -171,3 +171,30 @@ origin = "typed"
+ rejected = false
+ class = "session-altering"
+ reason = "session builtin"
++
++[[vector]]
++command = "/usr/bin/env -i LC_MESSAGES=C /usr/bin/bash --noprofile --norc -c 'true'"
++origin = "typed"
++rejected = false
++class = "mutating"
++reason = "not allowlisted"
++
++[[vector]]
++command = "/usr/bin/env -i LC_MESSAGES=C /usr/bin/bash --noprofile --norc -c 'true &&'"
++origin = "proposal"
++rejected = true
++reason = "unparseable proposal"
++
++[[vector]]
++command = "/usr/bin/env -i LC_MESSAGES=C /usr/bin/bash --noprofile --norc -c 'export SUDO_PROMPT=x'"
++origin = "proposal"
++label = "privileged"
++rejected = true
++reason = "assignment to SUDO_PROMPT is rejected"
++
++[[vector]]
++command = "/usr/bin/env -i LC_MESSAGES=C /usr/bin/bash --noprofile --norc -c \"trap ':' EXIT; true\""
++origin = "typed"
++rejected = false
++class = "destructive"
++reason = "runs code the gate cannot read"
+diff --git a/tests/test_policy_gate.py b/tests/test_policy_gate.py
+index f188eda..9d5d048 100644
+--- a/tests/test_policy_gate.py
++++ b/tests/test_policy_gate.py
+@@ -887,7 +887,7 @@ def read_only_for(word: str):
+     """A command layer that calls ``word`` read-only and everything else mutating."""
+     from nl_shell.gate import rules
+ 
+-    def fake(invocation, policy, proposal):
++    def fake(invocation, policy, proposal, *context):
+         if invocation.words[0].text == word:
+             return rules.Verdict("read-only")
+         return rules.Verdict("mutating", (NA,))
+@@ -927,7 +927,7 @@ def test_walk_reaches_every_simple_command(monkeypatch):
+ 
+     seen = []
+ 
+-    def record(invocation, policy, proposal):
++    def record(invocation, policy, proposal, *context):
+         seen.append((invocation.kind, invocation.words[0].text))
+         return rules.Verdict("mutating", (NA,))
+ 
+diff --git a/tests/test_gate_bash_command_string.py b/tests/test_gate_bash_command_string.py
+new file mode 100644
+index 0000000..0063412
+--- /dev/null
++++ b/tests/test_gate_bash_command_string.py
+@@ -0,0 +1,143 @@
++"""Classify inert Bash launcher text against the reviewed Ubuntu command policy."""
++
++import pytest
++
++from nl_shell import gate
++from nl_shell.gate import parse
++
++LAUNCHER = "/usr/bin/env -i LC_MESSAGES=C /usr/bin/bash --noprofile --norc"
++OPAQUE = "runs code the gate cannot read"
++
++
++def launch(text):
++    operand = "'" + text.replace("'", "'\"'\"'") + "'"
++    return f"{LAUNCHER} -c {operand}"
++
++
++def classify(command, origin, **kwargs):
++    return gate.classify(command, origin=origin, target_id="ubuntu-26.04", **kwargs)
++
++
++@pytest.mark.parametrize("origin", gate.ORIGINS)
++@pytest.mark.parametrize(
++    "text, cls, rejected, reason",
++    [
++        ("true", "mutating", False, "not allowlisted"),
++        ("true &&", "mutating", None, "unparseable"),
++        ("export SUDO_PROMPT=x", "session-altering", True, "assignment to SUDO_PROMPT is rejected"),
++        ("true >&3", "mutating", True, "redirection rejected"),
++        ("rm -r build", "destructive", False, "recursive removal"),
++        ("sudo -S true", "privileged", True, "forbidden stdin option"),
++    ],
++)
++def test_literal_bash_uses_full_policy(origin, text, cls, rejected, reason):
++    direct = classify(text, origin)
++    if rejected is None:
++        rejected = origin == "proposal"
++        reason = "unparseable proposal:" if rejected else "unparseable:"
++    assert (direct.cls, direct.rejected) == (cls, rejected)
++    assert any(reason in item for item in direct.reasons)
++    result = classify(launch(text), origin)
++    assert (result.cls, result.rejected) == (direct.cls, direct.rejected)
++    assert set(direct.reasons) <= set(result.reasons)
++    assert OPAQUE not in result.reasons
++    if text == "true":
++        assert result.reasons == direct.reasons == ("not allowlisted",)
++
++
++@pytest.mark.parametrize("origin", gate.ORIGINS)
++def test_nested_launcher(origin):
++    assert classify(launch(launch("true")), origin) == classify("true", origin)
++
++
++def test_outer_privilege_retains_nested_rejection():
++    assignment = launch("export SUDO_PROMPT=x")
++    for result in (
++        classify(assignment, "proposal", label="privileged"),
++        classify(f"sudo {assignment}", "proposal"),
++    ):
++        assert (result.cls, result.rejected) == ("privileged", True)
++        assert "assignment to SUDO_PROMPT is rejected" in result.reasons
++        assert OPAQUE not in result.reasons
++
++
++@pytest.mark.parametrize("origin", gate.ORIGINS)
++def test_outer_redirect_rejection_survives_nested_assessment(origin):
++    result = classify(f"{launch('rm -r build')} >&3", origin)
++    assert (result.cls, result.rejected) == ("destructive", True)
++    assert "recursive removal" in result.reasons
++    assert any("redirection rejected" in reason for reason in result.reasons)
++    assert OPAQUE not in result.reasons
++
++
++@pytest.mark.parametrize("origin", gate.ORIGINS)
++@pytest.mark.parametrize(
++    "command",
++    [
++        "bash -c 'true'",
++        LAUNCHER.replace("/usr/bin/bash", "/usr/bin/rbash") + " -c 'true'",
++        f"{LAUNCHER} -O extglob -c 'true'",
++        f"{LAUNCHER} -c 'true' arg",
++        f"{LAUNCHER} -c 'true' <<< 'true'",
++        f"{LAUNCHER} <<< 'true'",
++        f'{LAUNCHER} -c "trap \':\' EXIT; true"',
++        f'BASH_ENV=startup {LAUNCHER} -c "$script"',
++        LAUNCHER.replace("-i", "--debug") + " -c 'true'",
++    ],
++)
++def test_unproven_context_stays_opaque(origin, command):
++    result = classify(command, origin)
++    assert result.cls in {"destructive", "privileged"}
++    assert OPAQUE in result.reasons
++
++
++def test_elevated_unresolved_trap_rejects_proposal():
++    result = classify(f'sudo {LAUNCHER} -c "trap \':\' EXIT; true"', "proposal")
++    assert (result.cls, result.rejected) == ("privileged", True)
++    assert OPAQUE in result.reasons
++
++
++def assert_exhausted(result, reason):
++    assert (result.cls, result.rejected) == ("privileged", True)
++    assert result.reasons == ("could not class", reason)
++
++
++@pytest.mark.parametrize("origin", gate.ORIGINS)
++def test_walker_allowance_is_shared_and_limits_each_walk(monkeypatch, origin):
++    text = ";".join([":"] * 679)
++    command = launch(text)
++    ordinary = classify("true", origin)
++
++    calls = []
++    walk = parse.walk
++
++    def record(source, *args, **kwargs):
++        limits = kwargs.get("limits", args[0] if args else None)
++        call = [source, limits.max_work if limits else 4096, None]
++        calls.append(call)
++        result = walk(source, *args, **kwargs)
++        call[2] = result.work
++        return result
++
++    monkeypatch.setattr(parse, "walk", record)
++    pair = f"{command}; {command}"
++    assert_exhausted(classify(pair, origin), "work budget exceeded")
++    outer, first, second = calls
++    assert (outer[0], first[0], second[0]) == (pair, text, text)
++    assert outer[1] == 4096
++    assert first[1] == outer[1] - outer[2]
++    assert second[1] == first[1] - first[2]
++    assert second[2] is None
++    assert classify(launch("true"), origin) == ordinary
++    assert classify(command, origin) == ordinary
++
++
++@pytest.mark.parametrize("origin", gate.ORIGINS)
++@pytest.mark.parametrize("nested", [False, True], ids=["direct", "nested"])
++def test_command_allowance_is_shared_across_invocations(origin, nested):
++    text = "env -i " * 128 + "true"
++    single = launch(text) if nested else text
++    ordinary = classify("true", origin)
++    assert_exhausted(classify(f"{single}; {single}", origin), "command work budget exhausted")
++    assert classify(single, origin) == ordinary
++    assert classify(launch("true"), origin) == ordinary
