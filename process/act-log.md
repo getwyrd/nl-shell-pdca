@@ -138,3 +138,69 @@ No delta warranted. Each recurring class maps to an open upstream issue (#973, #
 - After #973 lands and the instance is re-rendered, the "external dependency: loopback" class should drop to 0 for Codex-built bundles.
 - After #719 lands, docs-only slices (like issue_20 and issue_94) shouldn't get split advice on round count alone.
 - At the next review, check that #271–#273 and bashwalker#57/#58 are scheduled or closed. The issue_191 word gaps shouldn't recur in #191's next slice.
+
+# Act review — 2026-12-11 — cycles considered: issue_182, issue_278, issue_280, issue_204, issue_205
+
+## What the cycles' records exposed
+- **C4 doesn't count the triage-bot tests as tests** (issue_182 and issue_278, 2 of 2 triage cycles). Both patches shipped `.github/triage/test_triage_priority.py`, but `engine/scripts/run-verify.sh:136-141` only counts `tests/test_*.py` and treats `.github/*` as non-behavioral. So C4 said "patch ships no test", and both times the maintainer reproduced red→green by hand (§6).
+- **Open-ended security slices don't converge.** issue_204 ran about 25 iterations, compared with issue_196's 8. Each adversary round found a new bypass spelling (the `/usr/bin/X11` alias, `kill -9 " -1"`), and a human finally signed off with accepted gaps (§6, §10). This meets the trigger the 2026-10-26 entry set for #204–#206.
+- **Still recurring, already owned upstream (none landed):**
+  - loopback sockets in every Codex-built bundle (204, 205, 280) → pdca-harness#973
+  - size backstop on 6 KB / 2 rounds (issue_280) → #719, #556
+  - T5 prior art → #575
+  - a brief contradicting the tracker or a sibling spec (204, 205; the plan advisory caught both before Do) → #759
+  - the split confirmation on issue_205 is the intended human confirmation
+- **nl-shell-pdca#23 (T2 path list) has landed and works.** On issue_280, T2 correctly reported the parser swap (`pyproject.toml`) as unverifiable.
+- **Seen once, so no delta yet:** the ADR-required 0.1.5→0.2.0 verdict diff existed only in `build-notes.md`, which the reviewer never sees, so the reviewer couldn't check it (issue_280 §6).
+
+## Process deltas
+Filed with the human's agreement, not applied in this session:
+- Gates: C4 counts `.github/triage/test_*.py` as tests and `.github/triage/*` as production. It also keeps those tests in place on the red leg, and adds a case in `engine/tests/test_run_verify.py`   (`engine/scripts/run-verify.sh:136-141`, `:186`) → https://github.com/getwyrd/nl-shell-pdca/issues/67
+- Agent role prompts: a slice whose correctness means "agrees with bash" or "rejects every spelling" names a bounded adversarial corpus or a differential oracle in its criterion. Findings outside that corpus become follow-up issues, not another Do round   (`agents/planner.md`, `agents/plan-reviewer.md`) → https://github.com/eduralph/pdca-harness/issues/1155. Cross-linked on #719 → https://github.com/eduralph/pdca-harness/issues/719#issuecomment-7661065100
+
+## Follow-ups routed (not process deltas — work handed to an owner)
+- Another bug (nl-shell, security): the `/usr/bin/X11` and `/bin/X11` directory aliases bypass the elevation rules behind unknown wrappers (issue_204 §6/§10) → https://github.com/getwyrd/nl-shell/issues/286
+- Another bug (nl-shell): `kill -9 " -1"` is classed mutating, not destructive (issue_204 §6/§10) → https://github.com/getwyrd/nl-shell/issues/287
+- Another bug (nl-shell): `test_reference_live_usage` fails instead of skipping under no_new_privs / no-audit sandboxes (issue_204 and issue_205 §6) → https://github.com/getwyrd/nl-shell/issues/288
+- Added to an existing nl-shell issue: `trap` and `BASH_ENV` code runs immediately in a child `bash -c`, so #206 should own that case too (issue_205 §10) → https://github.com/getwyrd/nl-shell/issues/206#issuecomment-7661068645
+- Checked and already tracked: issue_182's uncovered modules (nl-shell#275) and untested guards (#276), and issue_278's `security` flag wording and tie-break (#279).
+- Other open Act item: evidence a criterion requires must land in a reviewer-visible artifact (patch, test or PR description), never only in `build-notes.md` (issue_280). Owner: Act. Next step: if it recurs at the next review, file a planner delta upstream.
+- Carried over, still open: on #198, "child-1, child-2" should point to #204 (since 2026-10-26). Owner: human.
+- Process-delta ledger (`process/act-ledger.json`): every signal stays `open`. The new `ipv4-loopback-listener` signal maps to pdca-harness#973.
+
+## How effectiveness will be judged
+- After nl-shell-pdca#67 lands, the next triage-bot bundle should get a C4 PASS/FAIL, not "patch ships no test", with no manual reproduction at sign-off.
+- After pdca-harness#1155 lands and is re-rendered, #205/#206-style gate slices should name a corpus in their criterion and converge in far fewer rounds. Out-of-corpus findings should show up as filed follow-ups.
+- Still open from earlier reviews: #973 (loopback → 0) and #719 (no split advice on round count alone).
+
+# Act review — 2026-12-13 — cycles considered: issue_284, issue_285, issue_289, issue_291, issue_292
+
+Reviewed the five December 13 freezes against the 43-cycle Act index and the earlier reviews above.
+
+## What the cycles' records exposed
+
+- All five bundles carry socket restrictions in §6. The final T3 gate records passes for #289, #291 and #292 in §4. In #291 and #292, the advisory reviewers explicitly cite the separate gate log in §5. The two split parents record T3 as N/A for the close disposition. The remaining runner limitation is already tracked in [pdca-harness#973](https://github.com/eduralph/pdca-harness/issues/973).
+- The size backstop advised splitting after 2 rounds on #289 and #291 and 5 on #292. #289 was a 6 KB dependency update with a test-oracle repair. The batch also shows why bounded acceptance cases matter. The earlier parent briefs used open-ended criteria, while #291 and #292 record specific public-classifier cases and red-to-green results in §§1 and 3. Sizing and bounded criteria already have upstream owners. [pdca-harness#719](https://github.com/eduralph/pdca-harness/issues/719), [#556](https://github.com/eduralph/pdca-harness/issues/556), [#1155](https://github.com/eduralph/pdca-harness/issues/1155)
+- Plan advisories for #284, #285, #291 and #292 report missing tracker material in §6. That blocked checking the prerequisites and the rationale for putting shared work limits in #291. Tracker inputs for split children and independently verifiable prior-art evidence have existing upstream reports. [pdca-harness#761](https://github.com/eduralph/pdca-harness/issues/761), [#575](https://github.com/eduralph/pdca-harness/issues/575)
+- #291 and #292 both declare the data surface alongside implementation and normative documentation changes (`results/issue_291/brief.md:13`, `results/issue_292/brief.md:14`). Both summaries include code, conformance and security review in §5. These sibling bundles establish a declaration mismatch. They supply no evidence that a required review was missed.
+
+## Process deltas
+
+No delta warranted. The recurring runner, sizing, criteria and evidence gaps already have open upstream owners. Carry the surface declaration forward to check against actual review routing in an unrelated mixed-surface bundle.
+
+## Follow-ups routed
+
+- Another bug (nl-shell). The confirmation can imply the interactive shell will change when the state change is confined to a child Bash process (#291 §§6 and 10). Filed [nl-shell#303](https://github.com/getwyrd/nl-shell/issues/303).
+- Another bug (nl-shell test coverage). Add defensive regression coverage for launcher context and stdin policy loading (#291 and #292 §10). Filed [nl-shell#304](https://github.com/getwyrd/nl-shell/issues/304).
+- Design issue for the maintainer to schedule. Decide whether to separate the top-level work limits from recursive assessment limits. The decision changes the supported length and complexity of direct commands and the limits inherited by the stdin classifier (#291 §10).
+- Existing nl-shell owners. Live command lookup and protected variables belong with [nl-shell#192](https://github.com/getwyrd/nl-shell/issues/192) and [#206](https://github.com/getwyrd/nl-shell/issues/206). The launcher rollout decision belongs with the maintainer, informed by the environment and working-directory issues [#295](https://github.com/getwyrd/nl-shell/issues/295) and [#296](https://github.com/getwyrd/nl-shell/issues/296).
+- Tracker lineage verified. GitHub lists #291 as a child of [nl-shell#284](https://github.com/getwyrd/nl-shell/issues/284). [nl-shell#301](https://github.com/getwyrd/nl-shell/issues/301) is available and belongs to [#285](https://github.com/getwyrd/nl-shell/issues/285). Use #284 and #291 for the command-string lineage.
+- Open Act item. Review advisory carry-forward on the next gate slice. The final #291 summary cites public-classifier parity tests, the pinned walker API exercised in T3, and the C4 red leg in §5. The #291 Plan questions remain visible in §6. The maintainer can use the current brief and linked controls to resolve any remaining coverage question through [nl-shell#304](https://github.com/getwyrd/nl-shell/issues/304). Act owns checking whether later summaries make the status of earlier findings clear.
+- Open Act item. Verify that a mixed code, policy and spec brief reaches its required reviewers, using the next unrelated mixed-surface bundle. Act owns the comparison.
+- Carry-over. The #280 evidence issue did not recur in the same form. In #289, independent Rule 2 red-to-green evidence sits in the frozen §5 even though the automated C4 red leg covers the pin. The maintainer still owns updating the dependency wording in [nl-shell#198](https://github.com/getwyrd/nl-shell/issues/198), carried forward from the December 11 review.
+
+## How effectiveness will be judged
+
+- On the next split family, check that each advisory receives the relevant tracker record and each acceptance criterion names concrete public-interface cases.
+- After the runner and sizing fixes land, check whether advisory socket-limit reports drop and small slices stop receiving split advice based on round count alone.
+- At the next review, check the status of #303 and #304 and whether an unrelated mixed-surface bundle confirms a reviewer-routing gap.
