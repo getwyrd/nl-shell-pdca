@@ -47,6 +47,10 @@
 - **Override convention:** the brief's `Repo + branch target` field; disputes in the PR review thread.
 - **Cross-version cherry-pick rules:** none — one shipping line.
 - **Master-vs-maintenance rule:** not applicable; nl-shell `README.md` §Releases is the normative statement.
+- **Release-candidate rule:** none — nl-shell cuts no candidate branches; releases are
+  annotated `vX.Y.0` tags on `main` (nl-shell `README.md` §Releases).
+- **Live lines:** `main` only. A new release or maintenance branch would change this,
+  recorded through Act with that release step.
 
 ## 3. Reproduction fixtures and runners
 - **Canonical fixture path:** nl-shell `tests/` (pytest). Tests import from `src/`

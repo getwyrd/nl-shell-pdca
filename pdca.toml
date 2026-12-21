@@ -34,7 +34,14 @@ templates_dir = "templates"
 # container, a port, a scratch dir) MUST name that resource by `$PDCA_LANE` so two
 # lanes can't collide — e.g. `--name app-l$PDCA_LANE`, a `repo-lane$PDCA_LANE`
 # checkout. Bundles in the same lane reuse that lane's resources serially, so you need
-# only N copies, not one per bundle.
+# only N copies, not one per bundle. Leave at 1 unless per-lane disk / sign-off
+# ergonomics actually bite (then prefer this over N separate workspaces).
+#
+# Keep 1 while the Do builder runs unconfined (its Do says "ran unconfined": the generic
+# family, `sandbox = false`). Such a Do is refused when anything else writes the bundle
+# root while it runs, another lane's Do or Check included, so a wave of them can be
+# refused on every pass until `max_passes` (#1038, docs 04). `PDCA_LANES` or `--lanes`
+# above 1 does the same.
 [driver]
 lanes = 3
 # Sign-off pass budget for one `nl-shell-pdca flow` run: how many build-all → sign-off
@@ -79,23 +86,53 @@ overflow = 1
 #     aborts. Serial runs never preflight. It only VERIFIES — provisioning stays yours
 #     (e.g. `make worktrees LANES={lanes}`).
 # lane_preflight = "test -e ../repo-lane{lanes}/.git || { echo 'run: make worktrees LANES={lanes}'; exit 1; }"
-# Wave-based batch sequencing. When `nl-shell-pdca flow` is given several ids it runs them
-# as an ordered sequence of dependency waves (from each brief's `Depends on` /
-# `Conflicts with`): a wave's bundles build in parallel, then its accepted work reaches the
-# NEXT wave's base one of two ways.
+# Wave-based batch sequencing (#wave-model). When `nl-shell-pdca flow` is given several ids it runs
+# them as an ordered sequence of dependency waves (computed from each brief's `Depends on`
+# / `Conflicts with`): a wave's bundles build in parallel, then its accepted work reaches
+# the NEXT wave's base one of two ways, or (`none`) not at all.
 #   wave_mode = "stack"  (default) — merge each wave's accepted, published PR branches onto a
 #       run-scoped integration branch the next wave builds on; every PR targets the real
-#       base. PUSH-ONLY (a fork has push), keeps the STOP discipline (the harness never
-#       merges into your target; you merge the PR stack bottom-up with a merge commit, not
-#       squash or rebase). Each batch gets its own line, pdca-integration/<base>-r<key>.
-#       The first fold force-pushes it fresh off the base (if origin refuses force-pushes,
-#       delete the old branch or allow force-pushes on pdca-integration/*); later folds push
-#       without force. A bundle whose publish pushed no branch holds only its dependents.
+#       base. This is PUSH-ONLY (a fork has push), keeps the STOP discipline (the harness
+#       never merges into your target; you merge the PR stack bottom-up with a merge commit,
+#       not squash or rebase), and completes a dependent batch in one run. Each batch gets
+#       its own line, pdca-integration/<base>-r<key> (the key comes from the ids the run
+#       was asked to drive), so two runs on one base never share one. Within a run the
+#       line only grows: the first fold force-pushes it fresh off the base (if origin refuses
+#       force-pushes, delete the old pdca-integration/<base>-r<key> or allow force-pushes
+#       on pdca-integration/*), later folds push without force. A bundle whose publish pushed
+#       no branch holds only its dependents and its `Conflicts with` partners. The fork-safe
+#       default.
 #   wave_mode = "merge"  (own-repo / continuous-delivery ONLY) — `gh pr merge` each
 #       non-final wave's PRs so the next wave builds on the genuinely-merged base. Needs
-#       MERGE RIGHTS on the base remote and relaxes the STOP discipline for the batch.
-#       Fail-closed: a non-mergeable PR stops the run. Turn on "require branches to be up
-#       to date" (`strict`) in the base's branch protection for merge mode.
+#       MERGE RIGHTS on the base remote (a fork contributor lacks them upstream — keep
+#       "stack" there) and relaxes the STOP discipline for the batch. Fail-closed: a
+#       non-mergeable PR stops the run. Each PR it tries is marked (`merge_eligible` in
+#       publish.json), and a later merge-mode run merges a marked prerequisite through the
+#       same gates before wave 0; an unmarked one holds its dependent until merged by hand.
+#       A wave's PRs merge one after another, so under merge_requires = "all" a PR found
+#       BEHIND its base (an earlier PR of the wave just merged) is first brought up to date
+#       and its new head verified again before it merges — see merge_requires. Turn on
+#       "require branches to be up to date" (`strict`) in the base's branch protection for
+#       merge mode: the host then also refuses a merge if the base moves after the driver's
+#       last read, a window no client-side check can close.
+#   wave_mode = "none"   — carry nothing between waves: each accepted bundle is built on,
+#       and opens its draft PR against, its own target base, as in a single-bundle run. No
+#       integration line is created or pushed, nothing is folded, readied or merged, and a
+#       `stack-base` file an earlier stack-mode run left moves no base (it is left as it is).
+#       Waves still order the builds: of a `Conflicts with` pair the later one is built on
+#       the plain base. `Depends on`, `Depends on (merged)` and `Stacks on` all mean the
+#       same here: the dependent is built only once its prerequisite's PR has merged into
+#       the dependent's own target base and that base, as fetched, has the merge. Until
+#       then the run holds the dependent before building it (exit 3) and names the PR to
+#       merge: merge it, then re-run. A prerequisite with no PR on record for that base, or
+#       whose PR state or base cannot be read, fails the run instead (exit 1). An edge that
+#       can never land on the dependent's base (the prerequisite targets another repo or
+#       branch or declares `Onto branch`, or the dependent declares `Onto branch` while the
+#       prerequisite has work to land there) is refused before anything is built (exit 2),
+#       and publish refuses it too. A dry run (`--no-publish`, or a stub publisher) asks no
+#       host and holds nothing. A target base that is a branch another bundle's publish
+#       record names is refused at publish. `Onto branch` (with no edge) and `Merges with`
+#       behave as under "stack".
 wave_mode = "stack"
 # The `gh pr merge` strategy when wave_mode = "merge": "merge" (a merge commit — the
 # default), "squash", or "rebase". Bringing a behind PR up to date is always a merge commit.
@@ -118,20 +155,40 @@ merge_requires = "all"
 # Waiting for `gh pr update-branch` to land is charged to the same budget. On any refusal
 # the PR is returned to draft before the run stops. 0 = a single read, no wait.
 merge_wait_secs = 300
-# Optional integration re-gate. After each wave folds (stack mode), run the repo-scoped
-# gates over the folded integration tip before the next wave builds on it, so a combination
-# that is red though each fix was green alone stops the run. No effect in merge mode.
+# Checks a complete rollup must contain (merge mode, merge_requires = "all"; issue #621).
+# The confirm read above must list the same checks as the green it confirms, but it cannot
+# know about a slow job that has not registered yet: with nothing declared, green(dco) then
+# green(dco) still merges before a late `e2e` shows up. Name such checks here and a green
+# read missing one counts as pending (the wait goes on, then refuses naming it). A declared
+# check counts once it passes or is skipped/neutral (e.g. a path filter skipped it). A bare
+# string is one name. A malformed value (not a name or a list of names) refuses every PR.
+#   []   (default) — declare nothing.
+#   ["dco", "e2e"] — merge only once both have reported and passed.
+# expected_checks = ["dco", "e2e"]
+# Optional integration re-gate (#wave-model). After each wave folds (stack mode), run the
+# repo-scoped gates over the folded integration tip before the next wave builds on it, so a
+# combination that is red though each fix was green ALONE stops the run, and so does a
+# re-gate that reaches no verdict (a gating row unverifiable, #1060). Off by default
+# (needs your repo-scoped gates). It has NO effect in merge mode (it applies to the stack
+# fold only): there the check at the merge boundary is each PR's own CI, which
+# merge_requires = "all" reads on a head brought up to date with its base.
 regate_between_waves = false
 # Act cadence: `nl-shell-pdca flow` auto-runs Act only once this many cycles have frozen
 # since the last Act review (counted across flow invocations). Below it the flow skips Act
 # with a hint; `nl-shell-pdca act log` runs it on demand and `--no-act` always skips.
 # Set to 1 to run Act after every completed flow.
 act_cadence = 5
-# What `nl-shell-pdca flow` does with the harness's sibling worktrees once a run's waves
-# complete. Unbounded, stale trees and their build dirs fill the disk and turn gates red
-# for reasons unrelated to the patch.
-#   "clean"  (default) — strip lane worktrees of build state (`git clean -fdxq` +
-#            `reset --hard`) but keep the checkouts; remove integration + overflow trees.
+# Footprint sweep (issue #297). What `nl-shell-pdca flow` does with the harness's sibling
+# worktrees once a run's waves complete (the publish/freeze boundary). Left unbounded,
+# stale lane/integration/overflow trees and their build dirs (target/, node_modules, …)
+# have accumulated >200 GB and false-redded GATING gates with 'Disk quota exceeded'
+# mid-`cargo test` — an environment fault misattributed to the patch.
+#   "clean"  (default) — strip lane worktrees of build state (HEAD detached and checked
+#            out again by plumbing, then `git clean -ffdxq`; the bulk of the footprint; a
+#            file that is not HEAD's is named, #1052) but keep the checkouts warm;
+#            remove integration + overflow trees outright (each fold resets its tree to a
+#            freshly fetched ref — the base, or the run's pushed tip — so their reuse value
+#            is nil).
 #   "remove" — remove lane worktrees too (Do / `nl-shell-pdca try` recreate them on demand).
 #   "off"    — never sweep automatically; `nl-shell-pdca sweep` still reclaims on demand.
 sweep_worktrees = "clean"
@@ -379,6 +436,24 @@ agent = "builder"
 effort = "medium"
 argv = ["codex", "exec", "--sandbox", "workspace-write", "-m", "gpt-6.2-sol"]
 
+# A claude builder (this leaf, a variant or a rung of family "claude") runs in its Do output
+# directory, never this instance root, under a seed the driver writes there and hands it by
+# flag (`--setting-sources ""`, `--strict-mcp-config`, `--settings`, `--agents`): Claude
+# Code's sandbox on and fail-closed, no MCP server, writes only to the tree it edits, its
+# lane's git dir, the shared object store and its output directory; the bundle and this
+# instance root read-only to it (docs 04, "Where the claude builder runs"). It runs headless:
+# `--agents` is read from a file only under `-p`, so Do refuses one that is `interactive` or
+# has no `-p`. Do refuses its argv if it could undo that seed (an `--add-dir`, `--settings`,
+# `--setting-sources`, `--agents`, `--mcp-config`, `--dangerously-skip-permissions`, an
+# `mcp__…` tool in `--allowedTools`), and refuses to launch it on a host where the sandbox
+# cannot start — `nl-shell-pdca doctor` checks the same rows. On a host that cannot run it,
+# opt out: the builder keeps everything but the sandbox, and every Do says it ran unconfined.
+# Unconfined, a Do is refused when anything else writes the bundle root while it runs
+# (another lane, a sign-off in another shell; #1038), so run it serially: `[driver].lanes
+# = 1`, and no `PDCA_LANES` or `--lanes` above 1. It is refused before launch while a
+# symbolic link to a directory (a linked `completed/`) stands there (docs 04).
+# sandbox = false
+
 # Builder escalation ladder (2026-12-11) — the codex analog of wyrd-pdca's three tiers.
 # do_build picks the entry with the highest `min_iteration` <= the current attempt; each
 # entry inherits any field it omits from [leaves.builder] (family = codex, agent). The
@@ -517,18 +592,27 @@ argv = ["codex", "exec", "--sandbox", "workspace-write"]
 
 # FAMILY PROFILES (vendor neutrality). Every vendor-CLI-specific behavior is DATA
 # (pdca_harness.families): how to stream, how to grant an extra read dir, how a role
-# prompt is injected, whether the CLI must run from the harness root, whether it has
-# its own STOP-discipline hook. Built-ins ship for claude / codex / gemini / generic;
-# any UNKNOWN family name falls back to generic (prompt on stdin, no vendor flags),
+# prompt is injected, whether the CLI finds its config from its cwd (then a Do builder of it
+# is run from the Do output directory, never the harness root), whether it has
+# its own STOP-discipline hook. Built-ins ship for claude / codex / gemini / generic /
+# other; any UNKNOWN family name falls back to generic (prompt on stdin, no vendor flags),
 # and a non-claude BUILDER automatically gets the driver's `gh` PATH-shim guard —
 # the same builder_guard.py rules as claude's PreToolUse hook, vendor-neutrally.
+# A Check leaf the harness confines (docs 05, "The leaf sandbox") ignores these tables.
 # Override or extend per instance; adding a vendor is config, not a driver change:
 # [families.mycli]
 # grounding_flag = "--include-directories"   # "" ⇒ env-only ($PDCA_TARGET/$PDCA_WORKTREE)
 # role_injection = "inline"                  # "flag" | "inline" | "none"
 # stream_argv = []                           # flags for a live tool-use stream, if any
-# cwd_discovery = false                      # true ⇒ run from harness root (claude-style)
-# native_guard = false                       # true ⇒ skip the driver's gh PATH shim
+# cwd_discovery = false                      # true ⇒ Do runs it from its output dir, unconfined
+# native_guard = false                       # true ⇒ skip the driver's gh PATH shim, except
+#                                            # for a cwd_discovery Do builder, whose own hook
+#                                            # is not found from its output dir
+# temp_roots_off_argv = []                   # flags taking /tmp and $TMPDIR out of the CLI's
+#                                            # own sandbox; a list of strings (#1031). codex
+#                                            # ships the two sandbox_workspace_write.exclude_*
+#                                            # = true overrides; a codex Do builder's argv,
+#                                            # these included, is read for its confinement
 #
 # Any leaf may also carry, mapped through its family's profile (explicit argv wins):
 #   agent  = "reviewer"   # role prompt: canonical body is agents/<name>.md. Claude passes
@@ -615,44 +699,129 @@ argv = ["claude", "-p", "--agent", "plan-reviewer", "--permission-mode", "auto",
 # [leaves.plan_advisory_selection]
 # mode = "vendor-complement"   # anchor: the PLANNER family (the brief's author)
 
-# Sandbox exemptions for the Check leaves. The reviewer / advisory leaves run under Claude
-# Code's sandbox, which denies the DOCKER SOCKET, so a gate that brings up containers is
-# permission-denied inside the leaf even on a Docker-capable host and defers to a human.
+# Every claude Check leaf (the reviewer, each advisory; one with no `family` is claude) ALWAYS
+# runs under the policy the harness seeds into its temp cwd, whether or not this table sets
+# anything (#936): (0) to (2) below and the credential reads denied, so every one pays the cost
+# of (2). Its argv must be a shape docs 05 lists ("The leaf sandbox"), or the leaf is NOT run.
+# The keys below only add grants on top.
 #
-# `unsandboxed_commands` (claude): list those commands and ONLY THEY run outside the
-# sandbox; every other Bash line stays confined. Match the command as precisely as you can
-# — a loose pattern (`docker *`) hands the leaf far more. Name the command; don't open the
-# socket: a root-owned docker daemon is effectively root on the host.
+# Sandbox exemptions for the Check leaves (issue #276). The reviewer / advisory leaves run
+# under Claude Code's sandbox, which denies the DOCKER SOCKET. So a conformance gate that
+# brings up a live cluster (`docker compose` → etcd / TiKV / FDB) is permission-denied inside
+# the leaf EVEN ON A DOCKER-CAPABLE HOST: the runtime leg skips, its evidence can never be
+# earned at Check, and it defers to a human-run confirmer on every bundle — the process turns
+# burdensome exactly where it should be mechanical.
 #
-# The harness enforces "only they" by seeding `sandbox.enabled = true`,
-# `failIfUnavailable = true` (the leaf refuses to start rather than run unconfined — run
-# `nl-shell-pdca doctor` to check bubblewrap/socat) and `allowUnsandboxedCommands = false`,
-# and by running the leaf with `--setting-sources project` so your user settings'
-# `excludedCommands` don't merge in. Consequences:
-#   * auth in user-scope settings (`apiKeyHelper`, `env.ANTHROPIC_API_KEY`) is not read —
-#     move it into the environment;
-#   * enterprise `managed-settings.json` is always loaded, so an org-level
-#     `sandbox.excludedCommands` still widens the exemption.
+# List those commands here and ONLY THEY run outside the sandbox. Every other Bash line the
+# leaf writes stays fully confined. This is deliberately NOT a socket-wide grant: opening all
+# unix sockets would let ANY command the leaf runs reach the docker daemon, and a root-owned
+# daemon (the common setup — check `ls -l /var/run/docker.sock`) is effectively root on the
+# host. Name the command; don't open the socket.
 #
-# `network_access` (codex): codex's `--sandbox workspace-write` has no per-command escape;
-# its docker-socket refusal is at the network layer. This opens the network for EVERY
-# command in the leaf (the filesystem stays confined). It is a different, broader grant,
-# so opt into each key deliberately. Against a root-owned daemon both are moot — prefer a
-# rootless daemon (podman, rootless dockerd).
+# Match the command you actually gate on, as precisely as you can — this is a capability, so
+# a loose pattern (`docker *`) hands the leaf far more than a specific one.
 #
-# Empty / false (the default) ⇒ fully sandboxed; a Docker-backed leg skips and defers to a
-# human. Both keys live in ONE `[leaves.sandbox]` table — declaring it twice makes the
-# file unparseable. `network_access` must be the UNQUOTED boolean `true`.
+# "ONLY THEY" is ENFORCED, not merely intended — it takes three things, because a list of names
+# on its own bounds nothing:
+#   0. There must BE a sandbox. `sandbox.enabled` defaults to FALSE, and (2) below drops your
+#      user-scope settings — where an operator's `enabled = true` normally lives — so without
+#      seeding it, bounding the exemption would REMOVE the sandbox it claims to bound, and
+#      EVERY command would escape. Nor does the sandbox fail closed on its own: with its
+#      dependencies (bubblewrap, socat) missing it DISABLES itself, warns, and runs everything
+#      unconfined. So the harness seeds `enabled = true` AND `failIfUnavailable = true` (which
+#      only has effect when enabled is true), and the leaf REFUSES to start rather than run
+#      unconfined. `nl-shell-pdca doctor` checks those dependencies before a run (required rows) — run it.
+#   1. The harness seeds `allowUnsandboxedCommands = false` beside the list. Claude Code
+#      defaults it to TRUE, and while true the model may retry ANY sandbox-denied command with
+#      `dangerouslyDisableSandbox` and have it run unconfined.
+#   2. The leaf runs with `--setting-sources project`, so it loads ONLY the settings the
+#      harness seeds. Array settings CONCATENATE across scopes, and the union is monotonic —
+#      nothing can remove what a lower scope added — so YOUR OWN `~/.claude/settings.json`
+#      `excludedCommands` (your interactive exemptions) would otherwise merge straight into the
+#      leaf, and this list would be a floor rather than a ceiling.
+#
+# THE ONE SCOPE THE HARNESS CANNOT BOUND: enterprise managed policy. `--setting-sources` excludes
+# user and local settings, but Claude Code ALWAYS loads `managed-settings.json` regardless — and
+# arrays only ever concatenate. So a managed policy carrying `sandbox.excludedCommands` widens the
+# leaf's exemption and NOTHING the harness can do will narrow it. The list is a ceiling with
+# respect to YOUR settings, not your ORGANISATION's. If your org sets one, read it before relying
+# on this boundary.
+#
+# The cost of (2): the leaf no longer reads your user-scope settings at all. If your AUTH lives
+# there (`apiKeyHelper`, or `env.ANTHROPIC_API_KEY`), move it into the environment or the leaf
+# will fail to start. It fails loudly, and the error lands in the bundle's `*.error.log`.
+#
+# Claude-family leaves only: codex does not read the settings the harness seeds, so it can be
+# given neither a per-command exemption nor the confinement that bounds one. The harness REFUSES
+# this key there rather than hand out an unbounded grant — use `network_access` below instead.
+#
+# HARDENING: a rootless daemon (podman, or rootless dockerd) makes socket access user-level
+# rather than root-level, which de-fangs the whole class of risk. Prefer it where you can.
+#
+# Empty (the default) ⇒ no exemptions; the leaf is fully sandboxed and a Docker-backed leg
+# will skip and defer to a human (today's behaviour).
+#
+# ALL the sandbox keys live under the ONE `[leaves.sandbox]` table below — see `network_access`
+# and `posture_reason`, documented next. They are independent, but TOML forbids declaring the
+# same table twice, so uncomment the header ONCE and put every key you use under it.
+
+# `network_access` — the CODEX-shaped grant, and the only way a codex leaf reaches Docker.
+#
+# codex's `--sandbox workspace-write` has no per-command escape, and its refusal of the docker
+# socket is NOT a filesystem denial: a relayed socket in a directory codex can write is refused
+# just the same. It is the seccomp/network layer. So no path grant fixes it — only opening that
+# layer does. It also reaches api.github.com, settling the reviewer's prior-art check (#277).
+#
+# THE TWO GRANTS HAVE DIFFERENT SHAPES, and neither is strictly tighter — which is exactly why
+# this is a SEPARATE key. Naming a command never implies the network grant:
+#
+#   claude  unsandboxed_commands  a NAMED command leaves the sandbox entirely (filesystem too);
+#                                 every other command stays confined.
+#   codex   network_access        the SOCKET/NETWORK layer opens for EVERY command in the leaf
+#                                 (no per-domain scoping); the FILESYSTEM stays confined for
+#                                 every command.
+#
+# `unsandboxed_commands` promises "ONLY THEY run outside the sandbox" — a promise this grant
+# would not keep, since it frees the network for every command the leaf writes. So opt into each
+# one deliberately. Both are moot against a ROOT-OWNED daemon: anything that can talk to that
+# socket can start a container with `-v /:/host`, so codex's retained filesystem confinement
+# buys little there. Rootless is the real answer for either family.
+#
+# false (the default) ⇒ the codex leaf's network stays closed; a Docker-backed leg skips and
+# defers to a human (today's behaviour).
+#
+# `posture_reason` — WHY you accept a reviewer sandbox weaker than the harness's own (#917).
+# `nl-shell-pdca doctor` gives each command-mode reviewer, advisory and plan advisory a
+# "reviewer sandbox posture" row, judged as the run spawns it. A leaf the harness does not
+# confine (codex, gemini, an argv shape docs 05 does not list), or one either key above widens,
+# is a REQUIRED failure there until this records why; the row is then a WARN quoting it, which
+# `doctor --strict` still fails on. One reason for the whole instance. A leaf the harness will
+# not spawn stays required whatever it says, and so does a claude plan advisory while the flow's
+# environment sets CLAUDE_CODE_RESTRICTED or NODE_OPTIONS (docs 05). A non-string or blank value
+# counts as absent.
+#
+# ONE table, ALL its keys — uncomment only the lines you need. A second `[leaves.sandbox]` header
+# makes tomllib refuse the file ("Cannot declare ('leaves','sandbox') twice") and the driver
+# will not start at all (PR #292 review). Also note `network_access` must be the UNQUOTED
+# boolean `true`; a quoted "true"/"false" is rejected and the grant stays closed.
 # [leaves.sandbox]
 # unsandboxed_commands = ["cargo xtask fdb-conformance", "cargo xtask etcd-conformance"]  # claude
 # network_access = true                                                                    # codex
+# posture_reason = "Docker conformance gate needs the socket; see ADR-0007"                # doctor
 
 # Doctor rows (`nl-shell-pdca doctor`) — optional. The doctor derives its main checks from
 # this file (every command leaf's CLI + auth, gh, bundle root, notes_cmd); declare
 # INSTANCE-specific prerequisites here as data, the same pattern as [[gates.checks]].
 #
-# The workspace section also WARNs when free disk space under the project root drops
-# below [doctor].min_free_gb GiB. 0 disables the row.
+# The built-in workspace section also WARNs when free disk space under the project root
+# drops below [doctor].min_free_gb GiB (issue #297 — quota exhaustion mid-gate produces
+# an arbitrary failing test name, misattributed to the patch). 0 disables the row.
+# It also WARNs, per clone the harness commits into (this repo and each target checkout),
+# when the secret guard that clone's default branch ships (.secret-guard/activate.sh) is not
+# active there, or any artifact it installed differs from what that script writes in a dry
+# run (stale, modified, symlinked); the hint is the activation command. The dry run needs
+# pre-commit on PATH. Run doctor as the user that runs the driver: hooks belong to that
+# user's clones.
 # [doctor]
 # min_free_gb = 10.0
 # Each cmd runs from the project root; exit 0 = OK. A row a brief's `External

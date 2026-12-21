@@ -177,9 +177,9 @@ class HostCiPublishGate(unittest.TestCase):
             st.enter_context(mock.patch.object(publish.worktree, "for_publish", fp))
             st.enter_context(mock.patch.object(publish.worktree, "overflow_remove",
                                                mock.MagicMock()))
-            # No open PR unless the test names one; never a real `gh pr list`.
-            st.enter_context(mock.patch.object(publish, "_open_pr_lookup",
-                                               return_value=existing_pr or ""))
+            if existing_pr is not None:
+                st.enter_context(mock.patch.object(publish, "_existing_pr",
+                                                   return_value=existing_pr))
             st.enter_context(redirect_stdout(buf))
             st.enter_context(redirect_stderr(err))
             rc = publish.publish(self.cfg, issue_id, by="Tester", today="2026-07-31")
@@ -315,7 +315,7 @@ class HostCiCheckLeg(unittest.TestCase):
         self.assertEqual(row["result"], "unverifiable")
         self.assertEqual(row["element"], "T4")
         self.assertTrue(row["gating"])
-        self.assertEqual(result["overall"], "pass")   # unverifiable ≠ fail (→ §6 instead)
+        self.assertEqual(result["overall"], "unverifiable")   # ≠ fail, ≠ pass (#1060; → §6)
 
     def test_no_bundle_skips_host_ci(self) -> None:
         # The CI working-tree re-gate has no patch context — and the host's own CI runs
@@ -437,7 +437,6 @@ class HostCiPatchedTree(unittest.TestCase):
         self.assertEqual(record["base"], advanced)                # judged the FETCHED base
         self.assertIn(self.MARKER, json.dumps(record))
 
-    @mock.patch("pdca_harness.publish._open_pr_lookup", new=lambda *a, **k: "")  # no open PR
     def test_push_builds_on_the_certified_commit_not_a_later_base(self) -> None:
         # The PIN: the base advances BETWEEN the gate's certification and the push's
         # own fetch. Without the pin, `checkout -B` re-resolves origin/main at push
@@ -470,7 +469,6 @@ class HostCiPatchedTree(unittest.TestCase):
         pj = json.loads((self.d / "publish.json").read_text(encoding="utf-8"))
         self.assertEqual(pj["host_ci_base"], seen["sha"])
 
-    @mock.patch("pdca_harness.publish._open_pr_lookup", new=lambda *a, **k: "")  # no open PR
     def test_clean_patch_passes_and_publishes(self) -> None:
         # Criterion (b) with the real mechanics: a green host CI leaves the push
         # intact, and the pushed commit's parent IS the certified base commit.
