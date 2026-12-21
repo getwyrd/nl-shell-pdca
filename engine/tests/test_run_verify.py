@@ -48,6 +48,39 @@ BUGGY = "def add(a, b):\n    return a - b\n"
 FIXED = "def add(a, b):\n    return a + b\n"
 ADD_TEST = "from demo.calc import add\n\n\ndef test_add():\n    assert add(2, 3) == 5\n"
 
+TRIAGE_BUGGY = textwrap.dedent("""\
+    import json
+    from pathlib import Path
+
+    def priority(sev):
+        return "P2" if sev == "critical" else "P3"
+
+    def area():
+        return json.loads((Path(__file__).parent / "labels.json").read_text())["area"]
+    """)
+TRIAGE_FIXED = TRIAGE_BUGGY.replace('"P2" if', '"P1" if')
+TRIAGE_TEST_BASE = textwrap.dedent("""\
+    import sys
+    import unittest
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import triage_priority as tp  # noqa: E402
+
+
+    class Triage(unittest.TestCase):
+        def test_low(self):
+            self.assertEqual(tp.priority("trivial"), "P3")
+    """)
+TRIAGE_TEST_CODE = textwrap.indent(textwrap.dedent("""
+    def test_priority_of_p1(self):
+        self.assertEqual(tp.priority("critical"), "P1")
+    """), "    ")
+TRIAGE_TEST_DATA = textwrap.indent(textwrap.dedent("""
+    def test_area(self):
+        self.assertEqual(tp.area(), "area:session")
+    """), "    ")
+
 
 @unittest.skipUnless(_has_pytest(), "pytest not importable by the gate interpreter")
 class Gates(unittest.TestCase):
@@ -139,6 +172,39 @@ class Gates(unittest.TestCase):
 
     def test_conftest_is_not_mistaken_for_production(self) -> None:
         self._patch({"tests/conftest.py": "X = 1\n", "tests/test_add.py": ADD_TEST})
+        self.assertVerdict(self._run(VERIFY), 77, "no behavioral production change")
+
+    # -- .github/triage (#67): the triage bot's tests are tests, its files production ----
+    def _triage_base(self) -> None:
+        """Commit a triage bot shaped like nl-shell's: a module, a data file it reads, and
+        a unittest-style test beside it that imports the module by putting its folder on
+        sys.path."""
+        self._write({
+            ".github/triage/triage_priority.py": TRIAGE_BUGGY,
+            ".github/triage/labels.json": '{"area": "area:docs"}\n',
+            ".github/triage/test_triage_priority.py": TRIAGE_TEST_BASE,
+        })
+        self._git("add", "-A")
+        self._git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "triage")
+
+    def test_triage_code_fix_gets_red_then_green(self) -> None:
+        self._triage_base()
+        self._patch({".github/triage/triage_priority.py": TRIAGE_FIXED,
+                     ".github/triage/test_triage_priority.py": TRIAGE_TEST_BASE + TRIAGE_TEST_CODE})
+        self.assertVerdict(self._run(VERIFY), 0, "C4 PASS")
+        # The red leg kept the test in place and the restore re-applied the fix.
+        self.assertEqual((self.wt / ".github/triage/triage_priority.py").read_text(), TRIAGE_FIXED)
+        self.assertIn("test_priority_of_p1",
+                      (self.wt / ".github/triage/test_triage_priority.py").read_text())
+
+    def test_triage_data_file_counts_as_production(self) -> None:
+        self._triage_base()
+        self._patch({".github/triage/labels.json": '{"area": "area:session"}\n',
+                     ".github/triage/test_triage_priority.py": TRIAGE_TEST_BASE + TRIAGE_TEST_DATA})
+        self.assertVerdict(self._run(VERIFY), 0, "C4 PASS")
+
+    def test_other_github_files_stay_non_behavioral(self) -> None:
+        self._patch({".github/workflows/ci.yml": "on: push\n", "tests/test_add.py": ADD_TEST})
         self.assertVerdict(self._run(VERIFY), 77, "no behavioral production change")
 
     def test_missing_patch_is_unverifiable(self) -> None:

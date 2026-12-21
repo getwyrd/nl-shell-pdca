@@ -28,6 +28,8 @@
 # Classification first (issue #165): a patch with no test, or whose only non-test changes
 # are non-behavioral (docs/, .github/, .oss-scanner/, Markdown, LICENSE/NOTICE/DCO) has
 # no revert that can go red: PDCA-UNVERIFIABLE, exit 77 (→ SUMMARY §6, non-gating).
+# The one exception under .github/ is the triage bot (.github/triage/, #67): its
+# test_*.py files are tests and the rest of that folder is production.
 # ---------------------------------------------------------------------------------
 # The published C4 contract, verbatim from the template skeleton (pdca-harness v0.59.0).
 # tests/test_verify_red_leg.py and tests/test_verify_base.py still assert this wording is
@@ -137,6 +139,11 @@ for p in "${CHANGED[@]}"; do
     tests/conftest.py|tests/*/conftest.py) ;;                          # test support (* spans /)
     tests/test_*.py|tests/*/test_*.py|tests/*_test.py) TESTS+=("$p") ;;
     tests/*) ;;                                                        # fixtures, data
+    # nl-shell's issue-triage bot is code with its own tests beside it (#67): its tests
+    # count as tests and everything else there (incl. prompt.md, labels.json, which the
+    # tests read) as production. Must precede the .github/* rule below.
+    .github/triage/test_*.py) TESTS+=("$p") ;;
+    .github/triage/*) PROD+=("$p") ;;
     docs/*|.github/*|.oss-scanner/*|*.md|LICENSE|NOTICE|DCO) ;;        # non-behavioral
     *) PROD+=("$p") ;;
   esac
@@ -183,7 +190,7 @@ fi
 
 # Red leg: revert only the production hunks; the tests stay in place. Restore on every
 # exit path so later gates always see base + full patch.
-EXCLUDES=(--exclude='tests/*' --exclude='tests/**')
+EXCLUDES=(--exclude='tests/*' --exclude='tests/**' --exclude='.github/triage/test_*.py')
 restore() { git apply "${EXCLUDES[@]}" "$PATCH" 2>/dev/null || true; rm -f "$REPORT"; }
 trap restore EXIT
 git apply -R "${EXCLUDES[@]}" "$PATCH"
