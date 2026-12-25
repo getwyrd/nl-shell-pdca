@@ -410,6 +410,12 @@ base_remote = "origin"
 #                            # "ask" prompts when interactive (a headless run records
 #                            # the commit only, and says so), or a literal number
 
+# TEMPORARY until 2027-01-03: every leaf runs on claude EXCEPT the cross-vendor reviews
+# (reviewer, security-review, plan-reviewer), which run on codex. The adversary runs on
+# claude too, although it reviews claude's patches. The previous
+# codex-first setup is saved in pdca.toml.codex-backup. To switch back, restore the
+# [leaves.*] tables from it and keep any other edits made to this file since.
+#
 # The model leaves (docs 03 §Implementation substrate). mode = "stub" runs the offline
 # placeholders; mode = "command" runs `argv` as a subprocess with the leaf's prompt.
 # `interactive = true` hands the terminal to the human (a seeded REPL); a headless leaf
@@ -426,15 +432,15 @@ base_remote = "origin"
 
 [leaves.builder]
 mode = "command"
-family = "codex"
+family = "claude"
 interactive = false
 # Role prompt: canonical body agents/builder.md, inlined for codex / resolved via
 # `--agent builder` for claude.
 agent = "builder"
-# Model pinned in argv (codex's `-m`) so the builder does not drift with the global
-# ~/.codex/config.toml default; `effort` maps to `-c model_reasoning_effort=…`.
+# Model pinned in argv (`--model`) so the builder does not drift with the CLI's default;
+# `effort` maps to `--effort`.
 effort = "medium"
-argv = ["codex", "exec", "--sandbox", "workspace-write", "-m", "gpt-6.2-sol"]
+argv = ["claude", "-p", "--agent", "builder", "--permission-mode", "auto", "--allowedTools", "Read,Edit,Write,Bash,Grep,Glob", "--model", "opus"]
 
 # A claude builder (this leaf, a variant or a rung of family "claude") runs in its Do output
 # directory, never this instance root, under a seed the driver writes there and hands it by
@@ -454,33 +460,39 @@ argv = ["codex", "exec", "--sandbox", "workspace-write", "-m", "gpt-6.2-sol"]
 # symbolic link to a directory (a linked `completed/`) stands there (docs 04).
 # sandbox = false
 
-# Builder escalation ladder (2026-12-11) — the codex analog of wyrd-pdca's three tiers.
+# Builder escalation ladder — two tiers, copied from wyrd-pdca (2026-12-25).
 # do_build picks the entry with the highest `min_iteration` <= the current attempt; each
-# entry inherits any field it omits from [leaves.builder] (family = codex, agent). The
-# model rides in argv (`-m`), NOT the `model` key — for builder entries that key is the
+# entry inherits any field it omits from [leaves.builder] (family = claude, agent). The
+# model rides in argv (`--model`), NOT the `model` key — for builder entries that key is the
 # pin selector a brief names. Which backend ran each pass lands in loop-telemetry.json.
-# Tier 2 (attempts 2-4): same model, deeper effort (wyrd: opus medium -> xhigh).
+# Tier 2 (attempt 2 on): same model, deeper effort (opus medium -> xhigh). Fable is not used
+# for building, and no tier runs at max.
 [[leaves.builder_escalation]]
 min_iteration = 2
 effort = "xhigh"
-argv = ["codex", "exec", "--sandbox", "workspace-write", "-m", "gpt-6.2-sol"]
-# Tier 3 (attempt 5 on): the strongest codex model at xhigh (wyrd: fable). No tier runs
-# at max/ultra.
-[[leaves.builder_escalation]]
-min_iteration = 5
+argv = ["claude", "-p", "--agent", "builder", "--model", "opus", "--permission-mode", "auto", "--allowedTools", "Read,Edit,Write,Bash,Grep,Glob"]
+
+# Builder model menu, cheapest first. PIN-ONLY (no `when` routing): a brief picks one with
+# `- **Do model:** <name>`. A pin sets the first attempt only; the ladder overrides it from
+# attempt 2 on.
+
+# sonnet — for a slice that is genuinely small.
+[[leaves.builder_variant]]
+model = "sonnet"
 effort = "xhigh"
-argv = ["codex", "exec", "--sandbox", "workspace-write", "-m", "gpt-6.2-astra"]
-# Difficulty-routed builder variants — optional. Route the Do backend per bundle from the
-# brief's `Difficulty` field. Each entry's `when = {field, substring}` matches a brief
-# field; the FIRST match wins, an absent/unknown field falls back to [leaves.builder], and
-# the escalation ladder overrides the variant on iterate. Calibrate before you narrow:
-# confirm ~0 NEEDS-HUMAN on "low" bundles before routing them to a cheaper model.
-# A variant may also carry `model = "<name>"`, which a brief pins explicitly via
-# `- **Do model:** <name>`, overriding the `when` routing.
-# [[leaves.builder_variant]]
-# model = "frontier"
-# when = { field = "difficulty", substring = "high" }
-# argv = ["claude", "-p", "--agent", "builder", "--model", "opus", "--permission-mode", "auto", "--allowedTools", "Read,Edit,Write,Bash,Grep,Glob"]
+argv = ["claude", "-p", "--agent", "builder", "--permission-mode", "auto", "--allowedTools", "Read,Edit,Write,Bash,Grep,Glob", "--model", "sonnet"]
+
+# opus — tier 2 as a first-attempt pin: the baseline model at xhigh instead of medium.
+[[leaves.builder_variant]]
+model = "opus"
+effort = "xhigh"
+argv = ["claude", "-p", "--agent", "builder", "--permission-mode", "auto", "--allowedTools", "Read,Edit,Write,Bash,Grep,Glob", "--model", "opus"]
+
+# opus-max — opus at max effort, first attempt only.
+[[leaves.builder_variant]]
+model = "opus-max"
+effort = "max"
+argv = ["claude", "-p", "--agent", "builder", "--permission-mode", "auto", "--allowedTools", "Read,Edit,Write,Bash,Grep,Glob", "--model", "opus"]
 
 # The SPLITTER — interactive, invoked by `nl-shell-pdca split <id>`. Reads brief.md plus
 # the driver's size estimate and writes exactly ONE file, split-proposal.md: N child
@@ -494,22 +506,22 @@ argv = ["codex", "exec", "--sandbox", "workspace-write", "-m", "gpt-6.2-astra"]
 # A bundle already two splits deep is not split again without `--force`.
 [leaves.splitter]
 mode = "command"
-family = "codex"
+family = "claude"
 interactive = true
 agent = "splitter"
+model = "opus"
 effort = "high"
-argv = ["codex", "--sandbox", "workspace-write"]
+argv = ["claude", "--remote-control", "--agent", "splitter", "--permission-mode", "auto"]
 
 # The SIZER — judges how many INDEPENDENTLY SHIPPABLE outcomes a brief describes, which
 # the structural estimator cannot. Advisory: its verdict can only RAISE the driver's size
 # band, never lower it. It reads brief.md and must WRITE sizing.json (workspace-write).
 [leaves.sizer]
 mode = "command"
-family = "codex"
+family = "claude"
 interactive = false
 agent = "sizer"
-effort = "medium"
-argv = ["codex", "exec", "--sandbox", "workspace-write"]
+argv = ["claude", "-p", "--agent", "sizer", "--permission-mode", "auto", "--allowedTools", "Read", "Write", "--model", "sonnet"]
 
 # Escalation on the sizer's OWN first-pass verdict: a `watch` or low-confidence answer
 # re-runs it once on a stronger model.
@@ -522,18 +534,22 @@ argv = ["codex", "exec", "--sandbox", "workspace-write"]
 
 # Check reviewer (advisory; build-notes withheld via a sandbox). Cross-vendor
 # decorrelation is the ideal — a DIFFERENT family from the builder (INTEGRATION §4).
-# Policy: every leaf runs on codex EXCEPT the cross-vendor reviews (this reviewer, the
-# [[leaves.advisory]] lenses and the [[leaves.plan_advisory]] brief review), which stay
-# on claude so they judge codex output from a different vendor.
+# Policy (until 2027-01-03): every leaf runs on claude EXCEPT the cross-vendor reviews
+# (this reviewer, the security-review lens and the [[leaves.plan_advisory]] brief review),
+# which run on codex so they judge claude output from a different vendor. The adversary is
+# on claude by choice.
 [leaves.reviewer]
 mode = "command"
-family = "claude"
+family = "codex"
 interactive = false
 # Role prompt: canonical body agents/reviewer.md, resolved via `--agent reviewer`
 # for claude / inlined for codex.
 agent = "reviewer"
-# Read/execute-only tools; the role prompt forbids writing the fix it judges.
-argv = ["claude", "-p", "--agent", "reviewer", "--permission-mode", "auto", "--allowedTools", "Read,Bash,Grep,Glob"]
+# --skip-git-repo-check: the reviewer's cwd is a temp sandbox, not a git repo, which codex
+# exec otherwise refuses to run in. The role prompt forbids writing the fix it judges.
+model = "gpt-6.2-sol"
+effort = "high"
+argv = ["codex", "exec", "--sandbox", "workspace-write", "--skip-git-repo-check"]
 
 # Interactive leaves — the human-in-the-loop touch points (Plan, Sign-off, Act, and the
 # splitter) hand the terminal to a seeded model+human REPL. Claude gets a
@@ -553,41 +569,44 @@ argv = ["claude", "-p", "--agent", "reviewer", "--permission-mode", "auto", "--a
 #   argv = ["claude", "--remote-control", "--agent", "signoff",
 #           "--permission-mode", "auto"]
 #
-# Planning, sign-off, Act and the splitter all run on Codex (only the reviews are claude).
+# Planning, sign-off, Act and the splitter all run on Claude (codex runs only the cross-vendor reviews).
 # Unset model values use the selected CLI's configured default.
 [leaves.planner]
 mode = "command"
-family = "codex"
+family = "claude"
 interactive = true
 agent = "planner"
+model = "opus"
 effort = "high"
-argv = ["codex", "--sandbox", "workspace-write"]
+argv = ["claude", "--remote-control", "--agent", "planner", "--permission-mode", "auto"]
 
 [leaves.signoff]
 mode = "command"
-family = "codex"
+family = "claude"
 interactive = true
 agent = "signoff"
+model = "opus"
 effort = "high"
-argv = ["codex", "--sandbox", "workspace-write"]
+argv = ["claude", "--remote-control", "--agent", "signoff", "--permission-mode", "auto"]
 
 [leaves.act]
 mode = "command"
-family = "codex"
+family = "claude"
 interactive = true
 agent = "act"
-argv = ["codex", "--sandbox", "workspace-write"]
+argv = ["claude", "--remote-control", "--agent", "act", "--permission-mode", "auto"]
 
 # Publisher — Check's closing step, headless: writes commit-msg.txt + pr-description.md
 # (the git/draft-PR mechanics are deterministic code in pdca_harness.publish). A non-claude
 # publisher gets the driver's `gh` STOP-shim (guard.py) since it has no PreToolUse hook.
 [leaves.publisher]
 mode = "command"
-family = "codex"
+family = "claude"
 interactive = false
 agent = "publisher"
+model = "sonnet"
 effort = "medium"
-argv = ["codex", "exec", "--sandbox", "workspace-write"]
+argv = ["claude", "-p", "--agent", "publisher", "--permission-mode", "auto", "--allowedTools", "Read,Write,Edit,Bash,Grep,Glob"]
 
 
 # FAMILY PROFILES (vendor neutrality). Every vendor-CLI-specific behavior is DATA
@@ -668,8 +687,11 @@ argv = ["claude", "-p", "--agent", "adversary", "--permission-mode", "auto", "--
 id = "security-review"
 role = "security: what an attacker controlling the patch's inputs could do, rated against the target's threat model"
 mode = "command"
-family = "claude"
-argv = ["claude", "-p", "--agent", "security-review", "--permission-mode", "auto", "--allowedTools", "Read,Bash,Grep,Glob"]
+family = "codex"
+agent = "security-review"
+model = "gpt-6.2-sol"
+effort = "high"
+argv = ["codex", "exec", "--sandbox", "workspace-write", "--skip-git-repo-check"]
 
 # Advisory-selection policy. Unset ⇒ every advisory leaf whose `when` matches runs.
 # `vendor-complement` treats the [[leaves.advisory]] list as a VENDOR POOL and runs the
@@ -693,8 +715,13 @@ argv = ["claude", "-p", "--agent", "security-review", "--permission-mode", "auto
 id = "plan-reviewer"
 role = "refute the brief: wrong root cause, untestable success criterion, hidden scope"
 mode = "command"
-family = "claude"
-argv = ["claude", "-p", "--agent", "plan-reviewer", "--permission-mode", "auto", "--allowedTools", "Read,Bash,Grep,Glob"]
+family = "codex"
+agent = "plan-reviewer"
+model = "gpt-6.2-sol"
+effort = "high"
+# The claude form, for the switch back:
+# argv = ["claude", "-p", "--agent", "plan-reviewer", "--permission-mode", "auto", "--allowedTools", "Read,Bash,Grep,Glob"]
+argv = ["codex", "exec", "--sandbox", "workspace-write", "--skip-git-repo-check"]
 #
 # [leaves.plan_advisory_selection]
 # mode = "vendor-complement"   # anchor: the PLANNER family (the brief's author)
@@ -807,6 +834,8 @@ argv = ["claude", "-p", "--agent", "plan-reviewer", "--permission-mode", "auto",
 # [leaves.sandbox]
 # unsandboxed_commands = ["cargo xtask fdb-conformance", "cargo xtask etcd-conformance"]  # claude
 # network_access = true                                                                    # codex
+[leaves.sandbox]
+posture_reason = "codex reviewers by design (cross-vendor, until 2027-01-03); codex runs in its own workspace-write sandbox, network closed"
 # posture_reason = "Docker conformance gate needs the socket; see ADR-0007"                # doctor
 
 # Doctor rows (`nl-shell-pdca doctor`) — optional. The doctor derives its main checks from

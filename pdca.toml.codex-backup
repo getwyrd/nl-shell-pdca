@@ -1,0 +1,1176 @@
+# pdca.toml — driver configuration for nl-shell-pdca.
+# Read by pdca_harness.config; the only project-specific runtime config.
+
+[project]
+name = "nl-shell-pdca"
+default_branch = "main"
+# Default §9 sign-off attribution, so `flow`/`signoff` never need a --by. Override
+# per-run with --by.
+author = "Eduard Ralph"
+
+# The target repo's standing review rubric — a path RELATIVE TO THE TARGET CHECKOUT,
+# optionally narrowed to one Markdown section. Unset leaves every model prompt unchanged.
+#
+# Set, it reaches the builder, reviewer and adversary alike (snapshotted per attempt), so
+# the builder sees the criteria it will be judged against before it emits a patch.
+#
+rubric_file = "AGENTS.md"
+rubric_section = "Review rubric & protocol"   # ATX headings only (`## Heading`);
+#                                               # matched exactly or as a prefix.
+
+[paths]
+bundle_root = "results"
+process_dir = "process"
+templates_dir = "templates"
+
+# In-driver lane concurrency (docs 09 §parallel lanes). `lanes` is the worker-pool
+# size for the UNATTENDED Do+Check band only — Plan, sign-off, publish, and Act stay
+# serial. 1 is the strictly-serial driver. Override for a single run with
+# `PDCA_LANES=N` or `--lanes N` on `nl-shell-pdca flow`.
+#
+# A pool > 1 runs N bundles concurrently in ONE workspace. Each worker is pinned to a
+# fixed lane slot 0..N-1 and exposes it to every gate command as `$PDCA_LANE`. A gate
+# that backs onto a shared mutable resource (a target checkout it applies/reverts, a
+# container, a port, a scratch dir) MUST name that resource by `$PDCA_LANE` so two
+# lanes can't collide — e.g. `--name app-l$PDCA_LANE`, a `repo-lane$PDCA_LANE`
+# checkout. Bundles in the same lane reuse that lane's resources serially, so you need
+# only N copies, not one per bundle. Leave at 1 unless per-lane disk / sign-off
+# ergonomics actually bite (then prefer this over N separate workspaces).
+#
+# Keep 1 while the Do builder runs unconfined (its Do says "ran unconfined": the generic
+# family, `sandbox = false`). Such a Do is refused when anything else writes the bundle
+# root while it runs, another lane's Do or Check included, so a wave of them can be
+# refused on every pass until `max_passes` (#1038, docs 04). `PDCA_LANES` or `--lanes`
+# above 1 does the same.
+[driver]
+lanes = 3
+# Sign-off pass budget for one `nl-shell-pdca flow` run: how many build-all → sign-off
+# passes a wave gets (and how many iterations a single issue gets) before the driver stops
+# driving it. A bundle still iterating when the budget runs out is named on stderr with a
+# `nl-shell-pdca flow <id>` resume hint; its accepted siblings still publish.
+# `PDCA_MAX_PASSES` overrides for one run; `--max-passes` overrides both.
+max_passes = 20
+# Auto-iterate while Check still finds implementation work (a logic slip, a weak test, a
+# red gate): the driver records `iterate-do` and rebuilds unattended, and hands over once
+# only judgment work is left.
+#
+# Your judgment is still required for anything architectural: a REAL concern on a judgment
+# cell (C5 causal adequacy, T5 judgment), an external dependency, an unmarked advisory
+# finding, or a §6 item it cannot classify. Beside an implementation defect these are
+# DEFERRED into `deferred-findings.json` and put back into §6 at handover; with no
+# implementation defect beside them, the bundle halts at once. A review or gate that gave
+# no verdict is re-run by the next Check rather than held. The reviewer's
+# `Validation — fitness-to-purpose` row is NEEDS-HUMAN on every cycle by design.
+#
+# It NEVER auto-accepts and never ticks a §6 box. The loop stops at the size backstop
+# (the empirical size thresholds below) or after `max_auto_iters` rounds per bundle (clamped below
+# max_passes). `PDCA_AUTO_ITERATE=1` / `--auto-iterate` override.
+auto_iterate = true
+max_auto_iters = 3
+# Worktree isolation. A cycle's Do/Check run in a dedicated git worktree off the target's
+# base, so the host's primary checkout is NEVER mutated in place. The harness
+# creates/resets it per cycle (per lane slot) and exposes its path as `$PDCA_WORKTREE` —
+# the builder edits there, and gate commands should target `$PDCA_WORKTREE` too. A target
+# that isn't a worktree-capable git checkout falls back to in-place. Set false to disable.
+worktree = true
+# Cap on concurrent EPHEMERAL "overflow" worktrees; 0 disables. `lanes` is a warm, reused
+# pool; an overflow tree handles a gate / re-gate for a bundle whose lane is currently
+# owned by a DIFFERENT bundle, so it never clobbers a lane another bundle still wants. At
+# the cap it falls back to reconstructing in the lane in place. Each overflow is a full
+# checkout — size the cap to your disk headroom.
+overflow = 1
+# Per-lane resource preflight. Before a `lanes > 1` fan-out, verify each lane's resources
+# exist ONCE and abort the run if they don't:
+#   * the REQUIRED `per_lane` [[doctor.checks]] run automatically;
+#   * `lane_preflight` is a generic command run once ({lanes} interpolated); a non-zero exit
+#     aborts. Serial runs never preflight. It only VERIFIES — provisioning stays yours
+#     (e.g. `make worktrees LANES={lanes}`).
+# lane_preflight = "test -e ../repo-lane{lanes}/.git || { echo 'run: make worktrees LANES={lanes}'; exit 1; }"
+# Wave-based batch sequencing (#wave-model). When `nl-shell-pdca flow` is given several ids it runs
+# them as an ordered sequence of dependency waves (computed from each brief's `Depends on`
+# / `Conflicts with`): a wave's bundles build in parallel, then its accepted work reaches
+# the NEXT wave's base one of two ways, or (`none`) not at all.
+#   wave_mode = "stack"  (default) — merge each wave's accepted, published PR branches onto a
+#       run-scoped integration branch the next wave builds on; every PR targets the real
+#       base. This is PUSH-ONLY (a fork has push), keeps the STOP discipline (the harness
+#       never merges into your target; you merge the PR stack bottom-up with a merge commit,
+#       not squash or rebase), and completes a dependent batch in one run. Each batch gets
+#       its own line, pdca-integration/<base>-r<key> (the key comes from the ids the run
+#       was asked to drive), so two runs on one base never share one. Within a run the
+#       line only grows: the first fold force-pushes it fresh off the base (if origin refuses
+#       force-pushes, delete the old pdca-integration/<base>-r<key> or allow force-pushes
+#       on pdca-integration/*), later folds push without force. A bundle whose publish pushed
+#       no branch holds only its dependents and its `Conflicts with` partners. The fork-safe
+#       default.
+#   wave_mode = "merge"  (own-repo / continuous-delivery ONLY) — `gh pr merge` each
+#       non-final wave's PRs so the next wave builds on the genuinely-merged base. Needs
+#       MERGE RIGHTS on the base remote (a fork contributor lacks them upstream — keep
+#       "stack" there) and relaxes the STOP discipline for the batch. Fail-closed: a
+#       non-mergeable PR stops the run. Each PR it tries is marked (`merge_eligible` in
+#       publish.json), and a later merge-mode run merges a marked prerequisite through the
+#       same gates before wave 0; an unmarked one holds its dependent until merged by hand.
+#       A wave's PRs merge one after another, so under merge_requires = "all" a PR found
+#       BEHIND its base (an earlier PR of the wave just merged) is first brought up to date
+#       and its new head verified again before it merges — see merge_requires. Turn on
+#       "require branches to be up to date" (`strict`) in the base's branch protection for
+#       merge mode: the host then also refuses a merge if the base moves after the driver's
+#       last read, a window no client-side check can close.
+#   wave_mode = "none"   — carry nothing between waves: each accepted bundle is built on,
+#       and opens its draft PR against, its own target base, as in a single-bundle run. No
+#       integration line is created or pushed, nothing is folded, readied or merged, and a
+#       `stack-base` file an earlier stack-mode run left moves no base (it is left as it is).
+#       Waves still order the builds: of a `Conflicts with` pair the later one is built on
+#       the plain base. `Depends on`, `Depends on (merged)` and `Stacks on` all mean the
+#       same here: the dependent is built only once its prerequisite's PR has merged into
+#       the dependent's own target base and that base, as fetched, has the merge. Until
+#       then the run holds the dependent before building it (exit 3) and names the PR to
+#       merge: merge it, then re-run. A prerequisite with no PR on record for that base, or
+#       whose PR state or base cannot be read, fails the run instead (exit 1). An edge that
+#       can never land on the dependent's base (the prerequisite targets another repo or
+#       branch or declares `Onto branch`, or the dependent declares `Onto branch` while the
+#       prerequisite has work to land there) is refused before anything is built (exit 2),
+#       and publish refuses it too. A dry run (`--no-publish`, or a stub publisher) asks no
+#       host and holds nothing. A target base that is a branch another bundle's publish
+#       record names is refused at publish. `Onto branch` (with no edge) and `Merges with`
+#       behave as under "stack".
+wave_mode = "stack"
+# The `gh pr merge` strategy when wave_mode = "merge": "merge" (a merge commit — the
+# default), "squash", or "rebase". Bringing a behind PR up to date is always a merge commit.
+merge_method = "merge"
+# Which checks must be green before wave_mode = "merge" merges a non-final wave's PR.
+#   merge_requires = "all"       (default) — read the PR's FULL check rollup (`gh pr checks`)
+#       after the ready-mark and immediately before the merge; refuse on any failing or
+#       pending check and on an EMPTY rollup. Skipped/neutral checks don't block.
+#       If the PR's head is BEHIND its base, the driver first updates the branch with a
+#       merge commit (`gh pr update-branch`), waits for it, and reads the NEW head's rollup;
+#       it then merges pinned to that head (`--match-head-commit`). A conflict, a timeout,
+#       a red updated head, a changed head or a moved base refuses and stops the run, with
+#       the PR back in draft.
+#   merge_requires = "required"  — trust branch protection's required checks only (an
+#       empty rollup merges, and the behind-base update is skipped). Use "all".
+merge_requires = "all"
+# Bounded wait (seconds) for that merge gate. The first rollup read right after a PR opens
+# is routinely pending or empty; the driver re-reads until it settles or this budget runs
+# out, and confirms a green with one more read 15 s later (so values 1–14 refuse every PR).
+# Waiting for `gh pr update-branch` to land is charged to the same budget. On any refusal
+# the PR is returned to draft before the run stops. 0 = a single read, no wait.
+merge_wait_secs = 300
+# Checks a complete rollup must contain (merge mode, merge_requires = "all"; issue #621).
+# The confirm read above must list the same checks as the green it confirms, but it cannot
+# know about a slow job that has not registered yet: with nothing declared, green(dco) then
+# green(dco) still merges before a late `e2e` shows up. Name such checks here and a green
+# read missing one counts as pending (the wait goes on, then refuses naming it). A declared
+# check counts once it passes or is skipped/neutral (e.g. a path filter skipped it). A bare
+# string is one name. A malformed value (not a name or a list of names) refuses every PR.
+#   []   (default) — declare nothing.
+#   ["dco", "e2e"] — merge only once both have reported and passed.
+# expected_checks = ["dco", "e2e"]
+# Optional integration re-gate (#wave-model). After each wave folds (stack mode), run the
+# repo-scoped gates over the folded integration tip before the next wave builds on it, so a
+# combination that is red though each fix was green ALONE stops the run, and so does a
+# re-gate that reaches no verdict (a gating row unverifiable, #1060). Off by default
+# (needs your repo-scoped gates). It has NO effect in merge mode (it applies to the stack
+# fold only): there the check at the merge boundary is each PR's own CI, which
+# merge_requires = "all" reads on a head brought up to date with its base.
+regate_between_waves = false
+# Act cadence: `nl-shell-pdca flow` auto-runs Act only once this many cycles have frozen
+# since the last Act review (counted across flow invocations). Below it the flow skips Act
+# with a hint; `nl-shell-pdca act log` runs it on demand and `--no-act` always skips.
+# Set to 1 to run Act after every completed flow.
+act_cadence = 5
+# Footprint sweep (issue #297). What `nl-shell-pdca flow` does with the harness's sibling
+# worktrees once a run's waves complete (the publish/freeze boundary). Left unbounded,
+# stale lane/integration/overflow trees and their build dirs (target/, node_modules, …)
+# have accumulated >200 GB and false-redded GATING gates with 'Disk quota exceeded'
+# mid-`cargo test` — an environment fault misattributed to the patch.
+#   "clean"  (default) — strip lane worktrees of build state (HEAD detached and checked
+#            out again by plumbing, then `git clean -ffdxq`; the bulk of the footprint; a
+#            file that is not HEAD's is named, #1052) but keep the checkouts warm;
+#            remove integration + overflow trees outright (each fold resets its tree to a
+#            freshly fetched ref — the base, or the run's pushed tip — so their reuse value
+#            is nil).
+#   "remove" — remove lane worktrees too (Do / `nl-shell-pdca try` recreate them on demand).
+#   "off"    — never sweep automatically; `nl-shell-pdca sweep` still reclaims on demand.
+sweep_worktrees = "clean"
+# Close-disposition fast path. A bundle whose brief's `Disposition hint` matches one of
+# these close / no-fix classes skips the builder + reviewer leaves and goes straight to
+# sign-off, where the human confirms or overrides the close. A HINT, not a gate: iterating
+# to Do re-enables the full band. Substring-matched, case-insensitive. Omit to use the
+# built-in default shown here.
+# close_dispositions = ["likely-close", "wontfix", "by-design", "duplicate", "not-reproducible", "manual-verification", "upstream", "external"]
+# Pre-dispatch size advisory: "off" (default) | "warn". With "warn" the driver prints an
+# oversize note before Do, naming which signal fired, and proceeds. There is no blocking
+# mode: the structural signal is too imprecise to gate on.
+#
+# Keep this key at the END of [driver]: a key after the next `[table]` header belongs to
+# that table, and new keys next to commonly edited ones (`lanes`) conflict on
+# `copier update`.
+size_guard = "off"
+# Do-exit halt on a BUILDER-declared unmet external dependency — opt-in, default off. With
+# it on, the driver checks the builder's `NEEDS-HUMAN external dependency: …` claim against
+# a [[doctor.checks]] row (registered here, else the builder's proposed row). Confirmed (the
+# row's cmd exits non-zero) ⇒ the bundle skips to sign-off and stays RESUMABLE — install
+# the dependency and answer iterate-do. Refuted or malformed ⇒ full Check runs, with the
+# refutation recorded in §6. STRICT boolean: write `dependency_halt = true` unquoted.
+# dependency_halt = true
+# Per-leaf memory bound. Every leaf subprocess runs inside its own transient systemd scope
+# capped at this value, so a leaf that overruns is killed AS ITSELF and the run survives to
+# report it — instead of systemd-oomd killing the whole terminal cgroup.
+#   * a systemd byte value — "8G", "12G" — or a percentage of RAM ("50%");
+#   * unset ⇒ no wrapping. Size it against your leaves' real peak; too low a cap kills runs;
+#   * a host with no usable `systemd-run --user --scope` degrades to no wrapping, with one
+#     note on stderr;
+#   * per-leaf override: `memory_max` under any [leaves.*] table wins for that leaf;
+#     `memory_max = "off"` there opts one leaf out.
+#
+# A bound in force also samples each headless leaf's memory into a bundle-local
+# `*.memory.jsonl` (the builder's is `build.memory.jsonl`), and a leaf that dies gets a
+# post-mortem (last sample + journal excerpt) appended to its `*.error.log`.
+leaf_memory_max = "16G"
+
+
+# A-priori size-estimate weights + cutoffs. [driver.sizing] tunes the structural estimator
+# that scores each brief BEFORE Do runs. The shipped defaults are calibrated, so this block
+# is commented out — uncomment only the keys you retune. A sub-table: it must sit after
+# every bare [driver] key.
+#
+# RETUNING, at Act cadence (drift shows in the Act index's per-cycle `sizing:` line):
+#   1. Mine the instance:  PYTHONPATH=src scripts/size-calibrate   (add `--csv out.csv`
+#      for the per-bundle table).
+#   2. "Rank correlation … vs rounds": set each feature weight proportional to |rho|
+#      against ROUNDS. A feature indistinguishable from noise keeps weight 0.
+#   3. "Median feature value, converged vs churned": put `brief_bytes_kb` at the knee
+#      between the two medians.
+#   4. Set `watch` where the churn rate first clears your corpus base rate, `oversized`
+#      where precision peaks.
+#
+# `model_weight`: how much a sizer-leaf watch/oversized verdict adds to the numeric score.
+# 0 means the model raises the BAND only and the score stays structural. The Act index's
+# `sizing:` line is structural-only and size-calibrate mines no model-verdict feature, so
+# escalation-vs-outcome correlation is not observable yet — leave it at 0.
+# [driver.sizing]
+# conflicts_with = 3
+# difficulty_high = 3
+# ext_deps = 3
+# brief_bytes = 3
+# is_plan_pointer = -2
+# brief_bytes_kb = 12
+# watch = 4
+# oversized = 7
+# model_weight = 0
+
+
+# Size backstop, measured at Check from the patch that actually arrived. Crossing a
+# threshold raises a §6 NEEDS-HUMAN item (which stops auto-iterate) recommending
+# `iterate-plan`; it never blocks. `rounds` fires at 2, before max_auto_iters, on purpose:
+# a second round of implementation findings is evidence the slice needs splitting, not
+# another rebuild; the flow names this rule on stderr when it stops. Set any threshold to
+# 0 to switch it off. The commented block shows the calibrated defaults; the live table
+# after it overrides only what differs. A sub-table: it must sit after every bare
+# [driver] key.
+# [driver.size_signal]
+# patch_kb = 100
+# patch_files = 20
+# rounds = 2
+[driver.size_signal]
+patch_kb = 300
+
+
+# Install bootstrap. `make install` runs scripts/bootstrap-tools.sh, which provisions the
+# harness-universal tools (git, gh, a pip-capable venv) and the leaf backends your
+# [leaves.*].family use. `extra_bootstrap` is one idempotent command it runs LAST to
+# provision THIS project's gate toolchain. For multiple concerns, drop composable scripts
+# into scripts/bootstrap-tools.d/*.sh instead.
+[install]
+# nl-shell's runtime + dev dependencies (pytest), never nl-shell itself — an installed copy
+# could shadow the worktree under test. Re-reads ../nl-shell/pyproject.toml each install.
+extra_bootstrap = "./engine/scripts/install-target-deps.sh"
+
+# Manual-test launch (`nl-shell-pdca try <id>`). Materializes the PATCHED tree from the
+# bundle's patch.diff (needs [driver].worktree on) and launches this command from it, in
+# your terminal with no timeout — for any parked bundle. It runs from cwd=$PDCA_WORKTREE
+# with $PDCA_BUNDLE / $PDCA_WORKTREE / $PDCA_TARGET (and $PDCA_LANE) exported; reference
+# a repo script by an ABSOLUTE path (e.g. "$PDCA_BUNDLE/../../scripts/foo.sh"). ADVISORY:
+# record what you saw in a Manual-verification note and sign off in §9; edits made while
+# testing are reset on the next Do. "" ⇒ `nl-shell-pdca try` errors with a hint.
+[manual_test]
+# cmd = "python -m gramps"   # e.g. launch the app; a "./scripts/run-app.sh" wrapper also works
+# The patched REPL from the worktree's src/, on the instance venv (nl-shell's deps live
+# there). cwd is $PDCA_WORKTREE, so the venv is reached through $PDCA_BUNDLE.
+cmd = 'PYTHONPATH=src "$PDCA_BUNDLE/../../.venv/bin/python3" -m nl_shell'
+
+[tracker]
+system = "github"
+url = "https://github.com/getwyrd/nl-shell/issues"
+issue_id_example = "#123"
+# Trailer linking a commit/PR to the issue ({id} = the bug id); "" enforces none. The
+# publish step's commit-msg ends with this; the T4 gate checks it.
+# No tracker id yet? Use `nl-shell-pdca publish --no-issue`: it omits the trailer, drops
+# only the tracker-id requirement from T4, and records the bundle `id_pending`.
+issue_trailer = "Fixes #{id}"
+# Issue-URL template ({id} = the bug id): `nl-shell-pdca publish` hyperlinks the ticket id
+# in the PR body. "" ⇒ bare id.
+issue_url_pattern = "https://github.com/getwyrd/nl-shell/issues/{id}"
+# Optional default tracker export the Plan leaf reads the issue row from when `flow`
+# runs without --from-csv:
+# export_csv = "path/to/export.csv"
+# Optional tracker-scrape command run before Plan to seed issue_<id>/notes.json. A
+# `.format(id=)` shell template; $PDCA_BUNDLE is the bundle dir, and the command MUST
+# write notes.json there itself. Skipped when notes.json exists; a failure is non-fatal.
+# notes_cmd = "./engine/scripts/scrape-notes.sh {id}"
+
+# Composable Plan-seeding sources. Each [[plan.source]] contributes context into the
+# bundle's `sources/` dir before Plan, and the planner briefs from all of them. Each is
+# best-effort. Built-in types: github (gh), gitlab (glab), csv, file (a path/glob, {id}
+# interpolated), command (a `.format(id=)` shell command run with $PDCA_BUNDLE /
+# $PDCA_SOURCES set; it writes its own output). A source with `role = "tracker"` IS the
+# tracker thread: it writes notes.json itself and replaces notes_cmd.
+# Examples (uncomment to use):
+# [[plan.source]]
+# type = "github"            # gh issue view {id} --json … → sources/github-<id>.json
+# # role = "tracker"         # make THIS the tracker fetch (→ notes.json) and drop notes_cmd
+# # repo = "owner/repo"      # optional; omit to use gh's default repo
+# [[plan.source]]
+# type = "file"              # a linked design doc / ADR / proposal / spec
+# path = "docs/adr/*{id}*.md"
+# [[plan.source]]
+# type = "csv"
+# path = "path/to/export.csv"
+# key = "id"                 # the id column header; omit to copy the whole export
+# [[plan.source]]
+# type = "command"           # exactly notes_cmd, but one of several sources
+# cmd = "./engine/scripts/scrape-notes.sh {id}"
+
+# The tracker IS GitHub here, so `gh` is the canonical fetch: this source writes the
+# bundle's notes.json itself (role = "tracker").
+[[plan.source]]
+type = "github"
+role = "tracker"
+repo = "getwyrd/nl-shell"
+
+# nl-shell's design docs are the source of truth for WHAT to build (INTEGRATION.md
+# §preamble): seed the architecture, the ADRs and the versioned specs into
+# sources/design/ so the planner (and the plan-advisory leaf) reads the full requirement,
+# not only the sections the issue quotes. A `command` source, not `file`: `file` copies
+# flat by basename and the specs are all `v1.md`, so paths must be kept.
+#   - Exported with `git archive` from nl-shell's main, never from the working tree, so
+#     local edits or a topic branch in ../nl-shell can't leak in. main is fetched into a
+#     per-invocation ref, deleted afterwards; only if the fetch fails does it fall back to
+#     the local origin/main. COMMIT holds the revision on line 1 and how it was obtained
+#     on line 2 ("fetched" or "cached origin/main (fetch failed)").
+#   - The previous snapshot is removed first, and the new one is staged under
+#     $PDCA_SOURCES and moved in only after every step succeeds: a failed export leaves
+#     NO sources/design/ and exits nonzero.
+#   - No pipes (POSIX sh has no pipefail) and no GNU-only flags (BSD/macOS portable).
+#   - `_command` runs `.format(id=…)` on cmd first, so literal braces are doubled.
+# A missing ../nl-shell checkout skips the source.
+[[plan.source]]
+type = "command"
+cmd = '''t=../nl-shell; d="$PDCA_SOURCES/design"
+rm -rf "$d" && [ ! -e "$d" ] || {{ echo "sources: design docs: cannot remove old $d" >&2; exit 1; }}
+[ -e "$t/.git" ] || exit 0
+ref="refs/pdca-seed/design-$$"
+if git -C "$t" fetch -q origin "+refs/heads/main:$ref"; then
+  rev=$(git -C "$t" rev-parse --verify -q "$ref^{{commit}}"); via=fetched
+  git -C "$t" update-ref -d "$ref"
+else
+  echo "sources: design docs: fetch failed, using cached origin/main" >&2
+  rev=$(git -C "$t" rev-parse --verify -q "refs/remotes/origin/main^{{commit}}"); via="cached origin/main (fetch failed)"
+fi
+[ -n "$rev" ] || {{ echo "sources: design docs: no main revision in $t" >&2; exit 1; }}
+tmp=$(mktemp -d "$PDCA_SOURCES/.design.XXXXXX") || exit 1
+trap 'rm -rf "$tmp"' EXIT
+git -C "$t" archive -o "$tmp/design.tar" "$rev" docs/design/architecture docs/design/adr docs/design/specs &&
+mkdir "$tmp/x" && tar -xf "$tmp/design.tar" -C "$tmp/x" &&
+printf '%s\n%s\n' "$rev" "$via" > "$tmp/x/docs/design/COMMIT" &&
+mv "$tmp/x/docs/design" "$d"'''
+
+# Publish mechanics — `nl-shell-pdca publish` and the flow's publish-on-accept (docs 03 §Check
+# closing step). Branch patterns are `{id}` / `{slug}` format strings; the
+# repo→checkout map falls back to the sibling convention (`<project>/../<repo-last-
+# segment>`) when a repo_spec is unmapped, so most setups need no entries.
+[publisher]
+fix_branch_pattern = "fix/{id}-{slug}"
+feature_branch_pattern = "enhancement/{id}-{slug}"
+# The remote the fix branches off. A fork branches off `upstream` and pushes to `origin`;
+# an own-repo target has only `origin`.
+base_remote = "origin"
+
+[publisher.checkouts]
+# "<org/repo>" = "../<checkout-dir>"   # only the exceptions to the sibling default
+
+# Result-bundle recording — `nl-shell-pdca record [<ids>…]` commits the bundles whose
+# cycle is OVER (COMPLETE / DISCONTINUED / RESOLVED) to THIS instance repo as one batch
+# commit. Publish also triggers it. Enable it only if this instance versions results/.
+# [records]
+# mode = "commit"            # off (default) | commit | pr
+# branch = "records/{date}"                                # pr mode: the pushed branch
+# subject = "chore(records): record {n} result bundle(s)"  # {n}, {ids}, {date}
+# issue = "ask"              # pr mode: the tracker issue the batch PR references —
+#                            # "ask" prompts when interactive (a headless run records
+#                            # the commit only, and says so), or a literal number
+
+# The model leaves (docs 03 §Implementation substrate). mode = "stub" runs the offline
+# placeholders; mode = "command" runs `argv` as a subprocess with the leaf's prompt.
+# `interactive = true` hands the terminal to the human (a seeded REPL); a headless leaf
+# runs autonomously (`claude -p …`) and writes its artifact.
+# Set PDCA_LEAVES_MODE=stub to force stubs everywhere (CI / `make` determinism).
+#
+# Any leaf table below also takes `memory_max = "8G"` — its own memory bound, overriding
+# [driver].leaf_memory_max; `memory_max = "off"` opts it out. That includes the array
+# tables ([[leaves.advisory]], [[leaves.plan_advisory]]); variants and escalations inherit
+# the leaf they vary unless they set their own.
+#
+# Headless leaves ----------------------------------------------------------------
+# Do builder — writes patch.diff + test + build-notes.md:
+
+[leaves.builder]
+mode = "command"
+family = "codex"
+interactive = false
+# Role prompt: canonical body agents/builder.md, inlined for codex / resolved via
+# `--agent builder` for claude.
+agent = "builder"
+# Model pinned in argv (codex's `-m`) so the builder does not drift with the global
+# ~/.codex/config.toml default; `effort` maps to `-c model_reasoning_effort=…`.
+effort = "medium"
+argv = ["codex", "exec", "--sandbox", "workspace-write", "-m", "gpt-6.2-sol"]
+
+# A claude builder (this leaf, a variant or a rung of family "claude") runs in its Do output
+# directory, never this instance root, under a seed the driver writes there and hands it by
+# flag (`--setting-sources ""`, `--strict-mcp-config`, `--settings`, `--agents`): Claude
+# Code's sandbox on and fail-closed, no MCP server, writes only to the tree it edits, its
+# lane's git dir, the shared object store and its output directory; the bundle and this
+# instance root read-only to it (docs 04, "Where the claude builder runs"). It runs headless:
+# `--agents` is read from a file only under `-p`, so Do refuses one that is `interactive` or
+# has no `-p`. Do refuses its argv if it could undo that seed (an `--add-dir`, `--settings`,
+# `--setting-sources`, `--agents`, `--mcp-config`, `--dangerously-skip-permissions`, an
+# `mcp__…` tool in `--allowedTools`), and refuses to launch it on a host where the sandbox
+# cannot start — `nl-shell-pdca doctor` checks the same rows. On a host that cannot run it,
+# opt out: the builder keeps everything but the sandbox, and every Do says it ran unconfined.
+# Unconfined, a Do is refused when anything else writes the bundle root while it runs
+# (another lane, a sign-off in another shell; #1038), so run it serially: `[driver].lanes
+# = 1`, and no `PDCA_LANES` or `--lanes` above 1. It is refused before launch while a
+# symbolic link to a directory (a linked `completed/`) stands there (docs 04).
+# sandbox = false
+
+# Builder escalation ladder (2026-12-11) — the codex analog of wyrd-pdca's three tiers.
+# do_build picks the entry with the highest `min_iteration` <= the current attempt; each
+# entry inherits any field it omits from [leaves.builder] (family = codex, agent). The
+# model rides in argv (`-m`), NOT the `model` key — for builder entries that key is the
+# pin selector a brief names. Which backend ran each pass lands in loop-telemetry.json.
+# Tier 2 (attempts 2-4): same model, deeper effort (wyrd: opus medium -> xhigh).
+[[leaves.builder_escalation]]
+min_iteration = 2
+effort = "xhigh"
+argv = ["codex", "exec", "--sandbox", "workspace-write", "-m", "gpt-6.2-sol"]
+# Tier 3 (attempt 5 on): the strongest codex model at xhigh (wyrd: fable). No tier runs
+# at max/ultra.
+[[leaves.builder_escalation]]
+min_iteration = 5
+effort = "xhigh"
+argv = ["codex", "exec", "--sandbox", "workspace-write", "-m", "gpt-6.2-astra"]
+# Difficulty-routed builder variants — optional. Route the Do backend per bundle from the
+# brief's `Difficulty` field. Each entry's `when = {field, substring}` matches a brief
+# field; the FIRST match wins, an absent/unknown field falls back to [leaves.builder], and
+# the escalation ladder overrides the variant on iterate. Calibrate before you narrow:
+# confirm ~0 NEEDS-HUMAN on "low" bundles before routing them to a cheaper model.
+# A variant may also carry `model = "<name>"`, which a brief pins explicitly via
+# `- **Do model:** <name>`, overriding the `when` routing.
+# [[leaves.builder_variant]]
+# model = "frontier"
+# when = { field = "difficulty", substring = "high" }
+# argv = ["claude", "-p", "--agent", "builder", "--model", "opus", "--permission-mode", "auto", "--allowedTools", "Read,Edit,Write,Bash,Grep,Glob"]
+
+# The SPLITTER — interactive, invoked by `nl-shell-pdca split <id>`. Reads brief.md plus
+# the driver's size estimate and writes exactly ONE file, split-proposal.md: N child
+# slices, each a full draft brief with `Depends on:` / `Conflicts with:` naming its
+# siblings, so independent children run in one parallel wave and dependent ones stack.
+#
+# It proposes seams and never cuts them. `nl-shell-pdca split <id> --accept` files one
+# tracker issue per child as a SUB-ISSUE of the parent, materializes a bundle each, and
+# continues into waves (`--ids 640,641` when the issues already exist). The parent issue
+# stays open until its children are done; `nl-shell-pdca cleanup --apply` then closes it.
+# A bundle already two splits deep is not split again without `--force`.
+[leaves.splitter]
+mode = "command"
+family = "codex"
+interactive = true
+agent = "splitter"
+effort = "high"
+argv = ["codex", "--sandbox", "workspace-write"]
+
+# The SIZER — judges how many INDEPENDENTLY SHIPPABLE outcomes a brief describes, which
+# the structural estimator cannot. Advisory: its verdict can only RAISE the driver's size
+# band, never lower it. It reads brief.md and must WRITE sizing.json (workspace-write).
+[leaves.sizer]
+mode = "command"
+family = "codex"
+interactive = false
+agent = "sizer"
+effort = "medium"
+argv = ["codex", "exec", "--sandbox", "workspace-write"]
+
+# Escalation on the sizer's OWN first-pass verdict: a `watch` or low-confidence answer
+# re-runs it once on a stronger model.
+#
+# [[leaves.sizer_escalation]]
+# on_band = ["watch"]
+# on_confidence = ["low"]
+# effort = "medium"
+# argv = ["claude", "-p", "--agent", "sizer", "--allowedTools", "Read", "Write", "--model", "sonnet"]
+
+# Check reviewer (advisory; build-notes withheld via a sandbox). Cross-vendor
+# decorrelation is the ideal — a DIFFERENT family from the builder (INTEGRATION §4).
+# Policy: every leaf runs on codex EXCEPT the cross-vendor reviews (this reviewer, the
+# [[leaves.advisory]] lenses and the [[leaves.plan_advisory]] brief review), which stay
+# on claude so they judge codex output from a different vendor.
+[leaves.reviewer]
+mode = "command"
+family = "claude"
+interactive = false
+# Role prompt: canonical body agents/reviewer.md, resolved via `--agent reviewer`
+# for claude / inlined for codex.
+agent = "reviewer"
+# Read/execute-only tools; the role prompt forbids writing the fix it judges.
+argv = ["claude", "-p", "--agent", "reviewer", "--permission-mode", "auto", "--allowedTools", "Read,Bash,Grep,Glob"]
+
+# Interactive leaves — the human-in-the-loop touch points (Plan, Sign-off, Act, and the
+# splitter) hand the terminal to a seeded model+human REPL. Claude gets a
+# `claude --agent <name>` REPL; codex gets a `codex` TUI (workspace-write) with the role
+# prompt (agents/<name>.md) inlined via the `agent` key.
+#
+# REMOTE CONTROL — `--remote-control` lets you answer a Claude interactive leaf from
+# another device instead of the terminal the flow runs in. APPEND it to the leaf's own
+# argv line (your shell's setting doesn't reach the subprocess) — do not add a second
+# `argv = [...]`, which is a duplicate key once uncommented. NEVER put it last:
+# the driver appends the seed prompt after argv, and `--remote-control` takes an optional
+# name, so as the last token it swallows the prompt. The same holds for any flag with an
+# optional value. The device must be enrolled first (`/login`).
+# CLAUDE-ONLY, and interactive-only: the headless builder/reviewer must NOT carry it — it
+# starts an interactive session and they have no human to reach.
+#
+#   argv = ["claude", "--remote-control", "--agent", "signoff",
+#           "--permission-mode", "auto"]
+#
+# Planning, sign-off, Act and the splitter all run on Codex (only the reviews are claude).
+# Unset model values use the selected CLI's configured default.
+[leaves.planner]
+mode = "command"
+family = "codex"
+interactive = true
+agent = "planner"
+effort = "high"
+argv = ["codex", "--sandbox", "workspace-write"]
+
+[leaves.signoff]
+mode = "command"
+family = "codex"
+interactive = true
+agent = "signoff"
+effort = "high"
+argv = ["codex", "--sandbox", "workspace-write"]
+
+[leaves.act]
+mode = "command"
+family = "codex"
+interactive = true
+agent = "act"
+argv = ["codex", "--sandbox", "workspace-write"]
+
+# Publisher — Check's closing step, headless: writes commit-msg.txt + pr-description.md
+# (the git/draft-PR mechanics are deterministic code in pdca_harness.publish). A non-claude
+# publisher gets the driver's `gh` STOP-shim (guard.py) since it has no PreToolUse hook.
+[leaves.publisher]
+mode = "command"
+family = "codex"
+interactive = false
+agent = "publisher"
+effort = "medium"
+argv = ["codex", "exec", "--sandbox", "workspace-write"]
+
+
+# FAMILY PROFILES (vendor neutrality). Every vendor-CLI-specific behavior is DATA
+# (pdca_harness.families): how to stream, how to grant an extra read dir, how a role
+# prompt is injected, whether the CLI finds its config from its cwd (then a Do builder of it
+# is run from the Do output directory, never the harness root), whether it has
+# its own STOP-discipline hook. Built-ins ship for claude / codex / gemini / generic /
+# other; any UNKNOWN family name falls back to generic (prompt on stdin, no vendor flags),
+# and a non-claude BUILDER automatically gets the driver's `gh` PATH-shim guard —
+# the same builder_guard.py rules as claude's PreToolUse hook, vendor-neutrally.
+# A Check leaf the harness confines (docs 05, "The leaf sandbox") ignores these tables.
+# Override or extend per instance; adding a vendor is config, not a driver change:
+# [families.mycli]
+# grounding_flag = "--include-directories"   # "" ⇒ env-only ($PDCA_TARGET/$PDCA_WORKTREE)
+# role_injection = "inline"                  # "flag" | "inline" | "none"
+# stream_argv = []                           # flags for a live tool-use stream, if any
+# cwd_discovery = false                      # true ⇒ Do runs it from its output dir, unconfined
+# native_guard = false                       # true ⇒ skip the driver's gh PATH shim, except
+#                                            # for a cwd_discovery Do builder, whose own hook
+#                                            # is not found from its output dir
+# temp_roots_off_argv = []                   # flags taking /tmp and $TMPDIR out of the CLI's
+#                                            # own sandbox; a list of strings (#1031). codex
+#                                            # ships the two sandbox_workspace_write.exclude_*
+#                                            # = true overrides; a codex Do builder's argv,
+#                                            # these included, is read for its confinement
+#
+# Any leaf may also carry, mapped through its family's profile (explicit argv wins):
+#   agent  = "reviewer"   # role prompt: canonical body is agents/<name>.md. Claude passes
+#                         # `--agent <name>` (reads .claude/agents/<name>.md, the frontmatter
+#                         # wrapper generated from that body); inline families read the
+#                         # agents/<name>.md body and prepend it to the task prompt
+#   model  = "<id>"       # → the profile's model_flag (claude --model, codex/gemini -m)
+#   effort = "high"       # → the profile's effort_argv mapping
+#
+# Example: a Gemini CLI advisory reviewer (grounded via --include-directories, role
+# prompt inlined — no claude machinery needed):
+# [[leaves.advisory]]
+# id = "gemini"
+# role = "correctness bugs introduced by the patch"
+# mode = "command"
+# family = "gemini"
+# agent = "code-review"
+# argv = ["gemini", "--yolo"]
+
+# Advisory reviewer leaves — an OPEN list. The `reviewer` leaf judges fix ADEQUACY; add
+# role-distinct ADVISORY reviewers here for other lenses. Each writes
+# check-advisory-<id>.md; its `- NEEDS-HUMAN —` findings route into SUMMARY §6. Always
+# advisory — never gates. Prefer a `family` distinct from the builder AND the reviewer.
+# `when = { field = "<brief field>", substring = "<v>" }` runs it only when that brief
+# field matches — omit to always run.
+# [[leaves.advisory]]
+# id = "code-review"
+# role = "correctness bugs introduced by the patch + reuse/simplification/efficiency cleanups"
+# mode = "stub"
+# family = "claude"
+# argv = ["claude", "-p", "--agent", "code-review", "--permission-mode", "auto", "--allowedTools", "Read,Bash,Grep,Glob"]
+# when = { field = "review depth", substring = "deep" }
+#
+# The ADVERSARIAL reviewer tries to REFUTE the red→green evidence and the reviewer's
+# verdict (defaulting to "refuted" when uncertain). Runs on every bundle (no `when`): a
+# self-reported difficulty field must not route a patch away from the review that would
+# catch the mis-rating.
+[[leaves.advisory]]
+id = "adversary"
+role = "refute the red→green evidence and the reviewer's verdict; find the input that breaks the fix"
+mode = "command"
+family = "claude"
+argv = ["claude", "-p", "--agent", "adversary", "--permission-mode", "auto", "--allowedTools", "Read,Bash,Grep,Glob"]
+
+# The SECURITY lens reads the patch the way an attacker would — who controls each input the
+# diff touches, what they gain — and rates findings against nl-shell's own threat model
+# ($PDCA_TARGET/.oss-scanner/threat_model.md). nl-shell runs model-proposed commands,
+# passes sudo through, and feeds command output back to a model.
+#
+# ALWAYS ON (no `when`), for the same reason as the adversary. A patch that touches no
+# attacker-reachable input gets a one-line verdict, so the cost stays small.
+[[leaves.advisory]]
+id = "security-review"
+role = "security: what an attacker controlling the patch's inputs could do, rated against the target's threat model"
+mode = "command"
+family = "claude"
+argv = ["claude", "-p", "--agent", "security-review", "--permission-mode", "auto", "--allowedTools", "Read,Bash,Grep,Glob"]
+
+# Advisory-selection policy. Unset ⇒ every advisory leaf whose `when` matches runs.
+# `vendor-complement` treats the [[leaves.advisory]] list as a VENDOR POOL and runs the
+# SINGLE leaf whose `family` differs from the builder that actually ran (from the bundle's
+# loop-telemetry.json). Declare one differently-`family` entry per vendor (same `role`); if
+# none differs it falls back to the first applicable leaf and files a §6 NEEDS-HUMAN.
+# [leaves.advisory_selection]
+# mode = "vendor-complement"
+
+# Plan-beat advisory reviewers — the same open-list mechanism at PLAN: right after the
+# planner writes brief.md, each [[leaves.plan_advisory]] leaf reviews the BRIEF as an
+# ANTAGONIST: wrong root-cause framing, an unverifiable success criterion, hidden scope, an
+# unresolvable target/dependency, ignored tracker context. Findings go to
+# plan-advisory-<id>.md; the planner then gets ONE bounded revision pass, and
+# plan-advisory-benefit.json records whether it paid off (SUMMARY §10). With the selection
+# below, the driver runs the single leaf whose family differs from the PLANNER's.
+#
+# `--allowedTools` deliberately leaves out `Write`: `auto` mode already lets it write in its
+# own working directory, and pre-approving Write would allow it on EVERY path.
+[[leaves.plan_advisory]]
+id = "plan-reviewer"
+role = "refute the brief: wrong root cause, untestable success criterion, hidden scope"
+mode = "command"
+family = "claude"
+argv = ["claude", "-p", "--agent", "plan-reviewer", "--permission-mode", "auto", "--allowedTools", "Read,Bash,Grep,Glob"]
+#
+# [leaves.plan_advisory_selection]
+# mode = "vendor-complement"   # anchor: the PLANNER family (the brief's author)
+
+# Every claude Check leaf (the reviewer, each advisory; one with no `family` is claude) ALWAYS
+# runs under the policy the harness seeds into its temp cwd, whether or not this table sets
+# anything (#936): (0) to (2) below and the credential reads denied, so every one pays the cost
+# of (2). Its argv must be a shape docs 05 lists ("The leaf sandbox"), or the leaf is NOT run.
+# The keys below only add grants on top.
+#
+# Sandbox exemptions for the Check leaves (issue #276). The reviewer / advisory leaves run
+# under Claude Code's sandbox, which denies the DOCKER SOCKET. So a conformance gate that
+# brings up a live cluster (`docker compose` → etcd / TiKV / FDB) is permission-denied inside
+# the leaf EVEN ON A DOCKER-CAPABLE HOST: the runtime leg skips, its evidence can never be
+# earned at Check, and it defers to a human-run confirmer on every bundle — the process turns
+# burdensome exactly where it should be mechanical.
+#
+# List those commands here and ONLY THEY run outside the sandbox. Every other Bash line the
+# leaf writes stays fully confined. This is deliberately NOT a socket-wide grant: opening all
+# unix sockets would let ANY command the leaf runs reach the docker daemon, and a root-owned
+# daemon (the common setup — check `ls -l /var/run/docker.sock`) is effectively root on the
+# host. Name the command; don't open the socket.
+#
+# Match the command you actually gate on, as precisely as you can — this is a capability, so
+# a loose pattern (`docker *`) hands the leaf far more than a specific one.
+#
+# "ONLY THEY" is ENFORCED, not merely intended — it takes three things, because a list of names
+# on its own bounds nothing:
+#   0. There must BE a sandbox. `sandbox.enabled` defaults to FALSE, and (2) below drops your
+#      user-scope settings — where an operator's `enabled = true` normally lives — so without
+#      seeding it, bounding the exemption would REMOVE the sandbox it claims to bound, and
+#      EVERY command would escape. Nor does the sandbox fail closed on its own: with its
+#      dependencies (bubblewrap, socat) missing it DISABLES itself, warns, and runs everything
+#      unconfined. So the harness seeds `enabled = true` AND `failIfUnavailable = true` (which
+#      only has effect when enabled is true), and the leaf REFUSES to start rather than run
+#      unconfined. `nl-shell-pdca doctor` checks those dependencies before a run (required rows) — run it.
+#   1. The harness seeds `allowUnsandboxedCommands = false` beside the list. Claude Code
+#      defaults it to TRUE, and while true the model may retry ANY sandbox-denied command with
+#      `dangerouslyDisableSandbox` and have it run unconfined.
+#   2. The leaf runs with `--setting-sources project`, so it loads ONLY the settings the
+#      harness seeds. Array settings CONCATENATE across scopes, and the union is monotonic —
+#      nothing can remove what a lower scope added — so YOUR OWN `~/.claude/settings.json`
+#      `excludedCommands` (your interactive exemptions) would otherwise merge straight into the
+#      leaf, and this list would be a floor rather than a ceiling.
+#
+# THE ONE SCOPE THE HARNESS CANNOT BOUND: enterprise managed policy. `--setting-sources` excludes
+# user and local settings, but Claude Code ALWAYS loads `managed-settings.json` regardless — and
+# arrays only ever concatenate. So a managed policy carrying `sandbox.excludedCommands` widens the
+# leaf's exemption and NOTHING the harness can do will narrow it. The list is a ceiling with
+# respect to YOUR settings, not your ORGANISATION's. If your org sets one, read it before relying
+# on this boundary.
+#
+# The cost of (2): the leaf no longer reads your user-scope settings at all. If your AUTH lives
+# there (`apiKeyHelper`, or `env.ANTHROPIC_API_KEY`), move it into the environment or the leaf
+# will fail to start. It fails loudly, and the error lands in the bundle's `*.error.log`.
+#
+# Claude-family leaves only: codex does not read the settings the harness seeds, so it can be
+# given neither a per-command exemption nor the confinement that bounds one. The harness REFUSES
+# this key there rather than hand out an unbounded grant — use `network_access` below instead.
+#
+# HARDENING: a rootless daemon (podman, or rootless dockerd) makes socket access user-level
+# rather than root-level, which de-fangs the whole class of risk. Prefer it where you can.
+#
+# Empty (the default) ⇒ no exemptions; the leaf is fully sandboxed and a Docker-backed leg
+# will skip and defer to a human (today's behaviour).
+#
+# ALL the sandbox keys live under the ONE `[leaves.sandbox]` table below — see `network_access`
+# and `posture_reason`, documented next. They are independent, but TOML forbids declaring the
+# same table twice, so uncomment the header ONCE and put every key you use under it.
+
+# `network_access` — the CODEX-shaped grant, and the only way a codex leaf reaches Docker.
+#
+# codex's `--sandbox workspace-write` has no per-command escape, and its refusal of the docker
+# socket is NOT a filesystem denial: a relayed socket in a directory codex can write is refused
+# just the same. It is the seccomp/network layer. So no path grant fixes it — only opening that
+# layer does. It also reaches api.github.com, settling the reviewer's prior-art check (#277).
+#
+# THE TWO GRANTS HAVE DIFFERENT SHAPES, and neither is strictly tighter — which is exactly why
+# this is a SEPARATE key. Naming a command never implies the network grant:
+#
+#   claude  unsandboxed_commands  a NAMED command leaves the sandbox entirely (filesystem too);
+#                                 every other command stays confined.
+#   codex   network_access        the SOCKET/NETWORK layer opens for EVERY command in the leaf
+#                                 (no per-domain scoping); the FILESYSTEM stays confined for
+#                                 every command.
+#
+# `unsandboxed_commands` promises "ONLY THEY run outside the sandbox" — a promise this grant
+# would not keep, since it frees the network for every command the leaf writes. So opt into each
+# one deliberately. Both are moot against a ROOT-OWNED daemon: anything that can talk to that
+# socket can start a container with `-v /:/host`, so codex's retained filesystem confinement
+# buys little there. Rootless is the real answer for either family.
+#
+# false (the default) ⇒ the codex leaf's network stays closed; a Docker-backed leg skips and
+# defers to a human (today's behaviour).
+#
+# `posture_reason` — WHY you accept a reviewer sandbox weaker than the harness's own (#917).
+# `nl-shell-pdca doctor` gives each command-mode reviewer, advisory and plan advisory a
+# "reviewer sandbox posture" row, judged as the run spawns it. A leaf the harness does not
+# confine (codex, gemini, an argv shape docs 05 does not list), or one either key above widens,
+# is a REQUIRED failure there until this records why; the row is then a WARN quoting it, which
+# `doctor --strict` still fails on. One reason for the whole instance. A leaf the harness will
+# not spawn stays required whatever it says, and so does a claude plan advisory while the flow's
+# environment sets CLAUDE_CODE_RESTRICTED or NODE_OPTIONS (docs 05). A non-string or blank value
+# counts as absent.
+#
+# ONE table, ALL its keys — uncomment only the lines you need. A second `[leaves.sandbox]` header
+# makes tomllib refuse the file ("Cannot declare ('leaves','sandbox') twice") and the driver
+# will not start at all (PR #292 review). Also note `network_access` must be the UNQUOTED
+# boolean `true`; a quoted "true"/"false" is rejected and the grant stays closed.
+# [leaves.sandbox]
+# unsandboxed_commands = ["cargo xtask fdb-conformance", "cargo xtask etcd-conformance"]  # claude
+# network_access = true                                                                    # codex
+# posture_reason = "Docker conformance gate needs the socket; see ADR-0007"                # doctor
+
+# Doctor rows (`nl-shell-pdca doctor`) — optional. The doctor derives its main checks from
+# this file (every command leaf's CLI + auth, gh, bundle root, notes_cmd); declare
+# INSTANCE-specific prerequisites here as data, the same pattern as [[gates.checks]].
+#
+# The built-in workspace section also WARNs when free disk space under the project root
+# drops below [doctor].min_free_gb GiB (issue #297 — quota exhaustion mid-gate produces
+# an arbitrary failing test name, misattributed to the patch). 0 disables the row.
+# It also WARNs, per clone the harness commits into (this repo and each target checkout),
+# when the secret guard that clone's default branch ships (.secret-guard/activate.sh) is not
+# active there, or any artifact it installed differs from what that script writes in a dry
+# run (stale, modified, symlinked); the hint is the activation command. The dry run needs
+# pre-commit on PATH. Run doctor as the user that runs the driver: hooks belong to that
+# user's clones.
+# [doctor]
+# min_free_gb = 10.0
+# Each cmd runs from the project root; exit 0 = OK. A row a brief's `External
+# dependencies` token names is ALSO executed by the pre-dispatch dependency guard
+# ([driver].dependency_guard, default "hold"): a non-zero exit holds that bundle before
+# Do dispatches, quoting the row's hint. Keep detect cmds cheap and side-effect-free: a
+# probe is a read, never a provisioning step. Fields:
+#   group     optional section header the row prints under (e.g. "engine")
+#   level     status when the cmd FAILS — "WARN" for optional, default "MISSING"
+#   required  a failing required row makes the doctor exit non-zero
+#   per_lane  expand the row once per [driver].lane: {lane} → 0..lanes-1,
+#             {lanes} → the count (nothing when lanes ≤ 1). {lanes} substitutes
+#             in every row, so a hint can read "make worktrees LANES={lanes}".
+# [[doctor.checks]]
+# group = "engine"
+# id = "docker"
+# cmd = "docker info"
+# hint = "https://docs.docker.com/engine/install/ — the gates run in a container"
+# level = "WARN"
+# [[doctor.checks]]
+# group = "workspace"
+# id = "lane worktrees lane{lane}"
+# cmd = "test -e ../repo-lane{lane}/.git"
+# hint = "make worktrees LANES={lanes}"
+# per_lane = true
+# level = "WARN"
+
+# --- nl-shell-pdca's rows ------------------------------------------------------------
+[[doctor.checks]]
+group = "target"
+id = "sibling checkout ../nl-shell"
+cmd = "test -e ../nl-shell/.git"
+hint = "git clone https://github.com/getwyrd/nl-shell.git ../nl-shell"
+required = true
+
+[[doctor.checks]]
+group = "target"
+id = "target test suite (C4/T3 gates)"
+cmd = "test -f ../nl-shell/pyproject.toml && test -d ../nl-shell/tests"
+hint = "the gates run nl-shell's pytest suite; it exists from nl-shell#9 (M0.1) on — then re-run make install"
+level = "WARN"
+
+[[doctor.checks]]
+group = "target"
+id = "threat model (security-review leaf)"
+cmd = "test -f ../nl-shell/.oss-scanner/threat_model.md"
+hint = "the security-review advisory leaf rates every patch against it; restore it in nl-shell"
+level = "WARN"
+
+[[doctor.checks]]
+group = "engine"
+id = "pytest importable (.venv)"
+cmd = ".venv/bin/python3 -c 'import pytest'"
+hint = "make install — [install].extra_bootstrap installs nl-shell's deps + pytest into .venv"
+required = true
+
+[[doctor.checks]]
+group = "engine"
+id = "nl-shell runtime deps (.venv)"
+cmd = ".venv/bin/python3 engine/scripts/check-target-deps.py"
+hint = "make install — re-run it whenever nl-shell's pyproject.toml gains a dependency (checks every runtime + dev dependency listed there, with its version floor)"
+level = "WARN"
+
+[[doctor.checks]]
+group = "engine"
+id = "pdca CLI resolvable (T4 row)"
+cmd = "./scripts/pdca --help"
+hint = "make install — or point $PDCA_CLI at the CLI; ./scripts/pdca resolves venv -> src -> PATH"
+required = true
+
+[[doctor.checks]]
+group = "target"
+id = "reference VM (C7 slices: sudo, VM tests)"
+cmd = "virsh -c qemu:///session dominfo nl-shell-26.04 >/dev/null 2>&1 || virsh -c qemu:///system dominfo nl-shell-26.04 >/dev/null 2>&1"
+hint = "nl-shell M1.1 (#22) builds the VM 'nl-shell-26.04'; needed only for slices whose brief declares `reference-vm` (INTEGRATION §11, C7)"
+level = "WARN"
+
+[[doctor.checks]]
+group = "target"
+id = "GPU (C7 slices: gpu-16gb)"
+cmd = "nvidia-smi -L >/dev/null 2>&1 || vulkaninfo --summary >/dev/null 2>&1 || rocminfo >/dev/null 2>&1 || ls /dev/dri/renderD* >/dev/null 2>&1"
+hint = "needed only for slices whose brief declares `gpu-16gb` (INTEGRATION §11, C7); a GPU render node counts, `apt install vulkan-tools` gives a precise check"
+level = "WARN"
+
+[[doctor.checks]]
+group = "target"
+id = "minisign"
+cmd = "minisign -v >/dev/null 2>&1"
+hint = "install the Ubuntu minisign package (sudo apt install minisign), or put the verified Minisign executable on PATH"
+level = "WARN"
+
+# Unicode Character Database 16.0.0 — the generator for nl-shell's vendored Unicode tables
+# (scripts/gen_unicode_tables.py) reads it; the tests do not.
+[[doctor.checks]]
+group = "target"
+id = "unicode-data"
+cmd = "grep -q '16.0.0' /usr/share/unicode/DerivedCoreProperties.txt && test -f /usr/share/unicode/PropList.txt && test -f /usr/share/unicode/UnicodeData.txt && test -f /usr/share/unicode/ScriptExtensions.txt && test -f /usr/share/unicode/Scripts.txt"
+hint = "sudo apt install unicode-data (Ubuntu 26.04 ships UCD 16.0.0); needed only for slices whose brief declares `unicode-data`"
+level = "WARN"
+
+[[doctor.checks]]
+group = "engine"
+id = "bash >= 4 (C4 gate uses mapfile)"
+cmd = "bash -c 'test \"${BASH_VERSINFO[0]}\" -ge 4'"
+hint = "install a modern bash"
+level = "WARN"
+
+# Libraries a bundle ADDS to nl-shell's pyproject.toml. `make install` reads the sibling
+# checkout's main, so it cannot install a dependency that exists only in a bundle's patch;
+# install it into .venv directly before the bundle's Do runs.
+[[doctor.checks]]
+group = "engine"
+id = "ptyprocess"
+cmd = ".venv/bin/python3 -c 'import ptyprocess'"
+hint = ".venv/bin/python3 -m pip install 'ptyprocess>=0.7' — nl-shell#10 (PTY session) adds it to pyproject.toml; make install picks it up once that merges"
+level = "WARN"
+
+[[doctor.checks]]
+group = "engine"
+id = "pyyaml"
+cmd = ".venv/bin/python3 -c 'import yaml'"
+hint = ".venv/bin/python3 -m pip install 'PyYAML>=6' — nl-shell#143 (prompts YAML) adds it to pyproject.toml; make install picks it up once that merges"
+level = "WARN"
+
+# The policy gate's parser (spec policy-gate/v1 §1.2): tree-sitter-bash, pinned in
+# nl-shell's pyproject.toml.
+[[doctor.checks]]
+group = "engine"
+id = "tree-sitter-bash"
+cmd = ".venv/bin/python3 -c 'import tree_sitter, tree_sitter_bash; tree_sitter.Language(tree_sitter_bash.language())'"
+hint = ".venv/bin/python3 -m pip install 'tree-sitter>=0.25' 'tree-sitter-bash>=0.25' — nl-shell#12 adds them to pyproject.toml; make install picks them up once that merges"
+level = "WARN"
+
+# The gate's walker at the version nl-shell#289 pins (ADR-0029). Once #289 merges,
+# `make install` installs it from nl-shell's pyproject.toml.
+[[doctor.checks]]
+group = "engine"
+id = "bashwalker-0.2.1"
+cmd = ".venv/bin/python3 -c 'import importlib.metadata as m; assert m.version(\"bashwalker\") == \"0.2.1\" and m.version(\"tree-sitter\") == \"0.27.0\"'"
+hint = ".venv/bin/python3 -m pip install 'bashwalker==0.2.1' 'tree-sitter==0.27.0' 'tree-sitter-bash==0.25.1'"
+level = "WARN"
+
+# The walk's work count (bashwalker#91, released in 0.2.1 and pinned by nl-shell#289):
+# `Walk.work` lets the gate give one budget to an outer walk and every nested one.
+# Named by the #284 / #285 briefs. Probed with the C4 interpreter.
+[[doctor.checks]]
+group = "engine"
+id = "bashwalker-work-count"
+cmd = ".venv/bin/python3 -c 'import importlib.metadata as m, bashwalker as b; assert m.version(\"bashwalker\") == \"0.2.1\" and m.version(\"tree-sitter\") == \"0.27.0\"; w = b.walk(\":\").work; assert type(w) is int and w > 0, w'"
+hint = ".venv/bin/python3 -m pip install 'bashwalker==0.2.1' 'tree-sitter==0.27.0' 'tree-sitter-bash==0.25.1' — the nl-shell#289 pin; make install picks it up from nl-shell's pyproject.toml"
+level = "WARN"
+
+# Test-only oracle for the gate's differential parser test (spec policy-gate/v1,
+# Conformance). Never shipped.
+[[doctor.checks]]
+group = "engine"
+id = "shfmt"
+cmd = "shfmt --version"
+hint = "sudo apt install shfmt (3.12.0 in Ubuntu 26.04 universe) — nl-shell#12 differential parser test"
+level = "WARN"
+
+# Host kernel properties the PTY session tests rely on: the outside checks read /proc for
+# the session's own bash, and the session refuses to start healthy when TIOCSTI keystroke
+# injection is allowed.
+[[doctor.checks]]
+group = "target"
+id = "proc-syscall"
+cmd = "test -r /proc/self/syscall && test -d /proc/self/fd"
+hint = "Linux with /proc mounted is required for the nl-shell#101 session tests"
+level = "WARN"
+
+[[doctor.checks]]
+group = "target"
+id = "tiocsti-off"
+cmd = "test \"$(cat /proc/sys/dev/tty/legacy_tiocsti 2>/dev/null)\" = 0"
+hint = "sudo sysctl -w dev.tty.legacy_tiocsti=0 (kernel >= 6.2; Ubuntu 26.04 default) — nl-shell#101"
+level = "WARN"
+
+[[doctor.checks]]
+group = "target"
+id = "ptrace-scope"
+cmd = "test \"$(cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null)\" -ge 1"
+hint = "sudo sysctl -w kernel.yama.ptrace_scope=1 (Ubuntu default) — nl-shell#101, #137"
+level = "WARN"
+
+[[doctor.checks]]
+group = "engine"
+id = "pyyaml"
+cmd = ".venv/bin/python3 -c 'import yaml'"
+hint = ".venv/bin/python3 -m pip install 'PyYAML>=6' — nl-shell#16 (prompts YAML) adds it to pyproject.toml; make install picks it up once that merges"
+level = "WARN"
+
+# The Unicode Character Database files the character-safety slice generates its vendored
+# tables from (build only — the tests read the generated module, not these). Must match
+# Python's unicodedata version (16.0.0 on Python 3.14).
+[[doctor.checks]]
+group = "engine"
+id = "unicode-data"
+cmd = "test -f /usr/share/unicode/DerivedCoreProperties.txt && test -f /usr/share/unicode/PropList.txt && test -f /usr/share/unicode/Scripts.txt && test -f /usr/share/unicode/ScriptExtensions.txt"
+hint = "sudo apt install unicode-data (16.0.0 on Ubuntu 26.04, matching Python 3.14's unicodedata) — nl-shell#16 character-safety slice"
+level = "WARN"
+
+# Deterministic Check gates (docs 04). Each check runs a shell command; it PASSES
+# iff the command exits 0. `scope = "repo"` runs against the working tree (and is
+# what CI re-runs via `nl-shell-pdca gates --working-tree`); `scope = "bundle"` needs the
+# bundle/patch context ($PDCA_BUNDLE is exported) and runs only locally. The
+# SAME commands run for the local driver and CI.
+# With worktree isolation on ([driver].worktree), $PDCA_WORKTREE is also exported —
+# the isolated tree Do edited; a bundle-scoped gate should test THAT, not the host
+# checkout (e.g. `cd "$PDCA_WORKTREE" && <run the test>`).
+#
+# TARGET-AWARE SELECTION (optional). A check may carry `target` — a label or a LIST;
+# it runs iff its labels are a SUBSET of the bundle's label set (subset = AND). The
+# bundle is classified from its brief on two axes:
+#   * PRIMARY (mutually exclusive, e.g. core vs addon): `[gates.target_match]` maps a
+#     label → substring matched (case-insensitively) against "Repo + branch target",
+#     `target_default` is used when none match.
+#   * FLAGS (additive, e.g. frontend): `[gates.target_flags]` maps a label →
+#     {field, substring} matched against ANY brief field (a bare string ⇒ the
+#     "Repo + branch target" field).
+# Unset ⇒ no filtering (every gate runs). E.g. skip core suites on an addon-only fix,
+# and run a GUI/E2E gate only for a *frontend* change (core OR addon):
+#   [gates]
+#   target_default = "core"
+#   [gates.target_match]
+#   addon = "addons-source"
+#   [gates.target_flags]
+#   frontend = { field = "surfaces", substring = "gui" }
+# then tag gates: core suite `target = "core"`, addon suite `target = "addon"`, GUI
+# smoke `target = "frontend"`, an addon-in-GUI E2E `target = ["addon", "frontend"]`.
+# `nl-shell-pdca gates --working-tree` (no bundle) is never filtered, so the CI re-gate is unaffected.
+#
+# While `checks` is empty the driver uses built-in all-PASS stubs. Gate commands live
+# in the verification engine under `engine/` (see engine/README.md). Examples:
+#
+# C4 — the per-fix CORRECTNESS gate (bundle-scoped, GATING). Applies the bundle's
+# patch.diff and runs ONLY its test, asserting red-without-fix / green-with-fix.
+#
+# The base a per-fix verifier resets to (`$PDCA_BASE` / `$PDCA_VERIFY_BASE` /
+# `$PDCA_BRIEF_BASE`) is exported ONLY to the verifier row: one with
+# `verifies_base = true`, or, undeclared, one whose `tier` is "C4".
+# [[gates.checks]]
+# id = "C4-verify"
+# tier = "C4"
+# label = "fix verified: test red pre-fix, green post-fix"
+# cmd = "./engine/scripts/run-verify.sh"
+# gating = true
+# scope = "bundle"
+#
+# T3 — a whole-suite runtime gate on the UNMODIFIED tree. Ship it ADVISORY
+# (gating = false) until the suite is green-baseline: a pre-existing failure would
+# make every bundle red.
+# [[gates.checks]]
+# id = "T3-suite"
+# tier = "T3"
+# label = "runtime: whole test suite (baseline)"
+# cmd = "./engine/scripts/run-suite.sh"
+# gating = false
+# scope = "repo"
+#
+# A C5 ADVISORY check: does the bundle's shipped test exercise PRODUCTION, or a
+# hand-ported copy? The script asserts each added test file imports the production
+# package (PDCA_PROD_PACKAGE); when it can't confirm, it declares itself UNVERIFIABLE →
+# SUMMARY §6.
+# [[gates.checks]]
+# id = "C5-prod-path"
+# tier = "C5"
+# label = "test exercises the production path (not a copy)"
+# cmd = "PDCA_PROD_PACKAGE=yourpkg python3 scripts/checks/test_exercises_production.py"
+# gating = false
+# scope = "bundle"
+#
+# GATING POLICY: default a tier to ADVISORY (gating = false). The per-fix C4 (red→green)
+# is the one gate that ships gating = true — other tiers audit code the current fix did
+# not introduce. Promote a tier once its targets are clean: give a check
+# `promote_after = N` and `nl-shell-pdca gates --promotions` lists the advisory checks
+# that passed in their N most-recent frozen cycles (you flip `gating`). For
+# interface/E2E, gate a SMOKE test, not the full suite. Cite each tier's rules back to
+# docs/INTEGRATION.md §4.
+#
+# TIMEOUTS. Give a row `timeout_secs = N` (wall-clock seconds), and/or set a fallback:
+#   [gates]
+#   default_timeout_secs = 3600  # one hour, for every row without its own bound
+# On expiry the command's process group is terminated and the row is recorded
+# UNVERIFIABLE → SUMMARY §6. `timeout_secs = 0` opts a row out of the fallback;
+# nothing configured ⇒ unbounded.
+#
+# CONFIRM-ONCE. At Check, a GATING row that fails is re-run once before it is recorded.
+# Fail→pass is recorded `pass` + `flaky = true` and becomes a HUMAN item in §6;
+# fail→fail stays `fail`. Only Check confirms. On by default:
+#   [gates]
+#   confirm_gating_fail = false   # turn it off for every row
+# or per row: `confirm_fail = false`. A model-backed gate row SHOULD set
+# `confirm_fail = false` — a second run is a fresh sample, not a re-check.
+#
+# DELEGATED GATES. If the project single-sources its gates in its own runner, point
+# `runner` at it and give each check a bare `subcmd`; PDCA runs `<runner> <subcmd>`.
+# A full `cmd` (e.g. `cmd = "cargo xtask ci"`) still works for wholesale delegation.
+[gates]
+
+checks = [
+  # T4 Contribution — lint the publisher's two artifacts: the PR body must open with a
+  # `**User impact:**` line and both commit-msg.txt + pr-description.md must carry the
+  # tracker id. Before the artifacts exist, `contribcheck` declares a deferral
+  # (`PDCA-DEFERRED:`, exit 0) and `nl-shell-pdca publish` hard-gates T4 after drafting
+  # them (under `--no-issue`, only the tracker-id requirement is dropped).
+  # Gating is right here — this audits THIS cycle's own contribution artifacts.
+  # `at_publish` — whether publish re-runs this row before pushing; defaults on for
+  # bundle-scoped T4 rows. A whole-diff model review at T4 should set `at_publish = false`.
+  # nl-shell's gates (engine/README.md). C4 proves THIS bundle's test red without the fix and
+  # green with it (pytest, judged by exit code AND tests actually run). T3 runs the whole
+  # suite and is GATING: nl-shell's suite is green, so a red here came from this bundle.
+  # T4 goes through scripts/pdca so it resolves this checkout's CLI whether or not
+  # .venv/bin is on PATH.
+  { id = "C4-verify", tier = "C4", label = "fix verified: bundle test red pre-fix, green post-fix (pytest)", cmd = "./engine/scripts/run-verify.sh", gating = true, scope = "bundle" },
+  { id = "T3-suite", tier = "T3", label = "runtime: the whole nl-shell pytest suite on the patched worktree", cmd = "./engine/scripts/run-suite.sh", gating = true, scope = "bundle" },
+  { id = "T4-contribution", tier = "T4", label = "PR body has a user-impact opener + tracker id in both artifacts", cmd = "./scripts/pdca contribcheck", gating = true, scope = "bundle" },
+  # Advisory: a patch touching nl-shell's gate, PTY, sudo, taint, reader, logging or
+  # installer code (or their specs) without updating the threat model lands in SUMMARY §6.
+  { id = "T2-threat-model", tier = "T2", label = "security-relevant change also updates the threat model", cmd = "./engine/scripts/check-threat-model-touch.sh", gating = false, scope = "bundle" },
+]
+
+
+# Host-only CI parity. CI jobs the host runs on every PR that the gates above don't cover
+# (a spell-checker, a docs lint). The harness runs each FROM a reconstructed base +
+# patch.diff tree, twice:
+#   * at Check, as gate rows (tier "T4", bundle scope) — a red lands in SUMMARY §6;
+#   * in `nl-shell-pdca publish`, immediately before pushing, on the exact base commit the
+#     push will build on. ANY non-zero exit blocks the push (no branch, no PR) and is
+#     recorded in the bundle's host-ci.json.
+# A bare string is shorthand for { cmd = "..." }; a table row may also set id / label /
+# tier. `gating` is forced true.
+host_ci = [
+  { id = "host-docs", label = "host docs checks: immutability, checker tests, links, and ADR index", cmd = "bash -o pipefail -c 'set -euo pipefail; python3 -I -m unittest discover -s .github/docs-check -v; index=/tmp/pdca-host-docs-index-$$; test ! -e \"$index\"; trap \"unlink \\\"$index\\\" 2>/dev/null || true\" EXIT; export GIT_INDEX_FILE=$index; git read-tree HEAD; git apply --cached \"$PDCA_BUNDLE/patch.diff\"; base=$(git rev-parse HEAD); tree=$(git write-tree); patched=$(printf \"pdca host docs\\n\" | git -c user.name=PDCA -c user.email=pdca@invalid commit-tree \"$tree\" -p \"$base\"); git show \"${base}:scripts/docs_checks.py\" | python3 -I - immutability \"$base\" \"$patched\"; git show \"${base}:.github/docs-check/docs_links.py\" | python3 -I -; git show \"${base}:.github/docs-check/adr_index.py\" | python3 -I -'" },
+]
+
+# Reverse registry-consistency: every line a patch ADDS to one of these manifest files
+# must reference a path the SAME patch touches; otherwise the patch carries cross-bundle
+# contamination that won't apply to a clean base. `pattern` (optional) is a regex whose
+# first group extracts the path from a manifest line — omit for bare-path manifests.
+# [gates.registry_consistency]
+# files = ["po/POTFILES.in", "po/POTFILES.skip"]
+# # pattern = "^include (.+)$"
+#
+# Then wire it as a bundle-scoped gate (T2 Shape). `registry-check` reads $PDCA_BUNDLE:
+# [[gates.checks]]
+# id = "T2-registry-reverse"
+# tier = "T2"
+# label = "manifest lines reference only paths the patch touches"
+# cmd = "nl-shell-pdca registry-check"
+# gating = true
+# scope = "bundle"
