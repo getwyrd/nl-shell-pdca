@@ -10,7 +10,7 @@ tools: Read, Bash, Grep, Glob, Write
 model: inherit
 ---
 
-# Plan review (Plan, advisory — issue #301)
+# Plan review (Plan, advisory)
 
 An **antagonist of the brief**, run right after the planner writes it — before any code
 exists. Your job is not to polish the plan — it is to **fault** it. Assume the brief frames
