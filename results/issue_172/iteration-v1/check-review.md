@@ -1,0 +1,23 @@
+Issue #172 requires nl-shell to refuse unsafe or unverifiable TIOCSTI settings before Bash starts, including on restart, while preserving recovery and close behavior.
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | NEEDS-HUMAN | Confirm that #172 resolves the deferral in #154 without duplicating rejected work. `brief.md:20` records the path check for `src/nl_shell/session.py`, including #141 and no closed unmerged PRs. The single synthetic commit cannot independently establish that history. |
+| C2 Reproduction (red pre-fix) | PASS | With production stashed, both `1` and a missing file still launched Bash, and restart raised the spawn count from one to two. The same three assertions failed in the full base run (`tests/test_session.py:1384`, `tests/test_session.py:1408`, `gate-logs/C4-verify.log:115–119`). |
+| C3 Change | PASS | The PTY contract and glossary now cover refusal without a process, baseline or snapshot. The four changed paths match the lifecycle, tests and docs in scope (`brief.md:15`, `docs/design/specs/pty-protocol/v1.md:419–424`, `docs/design/architecture/10-quality-risks-glossary.md:71`). |
+| C4 Verification (red→green) | PASS | Restoring the patch took the five TIOCSTI cases from three failures to five passes. The full session file went from 185/188 on the base to 188/188 in the patched suite (`gate-logs/C4-verify.log:24–26`, `gate-logs/C4-verify.log:118–120`). |
+| C5 Causal adequacy | PASS | Refusal precedes rcfile, pipe and PTY creation, eliminating the opportunity for Bash to read input. I observed the old PID gone at the restart setting read (`src/nl_shell/session.py:692–695`, `src/nl_shell/session.py:728–747`). |
+| T1 Structure | PASS | A refused session reports the cause and stays idle. After close, both operations report a plain closed-session error. A fresh tracker prevents stale authority on restart (`src/nl_shell/session.py:693`, `src/nl_shell/session.py:705`, `src/nl_shell/session.py:996–1005`, `src/nl_shell/repl.py:248–249`). |
+| T2 Shape | NEEDS-HUMAN | Require the threat model to describe refusal before Bash starts. Its “one persistent bash” description omits sessions refused without a process, and the repository requires a same-PR security update (`.oss-scanner/threat_model.md:31`, `docs/design/architecture/02-constraints.md:36`, `gate-logs/T2-threat-model.log:10`). |
+| T3 Runtime | PASS | The frozen run passed 7,800 tests with two skips (`gate-logs/T3-suite.log:130`). Local socket restrictions produced 52 failures and one extra skip locally. The same 52 reader and client tests failed on the base (`tests/test_reader.py:291`, `tests/test_teacher_client.py:161`, `tests/test_teacher_endpoint.py:193`). |
+| T4 Contribution | N/A | The PR description is drafted after Check and the required contribution audit runs at publish (`gate-logs/T4-contribution.log:10`). The separate docs rerun passed all six tests, immutability, 94 links and 30 ADRs (`gate-logs/host-docs.log:18–23`). |
+| T5 Judgment | PASS | The spy delegates to real PTY creation. The tests distinguish refusal from closure, check cleanup and prove recovery by executing a command (`tests/test_session.py:1324–1328`, `tests/test_session.py:1354–1371`, `tests/test_session.py:1406–1428`). |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Decide whether session-level refusal and recovery meet the M0 need while user-facing explanation and restart prompts remain with #121. Users cannot run commands until a later restart passes the check (`brief.md:15`, `docs/design/specs/pty-protocol/v1.md:440–449`). |
+
+### Independent checks
+
+- I stashed only `src/nl_shell/session.py`, kept the new tests and ran `python3 -m pytest -q tests/test_session.py -k tiocsti` before and after restoring the stash. The restored diff matched `patch.diff` byte for byte. I also ran all session tests against the target's archived base with the patched test file.
+- The host had ptyprocess 0.7.0, readable `/proc/<pid>/syscall`, `legacy_tiocsti=0` and `ptrace_scope=1` (`brief.md:17`). A real Bash session ran `echo ok`. With a temporary settings file, six consecutive refusals left the original descriptor set intact. Returning the value to `0` let the next restart run `echo back` (`src/nl_shell/session.py:1407–1426`).
+- The local suite had 7,747 passes, 52 failures and three skips. The sandbox denied socket operations, including the IPv6 probe (`tests/test_teacher_client.py:595–598`). Rerunning the reader case and both teacher test files produced identical failed test names on both versions. The full-suite PASS relies on the frozen gate for that coverage.
+
+<!-- pdca:leaf-complete -->

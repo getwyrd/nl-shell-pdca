@@ -1,0 +1,19 @@
+fix(gate): Keep refusing a sudo feed behind a stdin redirect
+
+The gate refuses text piped into sudo, but adding a redirect that changes
+nothing, as in echo hi | sudo tee /etc/y </dev/stdin, switched the refusal
+off and left the command open to confirmation, although sudo still read
+the pipe. The same held for a redirect on a group around the command, and
+for exec sudo with a redirect.
+
+A pipe, here-string or here-document into sudo, su, pkexec or doas is now
+refused for typed input and proposals unless the redirect proves another
+stdin, for example </dev/null or a literal file path.
+
+The gate errs towards refusing, so some commands that do not hand sudo the
+pipe are now rejected too, such as echo hi | sudo ls <&2. A very long line
+that has both a pipe and such a command can also be rejected for its length
+sooner than before. Some ways of passing a feed on remain undetected; the
+spec and the threat model name them.
+
+Fixes #212

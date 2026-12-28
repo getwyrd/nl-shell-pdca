@@ -1,0 +1,375 @@
+diff --git a/.oss-scanner/threat_model.md b/.oss-scanner/threat_model.md
+index 5d5678c..574a0a5 100644
+--- a/.oss-scanner/threat_model.md
++++ b/.oss-scanner/threat_model.md
+@@ -32,6 +32,10 @@ user ─> REPL ─> command model (local) ─> policy gate ─> persistent bash
+   on a separate control channel (fd 3) that printed text can't reach; commands are sent
+   byte-identically (ADR-0014, spec `pty-protocol/v1`). Keystrokes are forwarded unlogged
+   while a command runs. Sudo passthrough additionally stops capture (ADR-0015).
++  At the first start and at every restart, nl-shell checks before it starts bash that the
++  kernel does not allow TIOCSTI (a process pushing input into its terminal as if it had been
++  typed). If the kernel allows it, or the setting cannot be read, no bash is started: the
++  session is degraded, has no process and refuses every command.
+ - **Quarantined reader**: a separate request to the same model server that reads raw
+   untrusted text and returns only fixed choices and validated names (ADR-0017, spec
+   `reader-schema/v1`). The command model never sees the raw text it read. Built in
+@@ -166,6 +170,12 @@ Trusted:
+   marks. Rejecting quoted text too is stricter than the policy-gate spec's "outside
+   quotes" (policy-gate v1 §1, step 1); it is a superset of that MUST-reject rule, so the
+   spec is unchanged, and #12, which has the bash parser, may relax it.
++- **No bash is started while the kernel allows TIOCSTI** (spec `pty-protocol/v1` §4.2).
++  Otherwise an unprivileged process on the session's terminal could push a command into the
++  waiting shell, and it would run with no confirm. `/proc/sys/dev/tty/legacy_tiocsti` must
++  hold `0`; a missing or unreadable file counts as allowed. The file is read once per start
++  or restart, so a setting that root changes while bash runs is not seen until the next
++  restart.
+ - **Completion and exit codes can't be forged by output** (control channel, ADR-0014).
+ - **Output rendering is filtered everywhere**: the mirrored PTY output, `:context` and
+   `:history` must not let printed text write the clipboard (OSC 52) or spoof nl-shell's
+diff --git a/docs/design/architecture/10-quality-risks-glossary.md b/docs/design/architecture/10-quality-risks-glossary.md
+index 37a7b70..c425c21 100644
+--- a/docs/design/architecture/10-quality-risks-glossary.md
++++ b/docs/design/architecture/10-quality-risks-glossary.md
+@@ -68,7 +68,7 @@ lands, it is canonical and this table points to it.
+ | **Control channel** | The pipe on fd 3 the PTY session writes start/done records and snapshots to; printed text can't reach it (ADR-0014) |
+ | **Confirm** | The user's explicit yes (or edit) before a non-read-only command runs |
+ | **Correction pair** | Training pair mapping an outdated habit to the target's way (initially 26.04) |
+-| **Degraded mode** | The session state nl-shell enters when the control channel misbehaves or its hooks were changed: no further command is sent to the session until it is restarted |
++| **Degraded mode** | The session state nl-shell enters when the control channel misbehaves, its hooks were changed or another session check fails: no further command is sent to the session until it is restarted. If the kernel allows TIOCSTI, nl-shell refuses before bash starts: the session is degraded and has no bash process |
+ | **Execution filter** | Keeping a training pair only if its command ran correctly in a fresh snapshot of the target's VM (initially 26.04) |
+ | **GGUF** | llama.cpp's model file format; one format for every GPU vendor |
+ | **Grounded generation** | The teacher writes training pairs from a tool's real man page, not from memory |
+diff --git a/docs/design/specs/pty-protocol/v1.md b/docs/design/specs/pty-protocol/v1.md
+index 4bc9436..1491bfb 100644
+--- a/docs/design/specs/pty-protocol/v1.md
++++ b/docs/design/specs/pty-protocol/v1.md
+@@ -30,7 +30,9 @@ handling (ADR-0015), or what captured output is used for (taint, ADR-0016).
+ 
+ ## Conventions
+ 
+-- *Session*: one bash process on a PTY, started by nl-shell, for the life of the REPL.
++- *Session*: one bash process on a PTY, started by nl-shell, for the life of the REPL. If
++  the TIOCSTI check made before bash is started fails (§4.2), the session is degraded and
++  has no process.
+ - *Control channel*: a pipe whose write end is file descriptor 3 in the session.
+ - *Record*: one line on the control channel, `\n`-terminated, fields separated by one
+   space, first field a one-letter type.
+@@ -39,8 +41,9 @@ handling (ADR-0015), or what captured output is used for (taint, ADR-0016).
+ 
+ ### 1. Starting the session
+ 
+-1. nl-shell MUST start `bash --noprofile --rcfile <rcfile> -i` on a PTY, with the write end
+-   of a pipe as fd 3 in the child and the read end kept by nl-shell.
++1. nl-shell MUST make the TIOCSTI check (§4.2) first, and MUST NOT start bash if it fails.
++   If it passes, nl-shell MUST start `bash --noprofile --rcfile <rcfile> -i` on a PTY,
++   with the write end of a pipe as fd 3 in the child and the read end kept by nl-shell.
+ 2. The rcfile MUST source the user's `~/.bashrc` (if present) **before** installing
+    nl-shell's hooks, and MUST:
+    - turn off history expansion (`set +H`);
+@@ -255,7 +258,8 @@ builtin eval "$__nls_ea"; builtin unset __nls_ea
+      change run with it (no Ctrl-C, no echo, …) and the session does not degrade.
+ 
+      Besides what a command changes: a stopped shell degrades the session, and a system
+-     that allows TIOCSTI starts it degraded. Bash's mail check is not seen but turned off
++     that allows TIOCSTI starts it degraded; this is checked before bash is started, so
++     such a session has no bash process (§4.2). Bash's mail check is not seen but turned off
+      for good (`MAILCHECK` unset and `readonly`, see above), so a `MAILPATH` message, set
+      by `~/.bashrc` or by a command, never runs code. A session whose `~/.bashrc` turns
+      on `functrace` (`set -T`, or `extdebug`), already made `PS4` or `MAILCHECK`
+@@ -413,7 +417,11 @@ depends on nl-shell being scheduled inside a window bash does not wait for.
+    - bash is stopped (state `T` or `t` in `/proc/<pid>/stat`), checked before every paste
+      and at every poll while nl-shell waits for a command's records or for the prompt;
+    - at start, the kernel allows TIOCSTI: `/proc/sys/dev/tty/legacy_tiocsti` is missing,
+-     unreadable or not `0` (another process on the terminal could push input into it);
++     unreadable or not `0` (another process on the terminal could push input into it).
++     nl-shell MUST check this before it starts bash, at the first start and at every
++     restart, and MUST NOT start bash if it fails. Such a session has no process and
++     sends no records, so it has no baseline and no snapshot (§3); its reason and code
++     are readable as on any other degraded session;
+    - at start, `functrace` is on after `~/.bashrc`, `~/.bashrc` already made `PS4` or
+      `MAILCHECK` `readonly`, the baseline `H` does not show both pinned (`PS4` readonly,
+      `MAILCHECK` readonly and unset: `enable -n` or a function named `builtin` can stop
+@@ -432,10 +440,13 @@ depends on nl-shell being scheduled inside a window bash does not wait for.
+ 3. In degraded mode nl-shell MUST NOT send the session any further command until it is
+    restarted. The user MUST be told why, and nl-shell MUST offer to restart the session.
+ 4. **Session recovery.** When bash exits unexpectedly or the user accepts a restart,
+-   nl-shell starts a new session and restores the last cwd with a visible, logged
+-   `cd -- <path>` if that path still exists. Shell variables, aliases, functions and jobs
+-   are not restored; nl-shell says so in one line. Restoring the cwd lands with #121;
+-   until then a restart gives a fresh session and baseline only.
++   nl-shell ends the old bash if it still runs, and makes the TIOCSTI check again (§4.2).
++   If it fails, the session is degraded with no process, and nothing below applies until
++   a later restart passes it. Otherwise nl-shell starts a new session and restores the
++   last cwd with a visible, logged `cd -- <path>` if that path still exists. Shell
++   variables, aliases, functions and jobs are not restored; nl-shell says so in one line.
++   Restoring the cwd lands with #121; until then a restart that passes the check gives a
++   fresh session and baseline only.
+ 5. The session log records the restart as a turn with `"decision": "none"` and the field
+    `"event": {"type": "session_restart", "reason": …}`, where the reason is `exited`,
+    `degraded` or `user` (spec `session-log/v1`). This record lands with #121.
+diff --git a/src/nl_shell/session.py b/src/nl_shell/session.py
+index 842d718..5a38990 100644
+--- a/src/nl_shell/session.py
++++ b/src/nl_shell/session.py
+@@ -6,10 +6,12 @@ ADR-0021 §2) with a pipe as fd 3, the control channel (spec
+ confirmed command (§5) and returns its status, ``PIPESTATUS``, output and snapshot. Status
+ and completion come only from control-channel records, never from text on the PTY.
+ 
+-A protocol violation puts the session in degraded mode (§4.2) until ``restart()``; while
+-degraded nothing more is written to the PTY (§4.3). ``run(…, terminal=…)`` hands the
+-real terminal to the command (§6, ``nl_shell.session_terminal``); the REPL is later work
+-(#78). The prompt rule reads Linux ``/proc``.
++If the kernel allows TIOCSTI, no bash is started: the session is degraded, without a
++process. A protocol violation puts the session in degraded mode (§4.2) until
++``restart()``; while degraded nothing more is written to the PTY (§4.3).
++``run(…, terminal=…)`` hands the real terminal to the command (§6,
++``nl_shell.session_terminal``); the REPL is later work (#78). The prompt rule reads Linux
++``/proc``.
+ 
+ Between commands a thread of the session keeps reading the PTY (§6.6). What a background
+ job writes once bash waits for its next line is held in a bounded buffer
+@@ -631,8 +633,8 @@ class Session:
+         ``proc_root`` is where bash's ``<pid>/syscall``, ``stat``, ``fd`` and ``fdinfo``
+         are read (the prompt rule, the stopped check and the outside checks, §3-§4.2); if
+         one cannot be read the session degrades with a reason naming the file.
+-        ``tiocsti_path`` is read once at start: unless it holds ``0`` the session starts
+-        degraded.
++        ``tiocsti_path`` is read before bash is started, at the start and at every
++        restart: unless it holds ``0`` no bash is started and the session is degraded.
+         """
+         if max_output < 1:
+             raise ValueError("max_output must be at least 1")
+@@ -647,6 +649,9 @@ class Session:
+         self._dimensions = dimensions
+         self._on_record = on_record
+         self._proc: ptyprocess.PtyProcess | None = None
++        # Open, but bash was not started because of a system setting (§4.2). Tells this
++        # session without a process from a closed one.
++        self._refused = False
+         self._ctl: int | None = None
+         self._ctl_open = False
+         self._rcdir: str | None = None
+@@ -667,8 +672,11 @@ class Session:
+ 
+     @classmethod
+     def start(cls, *, timeout: float = 10.0, **kwargs) -> "Session":
+-        """Start bash and wait for the baseline snapshot (§1, §3). Raises if that fails; a
+-        session that cannot apply the prompt rule is returned degraded."""
++        """Check that the kernel does not allow TIOCSTI (§4.2), then start bash and wait
++        for the baseline snapshot (§1, §3). Raises if starting bash fails. If the check
++        fails, the session is returned degraded with no bash: ``pid``, ``baseline`` and
++        ``snapshot`` are None. A session that cannot apply the prompt rule is returned
++        degraded too, with its bash."""
+         session = cls(**kwargs)
+         try:
+             session._spawn(timeout)
+@@ -678,8 +686,9 @@ class Session:
+         return session
+ 
+     def restart(self, timeout: float = 10.0) -> None:
+-        """Fresh bash, fresh baseline, not degraded. Restoring the cwd and logging the
+-        restart (spec §4.4-§4.5) land with #121."""
++        """End the old bash, then start again as :meth:`start` does: fresh bash, fresh
++        baseline, not degraded, or degraded with no bash if the kernel allows TIOCSTI now.
++        Restoring the cwd and logging the restart (spec §4.4-§4.5) land with #121."""
+         self.close()
+         self._tracker = ProtocolTracker(self._on_record)
+         try:
+@@ -693,6 +702,7 @@ class Session:
+         output still waiting stays takeable."""
+         self._stop_background()  # before the PTY fd is closed and its number reused
+         self._background.take_control()  # this bash's records; a restart starts afresh
++        self._refused = False
+         proc, self._proc = self._proc, None
+         if proc is not None:
+             try:
+@@ -713,6 +723,12 @@ class Session:
+         self.close()
+ 
+     def _spawn(self, timeout: float) -> None:
++        # Before bash exists: a waiting bash could already read input pushed into its
++        # terminal (§4.2).
++        self._check_tiocsti()
++        if self._tracker.degraded:
++            self._refused = True
++            return
+         self._rcdir = tempfile.mkdtemp(prefix="nl-shell-session-")
+         rcfile = os.path.join(self._rcdir, "rc.bash")
+         token = secrets.token_hex(16)
+@@ -760,7 +776,6 @@ class Session:
+         # Fail closed at start if the prompt rule cannot be applied (§4.2 third trigger).
+         if self._wait_for_prompt() and not self._check_stopped():
+             self._prompt_baseline()
+-        self._check_tiocsti()
+         self._start_background()
+ 
+     def _start_checks(self) -> None:
+@@ -911,8 +926,7 @@ class Session:
+         ``S``, before its ``D``); else return ``False``. At a prompt it would make bash
+         send an unrequested ``D``. One that races the command's end degrades the session.
+         """
+-        if self._proc is None:
+-            raise SessionError("the session is closed")
++        self._raise_if_closed()
+         if self._tracker.phase is not Phase.RUNNING:
+             return False
+         _write_all(self._proc.fd, b"\x03")
+@@ -932,8 +946,7 @@ class Session:
+         the command's own run degraded the session), or :class:`SessionTimeout`.
+         """
+         data = check_command(command)
+-        if self._proc is None:
+-            raise SessionError("the session is closed")
++        self._raise_if_closed()
+         self._raise_if_degraded()
+ 
+         # The PTY is this thread's again until the command ends (§6.6).
+@@ -980,6 +993,10 @@ class Session:
+             # line and are dropped, as the next run's drain always dropped them.
+             self._start_background()
+ 
++    def _raise_if_closed(self) -> None:
++        if self._proc is None and not self._refused:
++            raise SessionError("the session is closed")
++
+     def _raise_if_degraded(self) -> None:
+         if self._tracker.degraded:
+             raise SessionDegraded(
+@@ -1388,10 +1405,8 @@ class Session:
+         return False
+ 
+     def _check_tiocsti(self) -> None:
+-        """Start degraded unless ``tiocsti_path`` holds ``0``: otherwise another process
+-        could push bytes into the session's terminal input (TIOCSTI)."""
+-        if self._tracker.degraded:
+-            return
++        """Degrade unless ``tiocsti_path`` holds ``0``: otherwise another process could
++        push bytes into the session's terminal input (TIOCSTI). Needs no bash."""
+         path = self.tiocsti_path
+         try:
+             with open(path, encoding="ascii") as fh:
+diff --git a/tests/test_session.py b/tests/test_session.py
+index b2e2719..151e20a 100644
+--- a/tests/test_session.py
++++ b/tests/test_session.py
+@@ -1314,6 +1314,120 @@ def test_tiocsti_not_off_starts_degraded(start_session, monkeypatch, tmp_path, c
+     assert str(path) in session.degraded_reason
+ 
+ 
++def _spy_on_spawns(monkeypatch) -> list[object]:
++    """Every process started on a PTY from now on (each is still started)."""
++    import ptyprocess
++
++    spawns: list[object] = []
++    real_spawn = ptyprocess.PtyProcess.spawn
++
++    def spy(*args, **kwargs):
++        spawns.append(args)
++        return real_spawn(*args, **kwargs)
++
++    monkeypatch.setattr(ptyprocess.PtyProcess, "spawn", spy)
++    return spawns
++
++
++def _open_fds() -> set[int]:
++    """This process's open file descriptors (below 1024)."""
++    found = set()
++    for fd in range(1024):
++        try:
++            os.fstat(fd)
++        except OSError:
++            continue
++        found.add(fd)
++    return found
++
++
++def _rcfile_parent(monkeypatch, tmp_path):
++    """An empty folder in which sessions make their temporary rcfile folders."""
++    import tempfile
++
++    parent = tmp_path / "rcfiles"
++    parent.mkdir()
++    monkeypatch.setattr(tempfile, "tempdir", str(parent))
++    return parent
++
++
++def _assert_no_bash(session, writes, path):
++    """The session was refused because of ``path``: degraded, open, without a bash."""
++    assert session.degraded
++    assert session.degraded_code == "tiocsti"
++    assert str(path) in session.degraded_reason
++    assert (session.pid, session.baseline, session.snapshot) == (None, None, None)
++    _refused_with_code(session, writes, "echo hello", "tiocsti")
++    assert session.interrupt() is False
++    assert writes == []
++
++
++def _assert_closed(session):
++    """``run`` and ``interrupt`` say that the session is closed, not that it is degraded."""
++    session_mod = _session_module()
++    for call in (lambda: _run(session, "echo hello"), session.interrupt):
++        with pytest.raises(session_mod.SessionError, match="the session is closed") as caught:
++            call()
++        assert type(caught.value) is session_mod.SessionError
++
++
++@pytest.mark.parametrize("content", ["1\n", None], ids=["allowed", "missing"])
++def test_tiocsti_not_off_never_starts_bash(start_session, monkeypatch, tmp_path, content):
++    pty_writes = _spy_on_pty_writes(monkeypatch)
++    spawns = _spy_on_spawns(monkeypatch)
++    rcfiles = _rcfile_parent(monkeypatch, tmp_path)
++    path = tmp_path / "legacy_tiocsti"
++    if content is not None:
++        path.write_text(content, encoding="ascii")
++    fds = _open_fds()
++    session, records = start_session(tiocsti_path=str(path))
++    assert spawns == []
++    _assert_no_bash(session, pty_writes, path)
++    session.close()
++    session.close()
++    _assert_closed(session)
++    assert _open_fds() == fds
++    assert list(rcfiles.iterdir()) == []
++    assert (spawns, records.lines) == ([], [])
++
++
++def test_restart_checks_tiocsti_before_starting_bash(start_session, monkeypatch, tmp_path):
++    pty_writes = _spy_on_pty_writes(monkeypatch)
++    spawns = _spy_on_spawns(monkeypatch)
++    rcfiles = _rcfile_parent(monkeypatch, tmp_path)
++    path = tmp_path / "legacy_tiocsti"
++    path.write_text("0\n", encoding="ascii")
++    fds = _open_fds()
++    session, _ = start_session(tiocsti_path=str(path))
++    assert not session.degraded, session.degraded_reason
++    old_pid = session.pid
++    assert len(spawns) == 1
++
++    path.write_text("1\n", encoding="ascii")
++    session.restart(timeout=START_TIMEOUT)
++    assert len(spawns) == 1
++    with pytest.raises(ProcessLookupError):  # the old bash has exited and was reaped
++        os.kill(old_pid, 0)
++    _assert_no_bash(session, pty_writes, path)
++    assert _open_fds() == fds
++    assert list(rcfiles.iterdir()) == []
++
++    path.write_text("0\n", encoding="ascii")
++    session.restart(timeout=START_TIMEOUT)
++    assert len(spawns) == 2
++    assert not session.degraded, session.degraded_reason
++    assert session.baseline is not None
++    assert _run(session, "echo back").text == "back\n"
++
++    path.write_text("1\n", encoding="ascii")
++    session.restart(timeout=START_TIMEOUT)
++    session.close()
++    session.close()
++    _assert_closed(session)
++    assert _open_fds() == fds
++    assert list(rcfiles.iterdir()) == []
++
++
+ def test_stopped_shell_degrades_instead_of_hanging(start_session):
+     session_mod = _session_module()
+     session, _ = start_session()

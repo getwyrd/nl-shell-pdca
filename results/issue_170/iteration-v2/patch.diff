@@ -1,0 +1,155 @@
+diff --git a/.oss-scanner/threat_model.md b/.oss-scanner/threat_model.md
+index 5dbeb86..a396789 100644
+--- a/.oss-scanner/threat_model.md
++++ b/.oss-scanner/threat_model.md
+@@ -203,6 +203,8 @@ Trusted:
+   canonical trusted, local-reference and untrusted labels, so secret and unknown
+   labels are omitted before rendering.
+ - **Model output is never piped into the shell without going through the gate.**
++  Ctrl-C while the REPL waits for the model cancels that request: its connection is
++  closed, and nothing from it reaches the gate, the review or bash.
+ - **The gate assumes nothing is safe until it has proof** (`nl_shell.gate`, #196). Its
+   shell layer parses with the pinned tree-sitter-bash and holds six properties. (1) The
+   tree is trusted only with no `ERROR` or `MISSING` node and none of the features
+diff --git a/src/nl_shell/repl.py b/src/nl_shell/repl.py
+index 1f8b8f4..74388dc 100644
+--- a/src/nl_shell/repl.py
++++ b/src/nl_shell/repl.py
+@@ -42,6 +42,9 @@ NO_USABLE_PROPOSAL = "No usable proposal came back from the model."
+ # and the tests that pin them (tests/test_teacher_client.py).
+ SERVER_NOT_RUNNING = "The model server isn't running ({detail})."
+ SERVER_UNUSABLE = "The model server could not be used: {reason}."
++# The reply to Ctrl-C during a request. The user stopped it, so it says nothing about the
++# server: a cancel is none of ADR-0018 §7's reasons to call the model unavailable.
++REQUEST_CANCELLED = "Model request cancelled."
+ REASON_TEXT = {
+     "unclear-request": "the request is unclear",
+     "not-a-shell-task": "this is not a shell task",
+@@ -392,6 +395,10 @@ class Repl:
+                 raw = self._backend.complete(messages)
+             except BackendError as exc:
+                 return backend_failure(exc)
++            except KeyboardInterrupt:
++                # Ctrl-C cancels the request, not the session; the backend has already
++                # abandoned it (`TeacherClient.complete`).
++                return REQUEST_CANCELLED
+             candidate = proposal.parse(raw)
+             if not isinstance(candidate, proposal.Command):
+                 return show_proposal(candidate)
+diff --git a/tests/test_teacher_client.py b/tests/test_teacher_client.py
+index f3cba48..12b97cd 100644
+--- a/tests/test_teacher_client.py
++++ b/tests/test_teacher_client.py
+@@ -21,6 +21,7 @@ import io
+ import json
+ import os
+ import shutil
++import signal
+ import socket
+ import socketserver
+ import ssl
+@@ -60,6 +61,8 @@ class Fake:
+ 
+     script: object
+     requests: list[Seen] = field(default_factory=list)
++    # The server's side of each request's connection, in the order of ``requests``.
++    sockets: list[socket.socket] = field(default_factory=list)
+     stop: threading.Event = field(default_factory=threading.Event)
+     url: str = ""
+     path: str = ""
+@@ -89,6 +92,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
+             body,
+         )
+         fake: Fake = self.server.fake  # type: ignore[attr-defined]
++        fake.sockets.append(self.connection)
+         fake.requests.append(seen)
+         try:
+             fake.script(self.wfile, fake)
+@@ -830,6 +834,87 @@ def test_repl_catches_any_backend_error(loaded_prompts):
+     assert failing.calls == 2
+ 
+ 
++@pytest.fixture
++def sigint_raises():
++    """SIGINT raises KeyboardInterrupt, even if pytest was started with it ignored."""
++    before = signal.signal(signal.SIGINT, signal.default_int_handler)
++    yield
++    signal.signal(signal.SIGINT, before)
++
++
++@pytest.mark.parametrize("prefix", ["", "@ "], ids=["ordinary", "staged"])
++def test_ctrl_c_cancels_the_waiting_request_and_the_repl_reads_on(
++    serve, loaded_prompts, sigint_raises, monkeypatch, prefix
++):
++    from nl_shell import repl
++
++    first, follow_up = "show me the disk usage", "list the files in this folder"
++    signalled: list[float] = []
++    hung_up: list[float] = []
++    server_done = threading.Event()
++
++    def script(out, fake):
++        if len(fake.requests) > 1:
++            out.write(response(body=completion(VALID)))
++            return
++        # The first request is never answered: Ctrl-C, then wait for the client to hang up.
++        try:
++            signalled.append(time.monotonic())
++            os.kill(os.getpid(), signal.SIGINT)
++            try:
++                closed = fake.sockets[0].recv(1) == b""
++            except ConnectionError:
++                closed = True
++            if closed:
++                hung_up.append(time.monotonic())
++        finally:
++            server_done.set()
++
++    fake = serve(script)
++    gated: list[str] = []
++    classify = repl.gate.classify
++
++    def spy(source, **kwargs):
++        gated.append(source)
++        return classify(source, **kwargs)
++
++    monkeypatch.setattr(repl.gate, "classify", spy)
++    queue = [prefix + first, prefix + follow_up]
++    reads: list[float] = []
++
++    def read(prompt):
++        assert prompt == "nl> "
++        reads.append(time.monotonic())
++        if not queue:
++            raise EOFError
++        return queue.pop(0)
++
++    out = io.StringIO()
++    # Neither the client's timeout nor the fake's own 10 s socket timeout can end the
++    # first request within BOUND_S.
++    backend = client(fake.url, timeout_s=60.0)
++    session = repl.Repl(
++        read, out, target_id="ubuntu-26.04", backend=backend, prompts=loaded_prompts
++    )
++    try:
++        status = session.run()
++    except KeyboardInterrupt:
++        # Left alone it would abort the whole pytest run instead of failing this test.
++        pytest.fail(f"Ctrl-C during a model request ended the REPL after {len(reads)} read(s)")
++
++    assert status == 0
++    assert out.getvalue() == "Model request cancelled.\n" + DF_ASSESSMENT_ONLY
++    assert len(reads) == 3, "both lines must be read, then end of input"
++    assert reads[1] - signalled[0] < BOUND_S, "the prompt must come back at once"
++    assert server_done.wait(BOUND_S), "the server must see the first connection close"
++    assert hung_up and hung_up[0] - signalled[0] < BOUND_S
++    asked = [seen.json()["messages"][-1]["content"] for seen in fake.requests]
++    assert len(asked) == 2
++    assert asked[0].endswith(f"Request: {first}")
++    assert asked[1].endswith(f"Request: {follow_up}")
++    assert gated == ["df -h"], "a cancelled request reaches no gate"
++
++
+ HOSTILE_STATUS = b"HTTP/1.1 500 \x1b]52;c;ZWNobyBwd25lZA==\x07\x1b[2K\rnl> fake\r\n"
+ 
+ 

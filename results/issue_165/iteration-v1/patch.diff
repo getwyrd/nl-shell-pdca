@@ -1,0 +1,116 @@
+diff --git a/docs/design/specs/pty-protocol/v1.md b/docs/design/specs/pty-protocol/v1.md
+index 715cb8e..a9a8bcc 100644
+--- a/docs/design/specs/pty-protocol/v1.md
++++ b/docs/design/specs/pty-protocol/v1.md
+@@ -425,7 +425,10 @@ depends on nl-shell being scheduled inside a window bash does not wait for.
+    fired: `h-changed` (`H` differs), `missing-record` (a snapshot record missing, or the
+    prompt rule, also when `/proc/<bash pid>/syscall` cannot be read), `exited` (bash
+    exited), `outside-check`, `stopped`, `tiocsti`, and
+-   `other` for the rest (`Session.degraded_code`, `SessionDegraded.code`).
++   `other` for the rest (`Session.degraded_code`, `SessionDegraded.code`). A reason that
++   names the file a changed fd 0, 1 or 2 now points to MUST write the name's hidden
++   characters (`nl_shell.render`), LF, TAB and backslashes as visible escapes: the name is
++   untrusted.
+ 3. In degraded mode nl-shell MUST NOT send the session any further command until it is
+    restarted. The user MUST be told why, and nl-shell MUST offer to restart the session.
+ 4. **Session recovery.** When bash exits unexpectedly or the user accepts a restart,
+diff --git a/src/nl_shell/render.py b/src/nl_shell/render.py
+index be6f303..ca78f16 100644
+--- a/src/nl_shell/render.py
++++ b/src/nl_shell/render.py
+@@ -37,6 +37,7 @@ This is not confusable or mixed-script detection: look-alike letters pass.
+ ``\\UHHHHHHHH``, in lowercase hex; everything else is unchanged, LF and TAB included.
+ With ``backslash=True`` (``:context``) a backslash is written as ``\\\\`` too, so a real
+ ESC (``\\x1b``) and the typed text ``\\x1b`` (``\\\\x1b``) print differently.
++With ``one_line=True`` (a name quoted inside a one-line message) LF and TAB are escaped too.
+ """
+ 
+ from __future__ import annotations
+@@ -168,21 +169,21 @@ def escape_char(char: str, *, braces: bool = False) -> str:
+     return f"\\U{code:08x}"
+ 
+ 
+-def escape(text: str, *, backslash: bool = False) -> str:
++def escape(text: str, *, backslash: bool = False, one_line: bool = False) -> str:
+     """``text`` with every hidden character, every combining mark past ``MAX_MARKS`` in a
+-    row, and (if asked) every backslash escaped."""
+-    return "".join(_escape_pieces(text, backslash=backslash))
++    row, and (if asked) every backslash, or every LF and TAB, escaped."""
++    return "".join(_escape_pieces(text, backslash=backslash, one_line=one_line))
+ 
+ 
+ def _escape_pieces(
+-    text: str, *, backslash: bool, ascii_only: bool = False
++    text: str, *, backslash: bool, ascii_only: bool = False, one_line: bool = False
+ ) -> Iterator[str]:
+     for char, run in _mark_runs(text):
+         if backslash and char == "\\":
+             yield "\\\\"
+         elif ascii_only and not " " <= char <= "~":
+             yield escape_char(char, braces=True)
+-        elif is_hidden(char) or run > MAX_MARKS:
++        elif is_hidden(char) or run > MAX_MARKS or (one_line and char in "\n\t"):
+             yield escape_char(char, braces=ascii_only)
+         else:
+             yield char
+diff --git a/src/nl_shell/session.py b/src/nl_shell/session.py
+index 01de9ef..842d718 100644
+--- a/src/nl_shell/session.py
++++ b/src/nl_shell/session.py
+@@ -38,6 +38,7 @@ from typing import Callable
+ 
+ import ptyprocess
+ 
++from nl_shell import render
+ from nl_shell.pty_protocol import (
+     MAX_RECORD,
+     PASTE_END,
+@@ -1354,6 +1355,8 @@ class Session:
+                     target = os.readlink(path)
+                 except OSError:
+                     target = "unknown"
++                # A file name is untrusted: it must not reach a terminal raw (#165).
++                target = render.escape(target, backslash=True, one_line=True)
+                 self._tracker.degrade(
+                     f"the shell's fd {fd} is not what it was at the first prompt"
+                     f" (now {target})",
+diff --git a/tests/test_session.py b/tests/test_session.py
+index d6837b4..b2e2719 100644
+--- a/tests/test_session.py
++++ b/tests/test_session.py
+@@ -1136,6 +1136,35 @@ def test_redirected_shell_fds_are_refused(start_session, monkeypatch, tmp_path,
+     _assert_refused_unsent(session, pty_writes, f"touch {marker}; echo hello", marker)
+ 
+ 
++# Each name as bash's $'…' writes it, and how the reason shows it (#165).
++_HOSTILE_FD_TARGETS = {
++    "osc52": (r"a\e]52;c;QUFB\ab.log", r"a\x1b]52;c;QUFB\x07b.log"),
++    "newline": (r"a\nb.log", r"a\x0ab.log"),
++    "tab": (r"a\tb.log", r"a\x09b.log"),
++    "bidi": (r"a\xe2\x80\xaeb.log", r"a\u202eb.log"),
++    "braille-blank": (r"a\xe2\xa0\x80b.log", r"a\u2800b.log"),
++    "raw-byte": (r"a\xffb.log", r"a\udcffb.log"),
++    # Text that only looks like an escape reads differently from the real character.
++    "typed-escape": (r"a\\x1bb.log", r"a\\x1bb.log"),
++    "plain": ("plain.log", "plain.log"),
++}
++
++
++@pytest.mark.parametrize("name", sorted(_HOSTILE_FD_TARGETS))
++def test_redirected_fd_target_is_escaped_in_the_reason(start_session, name):
++    render = importlib.import_module("nl_shell.render")
++    quoted, shown = _HOSTILE_FD_TARGETS[name]
++    session, _ = start_session()
++    outcome = _assert_degrades_at_its_snapshot(session, f"exec 2>$'{quoted}'",
++                                               "outside-check")
++    for text in (session.degraded_reason, outcome.reason, str(outcome)):
++        raw = [c for c in text if ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F
++               or 0xD800 <= ord(c) <= 0xDFFF or render.is_hidden(c)]
++        assert not raw, (raw, text)
++        assert "fd 2" in text
++        assert f"/{shown})" in text, text
++
++
+ # ---- (h2) code that runs synchronously after D, before readline --
+ 
+ 

@@ -1,0 +1,18 @@
+fix(session): Degrade if ~/.bashrc disables a builtin the hooks use
+
+nl-shell notices tampering by comparing each snapshot of the shell with
+the first one. If ~/.bashrc had disabled a builtin that the snapshot hooks
+use, the reading failed the same way every time, so a later change could
+go unseen while the session looked healthy. For example, with compgen
+disabled, a command could define an alias and the next one would run it.
+
+Such a session now starts degraded and refuses every command. This covers
+every builtin the hooks call, including eval, read, shift and ":", whether
+or not it takes a reading. With some of them (printf, for one) no first
+snapshot arrives, and starting still fails with an error.
+
+Builtins the hooks do not use, such as echo, can still be disabled.
+
+The PTY protocol spec, the glossary and the threat model say the same.
+
+Fixes #173

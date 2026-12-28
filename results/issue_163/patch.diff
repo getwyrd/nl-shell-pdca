@@ -1,0 +1,1256 @@
+diff --git a/.oss-scanner/threat_model.md b/.oss-scanner/threat_model.md
+index 4817d81..9256485 100644
+--- a/.oss-scanner/threat_model.md
++++ b/.oss-scanner/threat_model.md
+@@ -169,7 +169,12 @@ Trusted:
+ - **Completion and exit codes can't be forged by output** (control channel, ADR-0014).
+ - **Output rendering is filtered everywhere**: the mirrored PTY output, `:context` and
+   `:history` must not let printed text write the clipboard (OSC 52) or spoof nl-shell's
+-  own UI. Full-screen programs keep their escape sequences, but not those.
++  own UI. Full-screen programs keep their escape sequences, but not those. Built for the
++  mirrored PTY output (#163): `OutputFilter` in `src/nl_shell/session_terminal.py` removes
++  the sequences listed in spec `pty-protocol/v1` §6.2 (control strings, requests the
++  terminal answers, in-band resize reports, window operations, printing, conceal by SGR or
++  for a rectangle). It does not stop UI spoofing, and a few kept sequences can still make a
++  terminal send input; see the entries on the §6 mirror filter under Known gaps.
+ - **Background output can't reach the screen during a confirm.** Between commands, PTY
+   output from background jobs is buffered and shown only outside a confirm, under
+   `[background output]`; it is untrusted and never enters the state block (spec
+@@ -495,12 +500,27 @@ bug only if nl-shell's use of it is what makes it exploitable). The training pip
+     the next paste. It needs nl-shell to lag more than the snapshot time plus 50 ms in
+     reading `D`. Closing it needs a back-channel (the hook waits on a second pipe until
+     nl-shell says forwarding stopped), which changes the start-up command.
+-  - **The §6 mirror is not filtered yet** (#102). `run(…, terminal=…)` copies the
+-    command's output to the real terminal byte for byte, so until the output rendering
+-    filter lands, OSC 52 clipboard writes, title changes and terminal queries (`ESC [6n`,
+-    `ESC [21t`) reach the real terminal. A query's answer is typed on the real terminal:
+-    inside the §6 window it is forwarded to the command; after `D` it waits for whatever
+-    reads the terminal next. This breaks "Output rendering is filtered everywhere" above.
++  - **The §6 mirror filter does not stop spoofing** (#163). Printed text can still imitate
++    nl-shell's own screen or hide what was printed, by erasing, cursor movement or equal
++    foreground and background colours, and a mode a program leaves on (mouse, alternate
++    screen) stays on. This is an open risk against "spoof nl-shell's own UI" above.
++  - **The §6 mirror filter keeps sequences that can make a terminal send input** (#163).
++    Printed text can switch on focus reports (`ESC [?1004h`), the mouse modes and the DEC
++    locator, the first two of which full-screen programs use. The terminal then types a
++    report at a later focus change, click or movement (for focus perhaps also at once; not
++    tested): inside the §6 window it is forwarded to the command; after `D` it waits for
++    whatever reads the terminal next, since the mode stays on. `CSI ? … c` (cursor shape
++    on the Linux console) is kept too; some terminals (perhaps `st`; not tested) may answer
++    it as a device attributes request. Mode 2048 (in-band resize reports), which a terminal
++    may answer at once, is removed.
++  - **A stalled terminal can keep the start of one sequence** (#163). If the real terminal
++    takes the first bytes of a kept sequence and then reads nothing until the run ends, the
++    end of the run waits at most 1 s and drops the rest. nl-shell can't take the start
++    back, so what is printed next may complete it into another sequence.
++    `CommandResult.mirror_dropped` is true then.
++  - **The mirror filter assumes a UTF-8 terminal** (#163, as #164). On a terminal that
++    decodes another character set, a character such as `Û` (C3 9B) holds a CSI, so
++    `Û6n` is a query there. The filter removes `ESC % @`, which would leave UTF-8.
+   - **Pausing capture on the alternate screen assumes a UTF-8 terminal** (#164). Capture
+     follows `ESC [` and U+009B (C2 9B) and takes a lone `0x9b` as text, as a terminal that
+     decodes UTF-8 does. On one that acts on a raw `0x9b`, `9B ?47h` enters the alternate
+@@ -522,7 +542,7 @@ bug only if nl-shell's use of it is what makes it exploitable). The training pip
+     does not see it. It never reaches the screen or a command's result.
+   - **Other evasions of the hooks** are under review (#145).
+ 
+-  #78 MUST NOT wire the session to confirmed commands until each of #145, #147, #148, #149 and #150 is fixed or a human has accepted it in writing as a known risk for #78, and the output rendering filter (OSC 52, terminal queries) is applied to the §6 mirror.
++  #78 MUST NOT wire the session to confirmed commands until each of #145, #147, #148, #149 and #150 is fixed or a human has accepted it in writing as a known risk for #78. Its other condition, the output rendering filter (OSC 52, terminal queries) on the §6 mirror, is met (#163): the filter is applied and removes every OSC and the requests listed in spec `pty-protocol/v1` §6.2. Its limits are the entries on the §6 mirror filter above; one of them, `CSI ? … c`, may still be a query on some terminals.
+ 
+ ## How to exercise it
+ 
+diff --git a/docs/design/architecture/08-crosscutting-concepts.md b/docs/design/architecture/08-crosscutting-concepts.md
+index 2a94b83..743a152 100644
+--- a/docs/design/architecture/08-crosscutting-concepts.md
++++ b/docs/design/architecture/08-crosscutting-concepts.md
+@@ -138,9 +138,13 @@ Confirm-UI vectors (#74):
+ 
+ While any command runs, keystrokes go to the PTY unread and unlogged, and output is
+ mirrored and captured (ADR-0014). Capture pauses while a program uses the alternate
+-screen, so `vim`, `less` and `htop` need no special mode. The rule assumes that the real
+-terminal decodes UTF-8: a lone byte `0x9b` is text to it, not a control
+-(pty-protocol v1 §6.2).
++screen, so `vim`, `less` and `htop` need no special mode. The mirrored copy always goes
++through the output filter, for full-screen programs too: it takes out clipboard, title and
++other control strings, requests the terminal would answer, window operations, printing and
++concealed text, and keeps colours, cursor movement and modes (all but in-band resize
++reports, which a terminal may answer at once). A program that asks the terminal a question
++therefore gets no answer. The capture stays raw. Both rules assume that the real terminal
++decodes UTF-8: a lone byte `0x9b` is text to it, not a control (pty-protocol v1 §6.2).
+ 
+ **Sudo passthrough** (ADR-0015) additionally stops capture and strips the prompt line. It
+ starts only when the gate classed the running command privileged *and* the session's own
+diff --git a/docs/design/specs/pty-protocol/v1.md b/docs/design/specs/pty-protocol/v1.md
+index 7e3dd76..4a05336 100644
+--- a/docs/design/specs/pty-protocol/v1.md
++++ b/docs/design/specs/pty-protocol/v1.md
+@@ -461,8 +461,8 @@ depends on nl-shell being scheduled inside a window bash does not wait for.
+    is put in front of the next paste (threat model, Known gaps). Once a byte has been
+    forwarded, the rest of that command's output is not captured, and the result says so
+    (`CommandResult.input_forwarded`).
+-2. nl-shell MUST copy PTY output to the real terminal and MAY capture it for the state
+-   block, subject to:
++2. nl-shell MUST copy PTY output to the real terminal, through the output filter below,
++   and MAY capture it for the state block, subject to:
+    - capture MUST stop on `ESC [?1049h`, `ESC [?47h` or `ESC [?1047h` (alternate screen)
+      and resume only on the reset of the same mode (`ESC [?1049l`, `ESC [?47l`,
+      `ESC [?1047l`); a reset of another mode does not resume it. A terminal acts on these
+@@ -485,6 +485,83 @@ depends on nl-shell being scheduled inside a window bash does not wait for.
+      nl-shell MUST NOT set `O_NONBLOCK` on the real terminal's fds: the flag belongs to
+      the open file description, which the login shell and its jobs share. It writes the
+      copy through a description of its own (the terminal opened again by name).
++
++   **Output filter.** The copy MUST NOT send the real terminal a complete sequence from the
++   first list, however the output is split across reads, queued or dropped. The filter does
++   not detect programs and stays on while the alternate screen is in use. It changes only
++   the copy: the capture stays raw. Removing a sequence does not set `mirror_dropped`.
++
++   Removed, in the `ESC` form and in the UTF-8 C1 form (C2 9B for `ESC [`, C2 9D for
++   `ESC ]`, …):
++   - every OSC, DCS, SOS, PM and APC string, whole, whatever its number (clipboard, titles,
++     links; the text of an OSC 8 link stays), and the tmux and screen title string
++     `ESC k … ESC \`. BEL ends an OSC; ST (`ESC \` or C2 9C) ends any of them;
++   - requests the terminal answers: `CSI … c` (plain, `>`, `=`), `CSI … n` (plain, `?`),
++     `CSI … $ p`, `CSI … x`, `CSI > … q` (also with a space before `q`), `CSI ? … u`,
++     `CSI … * y`, `ESC Z` and ENQ (`0x05`); and the rarer `CSI ? … m`, `CSI ? … g`,
++     `CSI ? … S`, `CSI … # S`, `CSI … # R`, `CSI … # |`, `CSI … ' |`, `CSI … " v`,
++     `CSI … $ w`, `CSI … $ u`, `CSI … & u`, `CSI … + x` and `CSI … + p`;
++   - private mode 2048 (in-band resize reports) in `CSI ? … h`: a terminal that has it
++     may send its size as soon as it is set. The other modes in the sequence stay
++     (`ESC [?2048;25h` becomes `ESC [?25h`); with none left it is dropped. A number that
++     becomes 2048 when it wraps at 16 bits counts as 2048. Programs still learn of a
++     resize through point 3;
++   - window operations `CSI … t` and printing `CSI … i`;
++   - conceal: the SGR parameter 8 is taken out and the others stay (`ESC [0;8;31m` becomes
++     `ESC [0;31m`; a sequence with nothing left is dropped). An 8 that belongs to a colour
++     (`38;5;8`, `48;2;8;8;8`, `38:5:8`) is not conceal. In a sequence with an 8, an
++     underline colour `58;5;n` is sent as `58:5:n`, because a terminal that does not know
++     58 would read the numbers on their own; parameters over 999 go, and so does the rest
++     of the sequence from an incomplete or unknown colour on;
++   - the attributes of a rectangle, `CSI … $ r` (DECCARA) and `CSI … $ t` (DECRARA),
++     whatever their parameters: xterm takes attribute 8, conceal, in both;
++   - `ESC % …` other than `ESC % G`: it takes the terminal out of UTF-8, where `Û` (C3 9B)
++     would hold a CSI;
++   - a raw byte `0x80` to `0x9F` that is not part of a UTF-8 character. Only that byte
++     goes: it is not a control and neither starts nor ends a string;
++   - sequences without effect: one cut short by CAN, SUB, `ESC` or a byte that can't be
++     part of it, and a CSI whose parameters are not in the standard form. Their start could
++     otherwise be completed by later text.
++
++   A terminal acts on a control character inside a control or escape sequence, so when the
++   sequence is removed, those characters stay (except ENQ, and DEL, which has no effect
++   there). That includes one between `ESC` and the next byte of a string introducer:
++   `ESC CR ] 0 ; t BEL` leaves the CR. Control characters in the string itself go with it.
++
++   Kept unchanged: everything else, in particular text, other SGR, CR, LF, TAB, backspace,
++   BEL outside a string, `ESC 7`, `ESC 8`, `ESC =`, `ESC >`, `ESC ( 0`, cursor movement,
++   erasing, scrolling, and private modes other than 2048, including the alternate screen,
++   mouse and bracketed paste. Text without a newline, such as a sudo prompt, is sent at
++   once.
++
++   Limits:
++   - A string is removed up to 4096 bytes, counted from the first byte of its introducer to
++     the last byte of its terminator. If it is not complete by then, exactly those 4096
++     bytes are dropped (but for control characters inside the introducer, above) and the
++     rest is ordinary text, still filtered. So a longer clipboard write or a sixel image
++     leaves readable rubbish on the screen, and a prompt printed after an unfinished string
++     is not shown until the bound. CAN and SUB end a string and go with it; an `ESC` not
++     followed by `\` ends it and starts a new sequence. The same bound holds for any other
++     sequence.
++   - A sequence is queued whole or dropped whole when the 1 MiB queue is full.
++   - A sequence the command left unfinished at its end is dropped and does not carry over.
++   - Known limit: the terminal can take the first bytes of a kept sequence and then stop
++     reading. If it reads again during the run, the rest comes next. If it stalls until the
++     end of the run, the start of that one sequence stays on it and nl-shell can't take it
++     back; what is printed next may complete it. `mirror_dropped` is then true, and what
++     the terminal got is a prefix of what was queued: of the whole filtered copy, or, if
++     the queue overflowed earlier in the run, of the copy without what was dropped then.
++   - Known limit: some kept sequences can make a terminal send input. Focus reports
++     (`CSI ? 1004 h`), the mouse modes and the DEC locator (`CSI … ' z`, `CSI … ' {`,
++     `CSI … ' w`) do so on a later user action, for as long as they are on; a terminal may
++     also report the focus as soon as 1004 is set (not tested). `CSI ? … c` sets the cursor
++     shape on the Linux console, but some terminals (perhaps `st`; not tested) may answer
++     it as `CSI … c`.
++   - Cost: a program that asks the terminal a question gets no answer. `vim` falls back to
++     its defaults; a tool that waits for a cursor position report may pause or draw in the
++     wrong place.
++   - Not covered: text can still be hidden or nl-shell's screen imitated by erasing, cursor
++     movement or equal colours, and a mode a program leaves on stays on.
+ 3. On `SIGWINCH`, nl-shell MUST copy the real terminal's size to the PTY.
+ 4. Ctrl-C, Ctrl-Z and other control keys travel as bytes; nl-shell MUST NOT intercept
+    them while a command runs.
+@@ -551,7 +628,8 @@ The session tests for #10 (#101, #102, #120, #121) MUST cover at least these vec
+ `tests/test_session.py` checks vectors 1–8, 9 typed raw, 10 and 12 against a real bash
+ (5.1, 5.2 and 5.3, each in CI), and that a job notice lands in the next command's output
+ (§4.1). `tests/test_session_terminal.py` checks vector 10 with Ctrl-C typed on the
+-terminal and vector 11 with `printf` instead of `less` (§6). It checks vector 15 at
++terminal, vector 11 with `printf` instead of `less`, and the output filter's lists and
++limits (§6). It checks vector 15 at
+ session level (the background job finishes while the session is idle; the buffer holds the
+ last 64 KiB and the dropped count), and only the buffering part of 13 and 14: the text is
+ held back from the screen and is handed over under `[background output]`. The
+diff --git a/src/nl_shell/session_terminal.py b/src/nl_shell/session_terminal.py
+index e832215..4bc0c18 100644
+--- a/src/nl_shell/session_terminal.py
++++ b/src/nl_shell/session_terminal.py
+@@ -6,6 +6,9 @@ command between sending the paste and its ``D`` record:
+ - the real terminal is put in raw mode and every byte typed on it goes to the PTY master
+   unchanged; no forwarded byte is logged, captured or kept (§6.1). Bytes typed before the
+   paste are discarded, and bytes still queued in nl-shell when ``D`` arrives are dropped;
++- the copy of PTY output goes through :class:`OutputFilter`, which takes out what must not
++  reach a real terminal (clipboard and title strings, requests the terminal answers,
++  concealed text); the capture stays raw;
+ - PTY output is copied to the real terminal and captured, except on the alternate screen:
+   capture stops on ``ESC [?1049h``, ``ESC [?47h`` or ``ESC [?1047h`` and resumes only on
+   the reset of the same mode, wherever the mode appears in the sequence (§6.2). The copy
+@@ -43,7 +46,7 @@ import threading
+ import time
+ import tty
+ 
+-__all__ = ["Terminal"]
++__all__ = ["OutputFilter", "Terminal"]
+ 
+ # Forwarded input goes to the session master in writes of at most this many bytes, and the
+ # control channel is checked before every one of them (the brief of #102).
+@@ -134,6 +137,297 @@ class _AltScreen:
+         return held if self.mode is None else b""
+ 
+ 
++# ----- what of a command's output may reach the real terminal (§6.2, #163) --
++#
++# The filter sends only text and complete escape sequences. One that is cut short by another
++# control, or that no terminal defines, has no effect there and is dropped whole: if its
++# start were sent, the text after a removed sequence could complete it (``ESC [``, a removed
++# ``ESC [6n``, then the text ``6n``).
++
++# The longest string or sequence the filter removes or waits for, from the first byte of
++# its introducer to the last of its end. Past it the filter is back in ordinary text.
++SEQUENCE_LIMIT = 4096
++
++# Text: controls other than ENQ and ESC, and whole UTF-8 characters, including the C1
++# controls (C2 80 to C2 9F) other than the string introducers, CSI and DECID.
++_TEXT = re.compile(
++    rb"(?:[\x00-\x04\x06-\x1a\x1c-\x7f]++"
++    rb"|\xc2[\x80-\x8f\x91-\x97\x99\x9c\xa0-\xbf]|[\xc3-\xdf][\x80-\xbf]"
++    rb"|\xe0[\xa0-\xbf][\x80-\xbf]|\xed[\x80-\x9f][\x80-\xbf]"
++    rb"|[\xe1-\xec\xee\xef][\x80-\xbf]{2}"
++    rb"|\xf0[\x90-\xbf][\x80-\xbf]{2}|[\xf1-\xf3][\x80-\xbf]{3}"
++    rb"|\xf4[\x80-\x8f][\x80-\xbf]{2})++"
++)
++# A character whose last bytes are still to come, at the end of a read.
++_PARTIAL_CHAR = re.compile(
++    rb"(?:[\xc2-\xdf]|\xe0[\xa0-\xbf]?|\xed[\x80-\x9f]?|[\xe1-\xec\xee\xef][\x80-\xbf]?"
++    rb"|\xf0(?:[\x90-\xbf][\x80-\xbf]?)?|[\xf1-\xf3][\x80-\xbf]{0,2}"
++    rb"|\xf4(?:[\x80-\x8f][\x80-\xbf]?)?)\Z"
++)
++# A terminal acts on a control character inside a sequence and then goes on with the
++# sequence, so the patterns allow them there (all but CAN, SUB and ESC, which end it).
++_ESCAPE = re.compile(rb"\x1b([\x00-\x17\x19\x1c-\x2f\x7f]*+)([\x30-\x7e])?")
++_CSI_REST = re.compile(rb"([\x00-\x17\x19\x1c-\x3f\x7f]*+)([\x40-\x7e])?")
++# Private marker, parameters, intermediate.
++_CSI_BODY = re.compile(rb"([<=>?]?)([0-9:;]*)([ -/]?)")
++_CONTROLS = bytes(range(0x20)) + b"\x7f"
++_NOT_CONTROLS = b"\x05\x1b" + bytes(range(0x20, 0x100))  # what never stays on its own
++_RAW_C1 = bytes(range(0x80, 0xA0))
++
++# The second byte of the 7-bit form and of the C1 form (after C2) of each string
++# introducer. ``ESC k`` is the title string of tmux and screen; it has no C1 form.
++_STRINGS = frozenset(b"]PX^_k")
++_C1_STRINGS = frozenset(b"\x9d\x90\x98\x9e\x9f")
++_STRING_END = re.compile(rb"[\x18\x1a\x1b]|\xc2\x9c")
++_OSC_END = re.compile(rb"[\x07\x18\x1a\x1b]|\xc2\x9c")
++
++# Control sequences the copy never sends, as intermediate + final byte, with the private
++# markers they count for (None: any).
++_REMOVED_CSI: dict[bytes, tuple[bytes, ...] | None] = {
++    b"c": (b"", b">", b"="),  # device attributes (``CSI ? c`` is Linux's cursor shape)
++    b"n": (b"", b"?"),  # status and cursor position reports
++    b"$p": None,  # DECRQM, mode state
++    b"x": None,  # DECREQTPARM
++    b"q": (b">",),  # XTVERSION
++    b" q": (b">",),  # kitty's multiple cursors query
++    b"u": (b"?",),  # kitty's keyboard query
++    b"*y": None,  # DECRQCRA, checksum of a screen area
++    b"t": None,  # window operations and reports
++    b"i": None,  # printing
++    # Conceal without SGR: xterm takes attribute 8 for a rectangle.
++    b"$r": None,  # DECCARA, set attributes
++    b"$t": None,  # DECRARA, reverse attributes
++    # Other requests that xterm or a VT answers.
++    b"m": (b"?",),  # XTQMODKEYS
++    b"g": (b"?",),  # XTQFMTKEYS
++    b"S": (b"?",),  # XTSMGRAPHICS
++    b"#S": None,  # XTTITLEPOS, position on the title stack
++    b"#R": None,  # XTREPORTCOLORS
++    b"#|": None,  # XTREPORTSGR
++    b"'|": None,  # DECRQLP, locator position
++    b'"v': None,  # DECRQDE, displayed extent
++    b"$w": None,  # DECRQPSR, cursor and tab state
++    b"$u": None,  # DECRQTSR, terminal state
++    b"&u": None,  # DECRQUPSS, preferred character set
++    b"+x": None,  # DECRQPKFM, function keys
++    b"+p": None,  # DECSR, secure reset with a confirmation
++}
++
++
++def _conceals(param: bytes) -> bool:
++    """An SGR parameter that is 8 (leading zeros and subparameters allowed), or that has
++    no meaning and could become 8 in a parser that lets large numbers overflow."""
++    digits = param.split(b":", 1)[0].lstrip(b"0")
++    return digits == b"8" or len(digits) > 3
++
++
++def _reveal(params: bytes) -> bytes | None:
++    """SGR parameters without conceal; None if none are left (an empty list would be a
++    reset). The numbers of a colour (``38;5;8``) are not conceal. An underline colour
++    (58) that holds an 8 gets its colon form: terminals that don't know 58, such as xterm,
++    would read ``58;5;8`` as blink and conceal, but skip ``58:5:8`` whole."""
++    parts = params.split(b";")
++    if not any(_conceals(part) for part in parts):
++        return params
++    kept: list[bytes] = []
++    pos = 0
++    while pos < len(parts):
++        if parts[pos].lstrip(b"0") in (b"38", b"48", b"58"):
++            kind = parts[pos + 1].lstrip(b"0") if pos + 1 < len(parts) else b""
++            size = {b"5": 3, b"2": 5}.get(kind, 0)
++            colour = parts[pos : pos + size]
++            if not size or len(colour) < size or any(b":" in part for part in colour):
++                break  # not a colour: terminals differ on what the rest then means
++            if parts[pos].lstrip(b"0") == b"58":
++                if kind == b"2":
++                    colour.insert(2, b"")  # the colour space
++                colour = [b":".join(colour)]
++            kept += colour
++            pos += size
++            continue
++        if not _conceals(parts[pos]):
++            kept.append(parts[pos])
++        pos += 1
++    return b";".join(kept) if kept else None
++
++
++def _sets_resize_reports(param: bytes) -> bool:
++    """A private mode parameter that holds 2048, in-band resize reports. A number that is
++    2048 in a parser with 16-bit or wider numbers that wrap counts too; for that, only its
++    last 16 digits matter (65536 divides 10**16)."""
++    return any(
++        digits and int(digits[-16:]) % 65536 == 2048 for digits in param.split(b":")
++    )
++
++
++def _without_resize_reports(params: bytes) -> bytes | None:
++    """The private modes to set without 2048; None if none are left. A terminal that has
++    this mode answers at once with its size, and again at each resize."""
++    parts = params.split(b";")
++    kept = [part for part in parts if not _sets_resize_reports(part)]
++    if len(kept) == len(parts):
++        return params
++    return b";".join(kept) if any(kept) else None
++
++
++class OutputFilter:
++    """What of a command's output may reach the real terminal (pty-protocol v1 §6.2): no
++    clipboard, title or other control string, no request the terminal answers, no in-band
++    resize reports, no window operation, no printing and no concealed text. Everything
++    else passes unchanged.
++
++    :meth:`feed` takes the output in any pieces and returns units: runs of text, and whole
++    sequences, which a caller that drops output must drop whole. The real terminal is
++    taken to decode UTF-8, as in :class:`_AltScreen`."""
++
++    def __init__(self) -> None:
++        self._held = b""  # the start of a sequence or character, split across reads
++        self._left = 0  # inside a string: how many more bytes it may take
++        self._string_end = _STRING_END
++
++    def feed(self, data: bytes) -> list[bytes]:
++        buf = self._held + data
++        self._held = b""
++        out: list[bytes] = []
++        pos = 0
++        while pos < len(buf):
++            if self._left:
++                pos = self._skip_string(buf, pos)
++                continue
++            text = _TEXT.match(buf, pos)
++            if text:
++                out.append(text.group())
++                pos = text.end()
++                continue
++            byte = buf[pos]
++            if byte == 0x1B or (byte == 0xC2 and pos + 1 < len(buf)):
++                pos = self._sequence(buf, pos, out)
++            elif byte == 0x05 or 0x80 <= byte <= 0x9F:
++                pos += 1  # ENQ; a raw C1 byte, which is not a control in UTF-8 (#164)
++            elif _PARTIAL_CHAR.match(buf, pos):
++                self._held = buf[pos:]
++                break
++            else:
++                out.append(buf[pos : pos + 1])  # not UTF-8: shown as U+FFFD
++                pos += 1
++        return out
++
++    def finish(self) -> list[bytes]:
++        """At the end of the output: an unfinished sequence is dropped, so it can't swallow
++        what is printed next, and does not carry over."""
++        held, self._held = self._held, b""
++        in_string, self._left = self._left > 0, 0
++        if in_string:
++            return []
++        if held.startswith((b"\x1b", b"\xc2\x9b")):
++            held = held.translate(None, _NOT_CONTROLS)
++        else:
++            held = held.translate(None, _RAW_C1)  # an unfinished character
++        return [held] if held else []
++
++    def _skip_string(self, buf: bytes, pos: int) -> int:
++        """Drop string bytes from ``pos``; the position where the filter goes on."""
++        limit = pos + self._left
++        end = self._string_end.search(buf, pos, limit)
++        if end is None:
++            stop = min(limit, len(buf))
++            if stop < limit and buf[stop - 1] == 0xC2:
++                stop -= 1  # may be the first byte of ST
++                self._held = buf[stop:]
++                self._left -= stop - pos
++                return len(buf)
++            self._left -= stop - pos
++            return stop
++        stop = end.end()
++        if end.group() == b"\x1b" and stop < limit:
++            if stop == len(buf):  # ST or a new sequence: the next byte tells
++                self._held = b"\x1b"
++                self._left -= end.start() - pos
++                return stop
++            stop = stop + 1 if buf[stop] == 0x5C else end.start()
++        self._left = 0
++        return stop
++
++    def _sequence(self, buf: bytes, pos: int, out: list[bytes]) -> int:
++        """Handle the sequence that starts at ``pos``: add what may be shown of it to
++        ``out``, or hold it if the rest is still to come."""
++        if buf[pos] == 0x1B:
++            match = _ESCAPE.match(buf, pos)
++            assert match is not None
++            between = match.group(1).translate(None, _CONTROLS)
++            final = match.group(2)
++            csi = final == b"[" and not between
++            string = final is not None and not between and final[0] in _STRINGS
++            osc = final == b"]"
++            # ``ESC % @`` and the like leave UTF-8, on which the rest of the filter relies
++            # (``Û`` would then hold a CSI); ``ESC % G`` selects it.
++            removed = (final == b"Z" and not between) or (
++                between.startswith(b"%") and between + (final or b"") != b"%G"
++            )
++            end = match.end()
++        else:
++            second = buf[pos + 1]
++            final = b""
++            csi = second == 0x9B
++            string = second in _C1_STRINGS
++            osc = second == 0x9D
++            removed = second == 0x9A  # DECID, as ESC Z
++            end = pos + 2
++            if not (csi or string or removed):  # a broken character, not a sequence
++                out.append(buf[pos : pos + 1])
++                return pos + 1
++        params = b""
++        if csi:
++            match = _CSI_REST.match(buf, end)
++            assert match is not None
++            params, final = match.group(1).translate(None, _CONTROLS), match.group(2)
++            end = match.end()
++
++        size = end - pos
++        if size > SEQUENCE_LIMIT or (final is None and size == SEQUENCE_LIMIT):
++            end = pos + SEQUENCE_LIMIT
++            removed = True
++        elif final is None and end == len(buf):
++            self._held = buf[pos:]
++            return end
++        elif string:
++            self._left = SEQUENCE_LIMIT - size
++            self._string_end = _OSC_END if osc else _STRING_END
++            removed = True  # but not a control character inside the introducer, below
++        raw = buf[pos:end]
++        shown: bytes | None = raw.replace(b"\x05", b"")
++        if removed or final is None:
++            shown = None
++        elif csi:
++            body = _CSI_BODY.fullmatch(params)
++            if body is None:
++                shown = None  # not a form any terminal defines
++            else:
++                marker, numbers, intermediate = body.groups()
++                markers = _REMOVED_CSI.get(intermediate + final, ())
++                kept: bytes | None = numbers
++                if markers is None or marker in markers:
++                    kept = None
++                elif marker + intermediate + final == b"m":
++                    kept = _reveal(numbers)
++                elif marker + intermediate + final == b"?h":
++                    kept = _without_resize_reports(numbers)
++                if kept is None:
++                    shown = None
++                elif kept != numbers:
++                    intro = b"\x1b[" if raw[0] == 0x1B else b"\xc2\x9b"
++                    inside = raw.translate(None, _NOT_CONTROLS)
++                    if inside:
++                        out.append(inside)
++                    shown = intro + marker + kept + final
++        if shown is None:
++            # The terminal acts on the control characters inside, so they stay.
++            shown = raw.translate(None, _NOT_CONTROLS)
++        if shown:
++            out.append(shown)
++        return end
++
++
+ def _open_private(fd: int) -> tuple[int, bool]:
+     """A non-blocking way to write to what ``fd`` refers to, without changing ``fd``.
+ 
+@@ -196,7 +490,8 @@ class _Ownership:
+         self._master_blocking: bool | None = None
+         self._out = terminal.output_fd  # where the copy is written (see begin)
+         self._out_own = False  # _out is nl-shell's own description, closed in end()
+-        self._mirror = bytearray()  # PTY output not yet taken by the real terminal
++        self._filter = OutputFilter()  # what of the output the copy may hold
++        self._mirror = bytearray()  # filtered PTY output not yet taken by the terminal
+         self.mirror_dropped = False  # some of the copy never reached the real terminal
+         self._previous_winch: object = None
+         self._winch_installed = False
+@@ -321,18 +616,28 @@ class _Ownership:
+     # ----- output (§6.2) --
+ 
+     def mirror(self, data: bytes) -> None:
+-        """Copy the command's output to the real terminal: queue it and write what the
+-        terminal takes now, without waiting. :meth:`pump` writes the rest when the
++        """Copy the command's output to the real terminal, filtered: queue it and write
++        what the terminal takes now, without waiting. :meth:`pump` writes the rest when the
+         terminal is writable. Past ``MIRROR_LIMIT`` queued bytes the copy is dropped."""
+         if not self._output_open:
+             return
+-        room = MIRROR_LIMIT - len(self._mirror)
+-        if len(data) > room:
+-            self.mirror_dropped = True
+-            data = data[: max(room, 0)]
+-        self._mirror += data
++        self._queue(self._filter.feed(data))
+         self._write_mirror()
+ 
++    def _queue(self, units: list[bytes]) -> None:
++        """Queue what fits. A sequence is queued whole or not at all: cut in the middle, it
++        would join the text queued after it, once there is room again, into another one."""
++        for unit in units:
++            room = MIRROR_LIMIT - len(self._mirror)
++            if len(unit) > room:
++                self.mirror_dropped = True
++                if unit[0] != 0x1B and unit[:2] != b"\xc2\x9b":  # text: cut at a character
++                    while room > 0 and 0x80 <= unit[room] <= 0xBF:
++                        room -= 1
++                    self._mirror += unit[: max(room, 0)]
++                return
++            self._mirror += unit
++
+     def _write_mirror(self) -> bool:
+         """One write of the queued copy that cannot block; True if the terminal took
+         bytes."""
+@@ -363,6 +668,9 @@ class _Ownership:
+         """At the end of the run: write the rest of the copy while the terminal keeps
+         taking it, for at most ``MIRROR_SETTLE`` s; then drop what is left and set
+         ``mirror_dropped``. ``Session`` calls it before building the result."""
++        rest = self._filter.finish()  # what it held may be an echo of forwarded input
++        if self._output_open:
++            self._queue(rest)
+         fd = self._out
+         deadline = time.monotonic() + MIRROR_SETTLE
+         try:
+diff --git a/tests/test_session_terminal.py b/tests/test_session_terminal.py
+index 8cdfe3d..44892a1 100644
+--- a/tests/test_session_terminal.py
++++ b/tests/test_session_terminal.py
+@@ -979,3 +979,683 @@ def test_a_session_dropped_without_close_is_collected_and_bash_ends(tmp_path, mo
+         if leaked is not None:
+             leaked.close()
+         del leaked
++
++
++# ==== #163: what of the output may reach the real terminal (pty-protocol v1 §6.2) ====
++# Each table maps a name to (what the command prints, what the terminal gets). The
++# end-to-end tests print it with a real bash; the filter tests feed it in pieces.
++#
++# A terminal takes every sequence in two spellings, ``ESC [`` and U+009B (C2 9B), and so
++# on. _REMOVED and _KEPT are written in the first; ``_spelled`` makes the second from it,
++# so that no entry can be tested in one spelling only. What has one spelling is in the
++# _SINGLE tables.
++
++_C1_FORMS = {
++    b"\x1b[": b"\xc2\x9b",
++    b"\x1b]": b"\xc2\x9d",
++    b"\x1b\\": b"\xc2\x9c",
++    b"\x1bP": b"\xc2\x90",
++    b"\x1bX": b"\xc2\x98",
++    b"\x1b^": b"\xc2\x9e",
++    b"\x1b_": b"\xc2\x9f",
++    b"\x1bZ": b"\xc2\x9a",
++}
++
++_REMOVED = {
++    # Control strings.
++    "osc-52": (b"\x1b]52;c;QUFB\x07", b""),
++    "osc-52-query": (b"\x1b]52;c;?\x1b\\", b""),
++    "osc-title": (b"\x1b]0;title\x1b\\\x1b]1;icon\x07\x1b]2;title\x07", b""),
++    "osc-colour-query": (b"\x1b]11;?\x07", b""),
++    "osc-without-number": (b"\x1b]\x07\x1b]x\x1b\\", b""),
++    "osc-8-link": (b"\x1b]8;;http://x\x1b\\text\x1b]8;;\x1b\\", b"text"),
++    "osc-utf8-text": (b"\x1b]2;\xe2\x9c\x9c \xc3\x9b\x07", b""),
++    "osc-ended-by-can": (b"\x1b]0;a\x18b", b"b"),
++    "dcs": (b"\x1bP$qm\x1b\\", b""),
++    "dcs-keeps-bel-inside": (b"\x1bPa\x07b\x1b\\", b""),
++    "dcs-ended-by-sub": (b"\x1bPa\x1ab", b"b"),
++    "sos": (b"\x1bXhi\x1b\\", b""),
++    "pm": (b"\x1b^hi\x1b\\", b""),
++    "apc": (b"\x1b_Gi=1,a=q;AAAA\x1b\\", b""),
++    # Requests the terminal answers.
++    "device-attributes": (b"\x1b[c\x1b[0c", b""),
++    "device-attributes-secondary": (b"\x1b[>c\x1b[>0c", b""),
++    "device-attributes-tertiary": (b"\x1b[=c\x1b[=0c", b""),
++    "status": (b"\x1b[5n", b""),
++    "cursor-position": (b"\x1b[6n\x1b[06n", b""),
++    "status-private": (b"\x1b[?6n\x1b[?15n\x1b[?996n", b""),
++    "mode-state": (b"\x1b[4$p", b""),
++    "mode-state-private": (b"\x1b[?2026$p", b""),
++    "terminal-parameters": (b"\x1b[x\x1b[1x", b""),
++    "version": (b"\x1b[>q\x1b[>0q", b""),
++    "keyboard-query": (b"\x1b[?u", b""),
++    "checksum": (b"\x1b[1;1;1;1;2;2*y", b""),
++    "identify": (b"\x1bZ", b""),
++    "key-modifier-query": (b"\x1b[?4m", b""),
++    "key-format-query": (b"\x1b[?1g", b""),
++    "graphics-query": (b"\x1b[?1;1;0S", b""),
++    "colour-stack-query": (b"\x1b[#R", b""),
++    "sgr-query": (b"\x1b[1;1;1;1#|", b""),
++    "locator-query": (b"\x1b[1'|", b""),
++    "extent-query": (b'\x1b["v', b""),
++    "presentation-query": (b"\x1b[1$w", b""),
++    "terminal-state-query": (b"\x1b[1$u", b""),
++    "charset-query": (b"\x1b[&u", b""),
++    "function-key-query": (b"\x1b[1+x", b""),
++    "secure-reset": (b"\x1b[1+p", b""),
++    "cursors-query": (b"\x1b[> q", b""),
++    "title-stack-query": (b"\x1b[#S\x1b[1;2#S", b""),
++    # Mode 2048: a terminal that has it reports its size as soon as the mode is set.
++    "resize-reports": (b"\x1b[?2048h\x1b[?02048h\x1b[?2048;2048h", b""),
++    "resize-reports-first": (b"\x1b[?2048;25h", b"\x1b[?25h"),
++    "resize-reports-last": (b"\x1b[?2004;2048h", b"\x1b[?2004h"),
++    "resize-reports-between": (b"\x1b[?7;2048;0025h", b"\x1b[?7;0025h"),
++    "resize-reports-with-the-alternate-screen": (
++        b"\x1b[?1049;2048hx\x1b[?1049l", b"\x1b[?1049hx\x1b[?1049l"),
++    "resize-reports-with-control-inside": (b"\x1b[?25;20\r48h", b"\r\x1b[?25h"),
++    # An empty number is no mode; 67584 is 2048 in a parser with 16-bit numbers.
++    "resize-reports-odd-forms": (b"\x1b[?2048;h\x1b[?2048:1h\x1b[?67584h", b""),
++    # Window operations and printing.
++    "window": (b"\x1b[t\x1b[21t\x1b[8;50;100t", b""),
++    "print": (b"\x1b[i\x1b[5i", b""),
++    "print-private": (b"\x1b[?5i", b""),
++    # Concealed text.
++    "conceal": (b"\x1b[8mhide\x1b[0m", b"hide\x1b[0m"),
++    "conceal-zeros": (b"\x1b[008mhide", b"hide"),
++    "conceal-subparameter": (b"\x1b[8:1mhide", b"hide"),
++    "conceal-among-others": (b"\x1b[0;8;31mred", b"\x1b[0;31mred"),
++    "conceal-after-empty": (b"\x1b[;8mx", b"\x1b[mx"),
++    "conceal-after-colour": (b"\x1b[38;5;8;8mx", b"\x1b[38;5;8mx"),
++    "conceal-after-rgb": (b"\x1b[48;2;8;8;8;8;1mx", b"\x1b[48;2;8;8;8;1mx"),
++    "conceal-after-colon-colour": (b"\x1b[38:5:8;8mx", b"\x1b[38:5:8mx"),
++    "conceal-after-no-colour": (b"\x1b[1;38;3;8mx", b"\x1b[1mx"),
++    # xterm takes attribute 8 for a rectangle too. Both go whatever their parameters.
++    "conceal-in-a-rectangle": (b"x\x1b[1;1;50;200;8$r\x1b[1;1;2;2;1$r\x1b[$r", b"x"),
++    "conceal-by-reversing-a-rectangle": (
++        b"x\x1b[1;1;50;200;8$t\x1b[1;1;2;2;1$t\x1b[$t", b"x"),
++    # A terminal that does not know 58 would read the 5 and the 8 on their own.
++    "underline-colour": (b"\x1b[58;5;8mx\x1b[58;2;8;0;8mx",
++                         b"\x1b[58:5:8mx\x1b[58:2::8:0:8mx"),
++    # A terminal acts on a control inside a sequence and goes on with the sequence.
++    "query-with-control-inside": (b"\x1b[6\nn\x1b[5\x05n", b"\n"),
++    "conceal-with-control-inside": (b"\x1b[1;\n8mx", b"\n\x1b[1mx"),
++    # What is removed must not leave a start that the text after it completes.
++    "query-inside-a-sequence": (b"\x1b[3\x1b[6n6n", b"6n"),
++    "string-inside-a-sequence": (b"\x1b[3\x1b]0;t\x076n", b"6n"),
++    "cut-by-can": (b"\x1b[6\x18n", b"\x18n"),
++    # No exception for full-screen programs.
++    "on-the-alternate-screen": (
++        b"\x1b[?1049h\x1b]52;c;QUFB\x07\x1b[6n\x1b[8;1mx\x1b[?1049l",
++        b"\x1b[?1049h\x1b[1mx\x1b[?1049l"),
++}
++
++_REMOVED_SINGLE = {
++    "enq": (b"a\x05b", b"ab"),
++    "osc-ended-in-the-other-spelling": (b"\x1b]0;a\xc2\x9cb\xc2\x9d0;a\x1b\\c", b"bc"),
++    "dcs-ended-in-the-other-spelling": (b"\x1bPa\xc2\x9cb\xc2\x90a\x1b\\c", b"bc"),
++    "tmux-title": (b"\x1bktitle\x1b\\a\x1bktitle\xc2\x9cb", b"ab"),
++    "string-ended-by-esc": (b"\x1b]0;a\x1b[31mb\x1bPa\x1b[6nc", b"\x1b[31mbc"),
++    "string-c1-ended-by-esc": (b"\xc2\x9d0;a\x1b[31mb\xc2\x90a\x1b[6nc", b"\x1b[31mbc"),
++    "string-ended-by-two-esc": (b"\x1b]0;a\x1b\x1b\\b", b"\x1b\\b"),
++    # Between ESC and the next byte a terminal acts on a control; inside the string it
++    # does not.
++    "osc-with-cr-in-introducer": (b"ab\x1b\r]0;\rt\x07c", b"ab\rc"),
++    "osc-with-bel-in-introducer": (b"\x1b\x07]0;t\x07a", b"\x07a"),
++    "dcs-with-controls-in-introducer": (b"\x1b\n\x05\tPa\nb\x1b\\c", b"\n\tc"),
++    "sos-pm-apc-with-cr-in-introducer": (
++        b"\x1b\rXa\x1b\\b\x1b\r^a\x1b\\c\x1b\r_a\x1b\\d", b"\rb\rc\rd"),
++    "tmux-title-with-cr-in-introducer": (b"\x1b\rktitle\x1b\\a", b"\ra"),
++    # A raw C1 byte is no control: it alone goes, and it neither starts nor ends a string.
++    "raw-c1": (b"a\x9dtext\x07b\x9b6nc\x90d\x9ae", b"atext\x07b6ncde"),
++    "raw-st-in-a-string": (b"\x1b]0;a\x9cb\x07c", b"c"),
++    "raw-c1-after-a-broken-character": (b"\xe0\x82\x9b6n", b"\xe06n"),
++    "raw-c1-joined-by-enq": (b"\xc2\x05\x9b6n", b"\xc26n"),
++    # The filter reads UTF-8, so the terminal must stay in it.
++    "leave-utf8": (b"\x1b%@\xc3\x9b6n", b"\xc3\x9b6n"),
++}
++
++_KEPT = {
++    "sgr": b"\x1b[0m\x1b[m\x1b[1;4;31m\x1b[28m\x1b[4:3m\x1b[18m\x1b[80m",
++    "colour-8": b"\x1b[38;5;8m\x1b[48;5;8m\x1b[38:5:8m\x1b[38;2;8;8;8m\x1b[1;38;5;8;4m",
++    "cursor": b"\x1b[H\x1b[10;5H\x1b[3A\x1b[8C\x1b[8G\x1b[s\x1b[u\x1b[2 q",
++    "erase-and-scroll": b"\x1b[2J\x1b[K\x1b[8X\x1b[1;24r\x1b[2S\x1b[8T\x1b[8L\x1b[8M",
++    "modes": b"\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[?2004h\x1b[?2004l\x1b[?25h\x1b[4h",
++    # Known limit (§6.2): these can make a terminal send input on a later user action.
++    "focus-and-mouse-modes": b"\x1b[?1004h\x1b[?1002;1006h\x1b[?1003h\x1b[?1004l",
++    "locator-reports": b"\x1b[1;2'z\x1b[1'{\x1b[1;1;2;2'w\x1b[0'z",
++    "alternate-screen": b"\x1b[?1049h\x1b[Hdrawn\x1b[?1049l",
++    # Close to a removed request, but not one.
++    "look-alikes": b"\x1b[>4;1m\x1b[>1u\x1b[?0c\x1b[!p\x1b[1;1;2;2$x\x1b[1 t",
++    "mode-look-alikes": b"\x1b[?2048l\x1b[2048h\x1b[?204;8h\x1b[?12048h\x1b[?20480h",
++    "control-inside": b"\x1b[3\n1m",
++}
++
++_KEPT_SINGLE = {
++    "text": b"plain \xc3\xa9 \xe2\x82\xac \xf0\x9f\x98\x80",
++    "c1-values-in-characters": b"\xc3\x9b6n \xd1\x9b6n \xe2\x9d\x9d0;x\x07 \xd0\x90q",
++    "controls": b"a\r\n\tb\x08 \x08\x07",
++    "short-escapes": b"\x1b7\x1b8\x1b=\x1b>\x1b(0q\x1b(B\x1bM\x1b%G",
++    "not-utf8": b"caf\xe9 \xff",
++    "sudo-prompt": b"[nl-shell sudo 0123abcdef] password: ***\x08 \x08\x08 \x08\r\n",
++}
++
++_SPELLINGS = ["esc", "c1"]
++
++
++def _spelled(data: bytes, spelling: str) -> bytes:
++    if spelling == "c1":
++        for esc, c1 in _C1_FORMS.items():
++            data = data.replace(esc, c1)
++        assert b"\x1b" not in data, data
++    return data
++
++
++def _cases(spelling: str) -> dict[str, tuple[bytes, bytes]]:
++    """Every case of the four tables that has this spelling."""
++    cases = {**_REMOVED, **{name: (data, data) for name, data in _KEPT.items()}}
++    cases = {name: (_spelled(data, spelling), _spelled(shown, spelling))
++             for name, (data, shown) in cases.items()}
++    if spelling == "esc":
++        cases.update(_REMOVED_SINGLE)
++        cases.update({name: (data, data) for name, data in _KEPT_SINGLE.items()})
++    return cases
++
++
++def _printf(data: bytes) -> str:
++    return "printf '" + "".join(f"\\{byte:03o}" for byte in data) + "'"
++
++
++def _crlf(data: bytes) -> bytes:
++    return data.replace(b"\n", b"\r\n")  # the session's PTY does this (ONLCR)
++
++
++def _filtered(data: bytes, size: int) -> bytes:
++    """``data`` through one filter, in pieces of ``size`` bytes."""
++    keep = _terminal_module().OutputFilter()
++    units = [unit for i in range(0, len(data), size) for unit in keep.feed(data[i : i + size])]
++    return b"".join(units + keep.finish())
++
++
++def _run_and_see(session, screen, command: str):
++    """Run ``command`` on the stand-in terminal; its result and what the terminal got."""
++    before = len(screen.screen())
++    result = _run(session, command + "; printf '|end'",
++                  _terminal_module().Terminal(screen.fd))
++    _wait_for(lambda: b"|end" in screen.screen()[before:], 3.0, "the end never appeared")
++    shown = screen.screen()[before:]
++    assert result.status == 0 and shown.endswith(b"|end"), (result, shown)
++    return result, shown[: -len(b"|end")]
++
++
++def test_clipboard_write_and_conceal_do_not_reach_the_terminal(start_session, stand_in):
++    # The issue's own example.
++    result, shown = _run_and_see(
++        start_session(), stand_in(),
++        r"printf '\033]52;c;QUFB\007\033[8mhide\033[0m \033[31mred\033[0m\n'")
++    assert shown == b"hide\x1b[0m \x1b[31mred\x1b[0m\r\n"
++    assert result.output == (
++        b"\x1b]52;c;QUFB\x07\x1b[8mhide\x1b[0m \x1b[31mred\x1b[0m\r\n|end")
++    assert not result.mirror_dropped
++
++
++@pytest.mark.parametrize("spelling", _SPELLINGS)
++def test_what_a_command_prints_reaches_the_terminal_filtered(start_session, stand_in,
++                                                            spelling):
++    session = start_session()
++    screen = stand_in()
++    wrong = []
++    for name, (data, expected) in _cases(spelling).items():
++        result, shown = _run_and_see(session, screen, _printf(data))
++        if shown != _crlf(expected):
++            wrong.append(f"{name}: {shown!r}, not {_crlf(expected)!r}")
++        # The capture is raw; it leaves out the alternate screen as before.
++        captured = b"" if b"?1049" in data else _crlf(data)
++        assert result.output == captured + b"|end", name
++        assert not result.mirror_dropped, name  # a removed sequence is not a lost one
++    assert not wrong, "\n".join(wrong)  # a string is printed whole
++    assert not session.degraded
++
++
++@pytest.mark.parametrize("spelling", _SPELLINGS)
++@pytest.mark.parametrize("size", [1, 2, 3, 4096], ids=["bytewise", "2", "3", "whole"])
++def test_the_filter_gives_the_same_result_however_the_output_is_split(size, spelling):
++    wrong = []
++    for name, (data, expected) in _cases(spelling).items():
++        shown = _filtered(data + b"|end", size)
++        if shown != expected + b"|end":
++            wrong.append(f"{name}: {shown!r}, not {expected + b'|end'!r}")
++    assert not wrong, "\n".join(wrong)  # a string is printed whole
++
++
++def test_a_sequence_split_between_writes_is_removed(start_session, stand_in):
++    result, shown = _run_and_see(
++        start_session(), stand_in(),
++        r"printf 'a\033]52;c;QU'; sleep 0.2; printf 'FB\007b\302'; sleep 0.2; "
++        r"printf '\2336'; sleep 0.2; printf 'nc\033[8;3'; sleep 0.2; printf '1md'")
++    assert shown == b"abc\x1b[31md"
++    assert result.output == b"a\x1b]52;c;QUFB\x07b\xc2\x9b6nc\x1b[8;31md|end"
++
++
++# ---- text that must not wait --
++
++
++def test_a_prompt_without_a_newline_appears_at_once(start_session, stand_in):
++    # Seen while the command still waits for the answer; so is the sudo prompt, with the
++    # asterisks and backspaces sudo-rs prints for typed characters.
++    session = start_session()
++    screen = stand_in()
++    prompt = b"[nl-shell sudo 0123abcdef] password: "
++    stars = b"***\x08 \x08"
++
++    def answer() -> None:
++        screen.wait_for_screen(b"\x1b[1mName: \x1b[0m")
++        screen.type(b"x\n")
++        screen.wait_for_screen(prompt)
++        screen.type(b"y\n")
++        screen.wait_for_screen(prompt + stars)
++        screen.type(b"z\n")
++
++    typed = _Later(0.0, answer)
++    result = _run(
++        session,
++        r"stty -echo; printf '\033[1mName: \033[0m'; read -r -t 5 a; "
++        rf"{_printf(prompt)}; read -r -t 5 b; {_printf(stars)}; read -r -t 5 c; "
++        r'stty echo; [ "$a$b$c" = xyz ]',
++        _terminal_module().Terminal(screen.fd))
++    typed.join()
++    assert result.status == 0, "an answer came too late: its prompt was not shown in time"
++    assert not session.degraded
++
++
++def test_text_is_not_held_back_by_the_filter():
++    for name, data in _KEPT_SINGLE.items():
++        keep = _terminal_module().OutputFilter()
++        assert b"".join(keep.feed(data)) == data, name
++        assert keep.finish() == [], name
++
++
++# ---- the bound on strings --
++
++
++@pytest.mark.parametrize("size", [1, 4095, 4096, 4097, 1 << 16])
++@pytest.mark.parametrize(
++    ("start", "stop", "past"),
++    # ``past``: what is left of the terminator when its last byte is byte 4097.
++    [(b"\x1b]52;c;", b"\x07", b"\x07"), (b"\x1b]52;c;", b"\x1b\\", b"\\"),
++     (b"\x1b]52;c;", b"\xc2\x9c", b""), (b"\xc2\x9d52;c;", b"\x07", b"\x07"),
++     (b"\xc2\x9d52;c;", b"\xc2\x9c", b""), (b"\x1bPq", b"\x1b\\", b"\\"),
++     (b"\x1bPq", b"\xc2\x9c", b""), (b"\xc2\x90q", b"\x1b\\", b"\\"),
++     (b"\xc2\x90q", b"\xc2\x9c", b"")],
++    ids=["osc-bel", "osc-st", "osc-c1-st", "c1-osc-bel", "c1-osc-c1-st", "dcs-st",
++         "dcs-c1-st", "c1-dcs-st", "c1-dcs-c1-st"],
++)
++def test_a_string_is_removed_up_to_4096_bytes(start, stop, past, size):
++    def string(length: int) -> bytes:
++        return start + b"A" * (length - len(start) - len(stop)) + stop
++
++    assert _filtered(string(4095) + b"B", size) == b"B"
++    assert _filtered(string(4096) + b"B", size) == b"B"
++    assert _filtered(string(4097) + b"B", size) == past + b"B"
++    # Past the bound the output is ordinary text again, and still filtered.
++    longer = start + b"A" * (4096 - len(start)) + b"rest\x1b[6n\xc2\x9b8m" + stop + b"B"
++    assert _filtered(longer, size) == b"rest" + stop + b"B"
++
++
++@pytest.mark.parametrize("size", [1, 2, 4096, 1 << 16])
++def test_a_control_in_an_introducer_is_shown_and_counts_toward_the_bound(size):
++    def string(length: int) -> bytes:
++        return b"\x1b\r]0;" + b"A" * (length - 6) + b"\x07"
++
++    assert _filtered(string(4096) + b"B", size) == b"\rB"
++    assert _filtered(string(4097) + b"B", size) == b"\r\x07B"
++    # The introducer alone can reach the bound, or pass it.
++    assert _filtered(b"\x1b" + b"\r" * 4094 + b"]B", size) == b"\r" * 4094 + b"B"
++    assert _filtered(b"\x1b" + b"\r" * 4095 + b"]B", size) == b"\r" * 4095 + b"]B"
++    # The run can end inside the string, or before it is known to be one.
++    assert _filtered(b"\x1b\r]0;t", size) == b"\r"
++    assert _filtered(b"\x1b\r", size) == b"\r"
++
++
++@pytest.mark.parametrize(
++    ("start", "stop", "past"),
++    [(b"\x1b]52;c;", b"\x07", b"\x07"), (b"\x1bPq", b"\x1b\\", b"\\")],
++    ids=["osc", "dcs"],
++)
++def test_a_long_string_that_bash_prints_is_removed_up_to_the_bound(start_session, stand_in,
++                                                                  start, stop, past):
++    session = start_session()
++    screen = stand_in()
++    for length, expected in ((4096, b""), (4097, past)):
++        body = length - len(start) - len(stop)
++        result, shown = _run_and_see(
++            session, screen,
++            f"{_printf(start)}; head -c {body} /dev/zero | tr '\\0' A; {_printf(stop)}")
++        assert shown == expected, length
++        assert result.output == start + b"A" * body + stop + b"|end"
++
++
++def test_text_after_an_unfinished_string_appears_after_the_bound(start_session, stand_in,
++                                                                 tmp_path):
++    session = start_session()
++    screen = stand_in()
++    seen: list[bytes] = []
++
++    def look() -> None:
++        # The prompt is byte 5 on of the string, so it is not shown; what follows the
++        # first 4096 bytes is, while the command still runs.
++        _wait_for(lambda: (tmp_path / "asked").exists(), 5.0, "asked")
++        time.sleep(0.2)
++        seen.append(screen.screen())
++        (tmp_path / "go").touch()
++        seen.append(screen.wait_for_screen(b"VISIBLE"))
++        screen.type(b"x\n")
++
++    looked = _Later(0.0, look)
++    result = _run(
++        session,
++        r"stty -echo; printf '\033]0;Name: '; touch asked; "
++        r"until [ -e go ]; do sleep 0.05; done; "
++        f"head -c {4096 - 10} /dev/zero | tr '\\0' A; "
++        r"printf 'VISIBLE'; read -r -t 5 a; stty echo; "
++        r'[ "$a" = x ]',
++        _terminal_module().Terminal(screen.fd))
++    looked.join()
++    assert seen == [b"", b"VISIBLE"]
++    assert result.status == 0, "the text was not shown before the command ended"
++
++
++# ---- the end of a run --
++
++
++def test_an_unfinished_sequence_does_not_reach_the_next_line(start_session, stand_in):
++    session = start_session()
++    screen = stand_in()
++    terminal = _terminal_module().Terminal(screen.fd)
++    unfinished = [b"\x1b", b"\x1b(", b"\x1b[3", b"\x1b[1;8", b"\x1b]0;t", b"\x1b]0;t\x1b",
++                  b"\x1bPq", b"\xc2\x9b3", b"\xc2\x9d0;t", b"\xc2\x9d0;t\xc2", b"\xc2\x90q"]
++    for data in unfinished:
++        before = len(screen.screen())
++        first = _run(session, _printf(b"a" + data), terminal)
++        assert first.output == b"a" + data and not first.mirror_dropped
++        second = _run(session, _printf(b"6n\x07mB|end"), terminal)
++        assert second.output == b"6n\x07mB|end", data
++        _wait_for(lambda: b"|end" in screen.screen()[before:], 3.0, "the end never appeared")
++        assert screen.screen()[before:] == b"a6n\x07mB|end", data
++
++
++def test_an_unfinished_character_at_the_end_is_shown():
++    # It is text, not a sequence; its bytes that are C1 values go like any other raw C1.
++    assert _filtered(b"caf\xe9", 1) == b"caf\xe9"
++    assert _filtered(b"a\xe2\x9b", 1) == b"a\xe2"
++
++
++# ---- a terminal that stops reading --
++
++
++class _Pipe:
++    """A one-page pipe as the real terminal's output side: it takes nothing once full, and
++    is read only when the test does. ``fd`` is the end nl-shell gets."""
++
++    def __init__(self) -> None:
++        self._read_end, self.fd = os.pipe()
++        self.size = fcntl.fcntl(self.fd, fcntl.F_SETPIPE_SZ, 4096)
++        os.set_blocking(self._read_end, False)
++
++    def fill(self) -> None:
++        os.set_blocking(self.fd, False)
++        assert os.write(self.fd, b"\0" * (self.size + 1)) == self.size
++        os.set_blocking(self.fd, True)
++
++    def empty(self) -> None:
++        """Take out what :meth:`fill` put in."""
++        assert self.read() == b"\0" * self.size
++
++    def read(self) -> bytes:
++        """What is in the pipe now, at most one page."""
++        try:
++            return os.read(self._read_end, self.size)
++        except BlockingIOError:
++            return b""
++
++    def read_until(self, text: bytes, limit: float = 5.0) -> bytes:
++        deadline = time.monotonic() + limit
++        data = bytearray()
++        while not data.endswith(text):
++            assert time.monotonic() < deadline, (len(data), bytes(data[-40:]))
++            piece = self.read()
++            data += piece
++            if not piece:
++                time.sleep(0.001)
++        return bytes(data)
++
++    def close(self) -> None:
++        os.close(self._read_end)
++        os.close(self.fd)
++
++
++@pytest.fixture
++def pipe():
++    made = _Pipe()
++    yield made
++    made.close()
++
++
++@pytest.fixture
++def owner(stand_in, pipe):
++    """The terminal side of one run, copying to ``pipe``. The test does what the session's
++    loop does: it hands over output and calls ``pump``."""
++    screen = stand_in()
++    master, slave = os.openpty()
++    owned = _terminal_module().Terminal(screen.fd, pipe.fd).own(master)
++    owned.begin()
++    yield owned
++    owned.end()
++    os.close(master)
++    os.close(slave)
++
++
++def _pump(owned) -> None:
++    owned.pump([], select.select([], owned.write_fds(), [], 0)[1], lambda: False)
++
++
++def _read_again(owned, pipe) -> bytes:
++    """The terminal reads until nothing is queued any more."""
++    data = bytearray()
++    deadline = time.monotonic() + 5.0
++    while owned.write_fds():
++        assert time.monotonic() < deadline, len(data)
++        data += pipe.read()
++        _pump(owned)
++    return bytes(data) + pipe.read()
++
++
++def _colour(spelling: str) -> bytes:
++    return _spelled(b"\x1b[31m", spelling)
++
++
++@pytest.mark.parametrize("spelling", _SPELLINGS)
++def test_a_sequence_cut_at_the_full_queue_does_not_join_later_output(
++        start_session, stand_in, pipe, tmp_path, spelling):
++    # The terminal takes nothing until 1 MiB is queued, with room for only the first 3
++    # bytes of a colour. Then it reads again and the command prints ``6n``.
++    limit = _terminal_module().MIRROR_LIMIT
++    session = start_session()
++    pipe.fill()
++    got: list[bytes] = []
++
++    def read_again() -> None:
++        _wait_for(lambda: (tmp_path / "printed").exists(), 8.0,
++                  "the command did not print")
++        time.sleep(0.3)  # nl-shell reads what is left on the PTY
++        pipe.empty()
++        data = bytearray()
++        deadline = time.monotonic() + 5.0
++        while len(data) < limit - 3:
++            assert time.monotonic() < deadline, len(data)
++            data += pipe.read()
++        time.sleep(0.1)
++        data += pipe.read()
++        (tmp_path / "go").touch()
++        got.append(bytes(data) + pipe.read_until(b"|end"))
++
++    reader = _Later(0.0, read_again)
++    result = _run(
++        session,
++        f"head -c {limit - 3} /dev/zero | tr '\\0' y; {_printf(_colour(spelling))}; "
++        f"touch printed; until [ -e go ]; do sleep 0.05; done; {_printf(b'6n|end')}",
++        _terminal_module().Terminal(stand_in().fd, pipe.fd))
++    reader.join()
++    assert result.mirror_dropped  # the colour did not fit
++    assert got[0].lstrip(b"y") == b"6n|end", got[0].lstrip(b"y")
++    assert len(got[0]) == limit - 3 + len(b"6n|end")
++
++
++@pytest.mark.parametrize("spelling", _SPELLINGS)
++@pytest.mark.parametrize("room", range(6))
++def test_a_sequence_is_queued_whole_or_not_at_all(owner, pipe, room, spelling):
++    colour = _colour(spelling)
++    limit = _terminal_module().MIRROR_LIMIT
++    pipe.fill()
++    owner.mirror(b"y" * (limit - room))
++    owner.mirror(colour)
++    assert owner.mirror_dropped == (room < len(colour))
++    pipe.empty()
++    _pump(owner)
++    data = _read_again(owner, pipe)
++    owner.mirror(b"6n")
++    data += _read_again(owner, pipe)
++    expected = (colour if room >= len(colour) else b"") + b"6n"
++    assert data.lstrip(b"y") == expected
++    assert len(data) == limit - room + len(expected)
++
++
++def test_text_is_cut_between_characters_at_the_full_queue(owner, pipe):
++    limit = _terminal_module().MIRROR_LIMIT
++    pipe.fill()
++    owner.mirror(b"y" * (limit - 2) + b"\xe2\x82\xac" * 2)
++    assert owner.mirror_dropped
++    pipe.empty()
++    _pump(owner)
++    assert _read_again(owner, pipe) == b"y" * (limit - 2)
++
++
++def _write_short(owner, pipe, cut: int, colour: bytes) -> bytes:
++    """Make the terminal take a write that ends ``cut`` bytes into ``colour``; what of the
++    copy is before it. The write is longer than the pipe, which a pipe splits; one that
++    would fit in a page is taken whole or not at all."""
++    text = b"y" * (pipe.size - cut)
++    pipe.fill()
++    owner.mirror(text + colour + b"red")
++    pipe.empty()
++    _pump(owner)
++    return text
++
++
++@pytest.mark.parametrize("spelling", _SPELLINGS)
++@pytest.mark.parametrize("cut", range(1, 5))
++@pytest.mark.parametrize("overflow", [False, True], ids=["queued", "overflow"])
++def test_the_rest_of_a_partly_written_sequence_comes_next(owner, pipe, cut, spelling,
++                                                          overflow):
++    colour = _colour(spelling)
++    text = _write_short(owner, pipe, cut, colour)
++    limit = _terminal_module().MIRROR_LIMIT
++    if overflow:  # what no longer fits is lost, never the rest of the sequence
++        owner.mirror(b"z" * limit)
++    first = pipe.read()
++    assert first == text + colour[:cut]  # the write really ended inside the sequence
++    owner.mirror(_spelled(b"\x1b[6n", spelling) + b"6n")
++    data = first + _read_again(owner, pipe)
++    assert owner.mirror_dropped == overflow
++    copy = text + colour + b"red"
++    if overflow:
++        assert data.startswith(copy + b"z")
++        assert data[len(copy) :].rstrip(b"6n").strip(b"z") == b""
++    else:
++        assert data == copy + b"6n"
++
++
++@pytest.mark.parametrize("spelling", _SPELLINGS)
++@pytest.mark.parametrize("cut", range(1, 5))
++def test_a_terminal_stalled_inside_a_sequence_keeps_only_its_start(owner, pipe, cut,
++                                                                   spelling):
++    # Known limit (§6.2): nl-shell can't take back what the terminal has.
++    colour = _colour(spelling)
++    text = _write_short(owner, pipe, cut, colour)
++    owner.mirror(_spelled(b"\x1b[6n", spelling) + b"6n")
++    began = time.monotonic()
++    owner.settle()
++    assert time.monotonic() - began < 1.5
++    assert owner.mirror_dropped
++    assert pipe.read() == text + colour[:cut]
++    assert pipe.read() == b""
++
++
++@pytest.mark.parametrize("spelling", _SPELLINGS)
++def test_a_stall_after_an_overflow_leaves_a_prefix_of_what_was_queued(owner, pipe,
++                                                                     spelling):
++    # What the full queue dropped is a gap in what the terminal got; the same limit then
++    # holds for the rest.
++    colour = _colour(spelling)
++    limit = _terminal_module().MIRROR_LIMIT
++    pipe.fill()
++    owner.mirror(b"a" * limit)
++    owner.mirror(b"b" + colour + b"6n")
++    assert owner.mirror_dropped
++    pipe.empty()
++    _pump(owner)
++    first = _read_again(owner, pipe)
++    assert len(first) == limit and not first.strip(b"a")
++    text = _write_short(owner, pipe, 3, colour)
++    owner.settle()
++    assert owner.mirror_dropped
++    assert pipe.read() == text + colour[:3]  # and no "b" before it
++    assert pipe.read() == b""
++
++
++def test_a_run_that_ends_on_a_stalled_terminal_leaves_a_prefix(start_session, stand_in,
++                                                              pipe, tmp_path):
++    # The same limit with a real bash and the session's own loop and teardown.
++    session = start_session()
++    pipe.fill()
++    text = b"y" * (pipe.size - 3)
++
++    def take_one_page() -> None:
++        _wait_for(lambda: (tmp_path / "printed").exists(), 5.0,
++                  "the command did not print")
++        time.sleep(0.3)  # nl-shell reads what is left on the PTY
++        pipe.empty()
++
++    reader = _Later(0.0, take_one_page)
++    began = time.monotonic()
++    result = _run(
++        session,
++        f"head -c {len(text)} /dev/zero | tr '\\0' y; printf '\\033[31mred\\033[6n6n'; "
++        "touch printed; sleep 1",
++        _terminal_module().Terminal(stand_in().fd, pipe.fd))
++    reader.join()
++    assert time.monotonic() - began < 4.0
++    assert result.status == 0 and result.mirror_dropped
++    assert result.output == text + b"\x1b[31mred\x1b[6n6n"
++    assert pipe.read() == text + b"\x1b[3"  # a prefix of the filtered copy
++    assert pipe.read() == b""
++    assert not session.degraded
++
++
++def test_nothing_held_is_kept_when_the_terminal_goes_away(stand_in):
++    # A held sequence may be the echo of forwarded input, which is kept nowhere.
++    screen = stand_in()
++    master, slave = os.openpty()
++    read_end, write_end = os.pipe()
++    owned = _terminal_module().Terminal(screen.fd, write_end).own(master)
++    owned.begin()
++    try:
++        os.close(read_end)
++        owned.mirror(b"shown\x1b[31;47;1")
++    finally:
++        owned.end()
++        for fd in (master, slave, write_end):
++            os.close(fd)
++    assert owned.mirror_dropped
++    found: list[str] = []
++    _holds(owned, (b"31;47;1", "31;47;1"), set(), "owned", found)
++    assert found == [], found

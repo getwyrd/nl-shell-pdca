@@ -1,0 +1,22 @@
+fix(session): Filter command output before it reaches the terminal
+
+Command output was copied to the user's real terminal byte for byte. Printing
+an untrusted file could write the clipboard, change the window title, make the
+terminal type an answer into the session, or conceal text that the captured
+result still held.
+
+The terminal copy now goes through a filter that removes control strings,
+requests the terminal answers, window operations, printing, in-band resize
+reports and concealed text. Colours, cursor movement and other modes still
+work, so vim, less and htop can draw, but a program that asks the terminal a
+question gets no answer. The captured output is unchanged.
+
+The filter does not stop printed text from imitating nl-shell's screen or
+hiding text by erasing, cursor movement or equal colours. A few kept sequences
+can still make some terminals send input. The pty-protocol spec and the threat
+model list these limits.
+
+This builds on 523339400c4e32dbd35395dd68ec85e4c04b1881, which treats a lone
+0x9b as text.
+
+Fixes #163

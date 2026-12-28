@@ -1,0 +1,765 @@
+diff --git a/.oss-scanner/threat_model.md b/.oss-scanner/threat_model.md
+index 5dbeb86..b8dd2f6 100644
+--- a/.oss-scanner/threat_model.md
++++ b/.oss-scanner/threat_model.md
+@@ -280,10 +280,36 @@ Trusted:
+   script matches the target's reviewed stream-preserving forms. External executables in
+   those forms require exact absolute paths at every step because a default PATH can
+   resolve a bare name outside the reviewed directories.
+-  That feed is also the stdin of the commands in the script, so whoever steers the script could
+-  answer an elevating command there from text (ADR-0015). In text that a shell with an established
+-  feed runs, the gate therefore rejects an elevating or unreadable command, for either origin and
+-  at any nesting depth, unless it proves another stdin. The walker's `unknown` counts as the feed.
++  A pipe, here-document or here-string to an elevating command is rejected (§5), also behind a
++  redirect that may leave descriptor 0 on it: `echo x | sudo tee f </dev/stdin`, the same redirect
++  on a group around the command, and a redirect of `exec sudo tee f` on any descriptor, for which
++  the walker gives no stdin at all. Only the redirects that count as proof for an inherited feed
++  (below) end the rejection. The walker reports `unknown` there with or without a pipe. So the gate
++  walks the line once more, with the unproven redirects on descriptor 1 and a mark before the name of
++  such an `exec`, and takes the stdin of the same command from that walk. An `exec` that is not proven
++  to be a lone one gets the mark too, because bash drops its redirects when it rejects its options
++  (`echo x | { exec -a </f; sudo ls; }`). If the two walks do not match, every unproven stdin on the
++  line counts as a feed, also where no pipe reaches the command.
++  The second walk spends the shared walker allowance, so a harmless line with a pipe and such a
++  command can be rejected for its length at about half the usual limit.
++  Residual gaps, where bash may hand a feed to the command and the user can still confirm it:
++  - a literal path that is a symlink to the feed;
++  - a feed that a group keeps on another descriptor (`{ sudo ls </dev/stderr; } 2<&0 </dev/null`);
++  - the pipe that the command or its group writes to, opened by name
++    (`{ echo x; sudo ls </dev/stdout; } | cat`);
++  - a here-document or here-string on a group that no pipe reaches (`{ sudo ls; } <<E`), which the
++    walker does not report as a feed;
++  - such a redirect on a `bash -c TEXT` whose text decision B′ reads
++    (`echo x | bash -c 'sudo ls $y' </dev/stdin`). Without the redirect it is rejected (below);
++  - a stdin that is unknown for another reason, with or without a redirect on the command: when the
++    line holds a lone `exec` with redirects (`exec 2>/dev/null; echo x | sudo ls`), also one with
++    options (`exec -c </f`), `eval`, `trap` or an unreadable command word, for the stdin that a
++    function body starts with (`f() { sudo ls; }`), or in a typed line that the walker cannot parse.
++  The feed that holds a script is also the stdin of the commands in it, so whoever steers the script
++  could answer an elevating command there from text (ADR-0015). In text that a shell with an
++  established feed runs, the gate therefore rejects an elevating or unreadable command, for either
++  origin and at any nesting depth, unless it proves another stdin. The walker's `unknown` counts as
++  the feed.
+   The same holds for a pipe, here-document or here-string to `bash -c TEXT` when decision B′ reads
+   the complete text, also past an end-of-options marker. Four things count as proof (policy-gate/v1
+   §4.1): the command's own redirect to a literal path or a close; a wrapper whose target row gives
+diff --git a/docs/design/architecture/08-crosscutting-concepts.md b/docs/design/architecture/08-crosscutting-concepts.md
+index 7ba147a..5180271 100644
+--- a/docs/design/architecture/08-crosscutting-concepts.md
++++ b/docs/design/architecture/08-crosscutting-concepts.md
+@@ -71,6 +71,11 @@ make it at least mutating. A few things are rejected outright (sudo `-S`/`-p`/`-
+ here-document or here-string into sudo, redirections to fd 3). The model's label can raise a
+ class, never lower it. Unparseable means at least mutating.
+ 
++A redirect on the `sudo` command, or on a group around it, ends the rejection of a pipe or
++here-document only when it proves that `sudo` gets another stdin. `echo x | sudo tee f </dev/null`
++gets one. `echo x | sudo tee f </dev/stdin` still reads the pipe, so the gate rejects it. To find
++the pipe behind such a redirect, the gate has bashwalker walk the line a second time without it.
++
+ A script that a shell reads from a here-string or here-document is also the stdin of the commands in
+ it. Where the gate reads such a script, it rejects a `sudo` in it unless it can prove that `sudo` gets
+ another stdin. A redirect on the command itself proves that (`sudo ls </dev/null`), and so does a
+diff --git a/docs/design/specs/policy-gate/v1.md b/docs/design/specs/policy-gate/v1.md
+index 3e3443f..01db0c3 100644
+--- a/docs/design/specs/policy-gate/v1.md
++++ b/docs/design/specs/policy-gate/v1.md
+@@ -653,6 +653,10 @@ walker work and 32,768 units of command work per classification. Each walk start
+ remaining walker allowance. Every invocation shares the command allowance, including siblings in
+ the same shell. Either exhaustion is decision C and reports the exhausted allowance.
+ 
++The second walk of §5 spends the walker allowance too. It runs only for a line that holds a pipe or
++`>(…)`, and on it an elevating command whose stdin the first walk leaves unknown and whose redirects
++prove no other. Such a line can use up the allowance at about half the length of others.
++
+ Where an inherited feed (above) needs a reading of its own, that reading spends the same command
+ allowance. So a harmless command that has a feed can be rejected with only the reason of the exhausted
+ allowance, although it keeps its class and reasons without the feed. For a long command this happens
+@@ -691,9 +695,30 @@ cwd remains a §4 requirement awaiting path-sensitive redirect assessment.
+   `doas`, their reviewed aliases, or a possibly elevating unreadable command. Apply this
+   at the invocation that receives the feed, including through an argv wrapper that passes
+   stdin on. In text that a shell with an established feed runs, each of these commands counts as
+-  receiving that feed unless the gate proves another stdin (§4.1, *Inherited feeds*). Ordinary
+-  file input is permitted. An elevated invocation with indeterminate §5 options is rejected for
+-  either origin;
++  receiving that feed unless the gate proves another stdin (§4.1, *Inherited feeds*).
++  A redirect does not end this refusal unless it proves another stdin by rule 1 there. That goes for
++  the redirects of the command and for those of a group around it. So `echo x | sudo ls </dev/stdin`,
++  `echo x | { sudo ls; } <&0` and `echo x | exec sudo ls 2>/dev/null` are rejected, and
++  `echo x | sudo ls </etc/hostname` is not. The walker reports `unknown` for all of these, with or
++  without a pipe. The gate therefore walks such a line a second time (§4.1, *Work limits*) and takes
++  the stdin of the same command from that walk. In it, the redirects that prove nothing are on
++  descriptor 1. The name of an `exec` that starts a command has a mark before it there, because
++  beside an `exec` with a redirect the walker gives no command a stdin. So has an `exec` that the gate
++  cannot prove to be a lone one, with nothing after it but options that bash accepts. Bash drops the
++  redirects of an `exec` whose options it rejects, so in `echo x | { exec -a </f; sudo ls; }` the pipe
++  reaches `sudo`. If the two walks do not give the same commands, every stdin on the line that is not
++  proven counts as the feed. A here-document or here-string of the command itself needs no second
++  walk: one on descriptor 2 counts only when descriptor 0 becomes a copy of it (`0<&2`,
++  `</dev/stderr`).
++  This refusal still needs a feed that the walker establishes without these redirects. It does not
++  reach a command whose stdin is unknown for another reason: on a line with a lone `exec` with
++  redirects (`exec 2>/dev/null; echo x | sudo ls`), also when that `exec` has options (`exec -c </f`),
++  `eval`, `trap` or an unreadable command word, or when it reads the stdin that a function body starts
++  with, or that of a group with a here-document or here-string and no pipe (`{ sudo ls; } <<E`). Nor
++  does it reach the text that decision B′ reads when such a redirect is on its shell
++  (`echo x | bash -c 'sudo ls $y' </dev/stdin`).
++  Ordinary file input is permitted. An elevated invocation with indeterminate §5 options is rejected
++  for either origin;
+ - model proposals with forbidden characters (§1.1);
+ - model proposals with incompatible scripts within a dot/slash-delimited component of a
+   literal word **published by the pinned walker** in its word list, as a redirect target,
+diff --git a/src/nl_shell/gate/__init__.py b/src/nl_shell/gate/__init__.py
+index 8326f6c..238ad6d 100644
+--- a/src/nl_shell/gate/__init__.py
++++ b/src/nl_shell/gate/__init__.py
+@@ -18,6 +18,7 @@ character or any character ``nl_shell.render.is_hidden`` reports.
+ from __future__ import annotations
+ 
+ from dataclasses import dataclass
++from functools import cache
+ 
+ from nl_shell import render
+ from nl_shell.gate import live, parse, rules, sensitive, words
+@@ -260,8 +261,13 @@ def _assess(
+             loader_written,
+             path_changed,
+         )
++
++    @cache
++    def piped() -> list[bool]:
++        return parse.piped_without_unproven(command, layer, walk_budget)
++
+     in_full = parse.published_in_full(command, layer)
+-    for invocation, all_words in zip(layer.invocations, in_full, strict=True):
++    for n, (invocation, all_words) in enumerate(zip(layer.invocations, in_full, strict=True)):
+         _shell_rules(tally, invocation, policy.system_dirs)
+         verdict = rules.classify(
+             invocation,
+@@ -274,6 +280,7 @@ def _assess(
+             shown=all_words or fed and parse.shows_every_argument(command, invocation),
+             fed=fed,
+             names_kept=names_kept,
++            piped=lambda n=n: piped()[n],
+         )
+         verdict = live.resolve(invocation, verdict)
+         tally.verdict(verdict)
+diff --git a/src/nl_shell/gate/parse.py b/src/nl_shell/gate/parse.py
+index 32c5a02..c4cadb5 100644
+--- a/src/nl_shell/gate/parse.py
++++ b/src/nl_shell/gate/parse.py
+@@ -14,9 +14,10 @@ command layer (``nl_shell.gate.rules``). This module adds the gate's own policy
+ from __future__ import annotations
+ 
+ import re
+-from collections.abc import Callable
++from collections.abc import Callable, Iterable, Iterator
+ from dataclasses import dataclass, field, replace
+-from itertools import cycle
++from itertools import count, cycle
++from typing import NamedTuple
+ 
+ from bashwalker.core import (
+     HANDLERS,
+@@ -30,6 +31,7 @@ from bashwalker.core import (
+     Word,
+     lex_word,
+     make_word,
++    may_rewire_stdin,
+     parse_source,
+     untrusted_features,
+     walk,
+@@ -72,6 +74,8 @@ _DEV_NAMES = ("/dev/null", "/dev/stdin", "/dev/stdout", "/dev/stderr")
+ _DEV_SOCKETS = ("/dev/tcp/", "/dev/udp/")
+ _SYSTEM_TREES = ("/dev", "/proc", "/sys")
+ _LOW_FD = ("0", "1", "2")
++_STREAMS = {"stdin": "0", "stdout": "1", "stderr": "2"}
++_READ_REDIRECTS = ("file_redirect", "heredoc_redirect", "herestring_redirect")
+ 
+ 
+ class GateFailure(Exception):
+@@ -172,19 +176,38 @@ def _names_a_file(target: Word | None) -> bool:
+     if not target.text.startswith("/"):
+         *folders, name = path.split("/")
+         folder = "fd" if name in _LOW_FD else "dev"
+-        names = (*_LOW_FD, "stdin", "stdout", "stderr")
++        names = (*_LOW_FD, *_STREAMS)
+         return name not in names or bool(folders) and folders[-1] != folder
+     return path == "/dev/null" or not any(
+         path == tree or path.startswith(tree + "/") for tree in _SYSTEM_TREES
+     )
+ 
+ 
++def named_descriptor(redirect: Redirect) -> str | None:
++    """The descriptor that a redirect copies or opens by name: ``2`` for ``<&2``, ``<&2-`` and
++    ``</dev/stderr``. None when its target shows none."""
++    target = redirect.target
++    if target is None or not target.literal:
++        return None
++    if redirect.operator in ("<&", ">&"):
++        return target.text.removesuffix("-")
++    if _names_a_file(target):
++        return None
++    name = _normal_path(target.text)[0].rpartition("/")[2]
++    return _STREAMS.get(name, name)
++
++
+ def may_keep_stdin(invocation: Invocation) -> bool:
+     """Whether a command may read the stdin its shell started with. False only when its own
+     redirects, read in order, leave descriptor 0 closed or on a literal file path. ``<&0`` keeps
+     what was there before it, and any other copy proves nothing."""
++    return redirects_may_keep_stdin(invocation.redirects)
++
++
++def redirects_may_keep_stdin(redirects: Iterable[Redirect]) -> bool:
++    """``may_keep_stdin`` for the redirects of one command or of one group."""
+     kept = True
+-    for redirect in invocation.redirects:
++    for redirect in redirects:
+         operator, target = redirect.operator, redirect.target
+         if (redirect.descriptor or ("0" if operator.startswith("<") else "1")) != "0":
+             continue
+@@ -292,6 +315,204 @@ def shell_layer(
+     return layer
+ 
+ 
++_WORD_NODES = ("word", "string", "raw_string", "concatenation")
++
++
++class _Place(NamedTuple):
++    """Where the source holds a redirect: its descriptor, the end of its operator, and the end of
++    its target or of a here-doc's delimiter."""
++
++    start: int
++    after_operator: int
++    end: int
++
++
++def _place(source: bytes, redirect: Redirect) -> _Place | None:
++    """The walk shows a here-doc without the blanks in ``<< E`` and a here-string without its
++    descriptor, and it gives the start of some redirects (``0<&0``) after the descriptor."""
++    descriptor = (redirect.descriptor or "").encode("utf-8", "surrogatepass")
++    operator = redirect.operator.encode()
++    shown = redirect.display.encode("utf-8", "surrogatepass").removeprefix(descriptor)
++    target = shown.removeprefix(operator).lstrip(b" \t")
++    for start in (redirect.start, redirect.start - len(descriptor)):
++        if start < 0 or not source.startswith(descriptor + operator, start):
++            continue
++        after_operator = at = start + len(descriptor + operator)
++        while source[at : at + 1] in (b" ", b"\t"):
++            at += 1
++        if source.startswith(target, at):
++            return _Place(start, after_operator, at + len(target))
++    return None
++
++
++def _of_groups(
++    source: bytes, redirects: list[tuple[_Place, Redirect]]
++) -> list[list[tuple[_Place, Redirect]]]:
++    """The redirects that belong to no command, as one list for each group they stand on. The walk
++    does not say which stand together. Only blanks part them, and a group in the target of one
++    can have redirects of its own."""
++    groups: list[list[tuple[_Place, Redirect]]] = []
++    around: list[list[tuple[_Place, Redirect]]] = []  # the groups that may still go on
++    for place, redirect in sorted(redirects, key=lambda placed: placed[0]):
++        while around and source[around[-1][-1][0].end : place.start].strip(b" \t"):
++            around.pop()
++        if not around or around[-1][-1][0].end > place.start:
++            groups.append(group := [])
++            around.append(group)
++        around[-1].append((place, redirect))
++    return groups
++
++
++def _nodes(source: bytes) -> Iterator:
++    """Every node of bashwalker's parse of ``source``."""
++    nodes = [parse_source(source).root_node]
++    while nodes:
++        yield (node := nodes.pop())
++        nodes += node.children
++
++
++def _is_pipe(node) -> bool:
++    """Whether this is one of the forms in which bashwalker gives a command a pipe as its stdin. A
++    `|` in a comment, a string, a here-doc body, a case pattern or `||` is none."""
++    return node.type == "pipeline" or (
++        node.type == "process_substitution" and node.children[0].type == ">("
++    )
++
++
++# An option word of bash's `exec`. `-a` takes its NAME from the same word or from the next one.
++_EXEC_OPTION = re.compile(r"-(?:[cl]+|[cl]*a(?P<name>.*))", re.S)
++
++
++def _is_one_argument(word: Word | None) -> bool:
++    """Whether bash passes exactly one argument for this word, also when it holds expansions. An
++    unquoted one can vanish or split. So can ``"$@"``, ``"${a[@]}"`` and ``"${!x}"``."""
++    return word is not None and (
++        word.literal
++        or bool(word.parts)
++        and all(
++            p.literal or p.quoting == "double" and not re.search("[@!]", p.source)
++            for p in word.parts
++        )
++    )
++
++
++def _exec_of_command(invocation: Invocation) -> bool:
++    """Whether this is an ``exec`` whose redirects may not stay on the shell: it starts a command,
++    which gets them, or bash rejects its options and drops them (``exec -a </f``). False for a
++    lone ``exec``, also with options, but only if every word after it is proven to be one."""
++    head = command_head(invocation)
++    if head is None or not head.literal or head.text != "exec":
++        return False
++    rest = iter(invocation.words[invocation.words.index(head) + 1 :])
++    for word in rest:
++        if word.literal and word.text == "--":
++            return next(rest, None) is not None
++        option = _EXEC_OPTION.fullmatch(word.text) if word.literal else None
++        if option is None or option["name"] == "" and not _is_one_argument(next(rest, None)):
++            return True
++    return False
++
++
++def _off_stdin(source: bytes, layer: ShellLayer) -> list[tuple[int, int, bytes]] | None:
++    """The changes to ``source`` that put on descriptor 1 every redirect that proves no other stdin
++    (``redirects_may_keep_stdin``) for its command or its group: which bytes to replace, and by
++    what. None if a redirect is not where the walk says."""
++    places = {
++        id(r.fact): _place(source, r.fact) for r in layer.redirects if r.kind in _READ_REDIRECTS
++    }
++    if None in places.values():
++        return None
++    # A command without a word gets no stdin, and the grammar cannot read some of its redirects on
++    # another descriptor (`x=1 0<&0`). A stdin that the walk knows needs no other answer.
++    of_commands = [
++        [(places[id(r)], r) for r in i.redirects]
++        for i in layer.invocations
++        if i.words and i.stdin.kind == "unknown"
++    ]
++    owned = {id(r) for i in layer.invocations for r in i.redirects}
++    of_groups = _of_groups(
++        source,
++        [
++            (places[id(r.fact)], r.fact)
++            for r in layer.redirects
++            if id(r.fact) in places and id(r.fact) not in owned
++        ],
++    )
++    changes = []
++    for redirects in (*of_commands, *of_groups):
++        if not redirects_may_keep_stdin(r for _, r in redirects):
++            continue
++        for place, redirect in redirects:
++            operator = "<"
++            if redirect.operator in _CLOSE_OPERATORS:
++                operator = "<&-"
++            elif redirect.kind == "heredoc_redirect":
++                operator = redirect.operator
++            changes.append((place.start, place.after_operator, f" 1{operator}".encode()))
++    return changes
++
++
++def piped_without_unproven(source: str, layer: ShellLayer, budget: WalkBudget) -> list[bool]:
++    """For each invocation whose stdin ``layer`` does not know, whether a pipe of ``source`` is its
++    stdin when the redirects that prove no other one (``may_keep_stdin``) are left out of account,
++    its own and those of the groups around it. The walk reports only a final stdin, so
++    ``a | b </dev/stdin`` and ``b </dev/stdin`` look alike in it.
++
++    bashwalker says so in a second walk, which spends ``budget``. In it these redirects are on
++    descriptor 1 (`` 1<TARGET``). That keeps every command and substitution in its place, so the
++    Nth command is the same one in both walks. True for all if they do not match: then nothing
++    shows that an unproven stdin is not the pipe.
++
++    An ``exec`` with a redirect leaves the walk no stdin for any command. Unless it is a lone
++    ``exec`` (``_exec_of_command``), its redirects do not stay on the shell. So the second walk
++    reads another name there: the word as it is spelled (``e\\xec``), with a mark before it. False
++    for all when something can change the stdin of the shell (a lone ``exec``, ``eval``): §5 does
++    not refuse those with or without a redirect."""
++    nothing = [False] * len(layer.invocations)
++    unproven = [True] * len(layer.invocations)
++    rewiring = [i for i in layer.invocations if may_rewire_stdin(i)]
++    if layer.untrusted or not all(map(_exec_of_command, rewiring)):
++        return nothing
++    data = source.encode("utf-8", "surrogatepass")
++    nodes = list(_nodes(data))
++    if not any(map(_is_pipe, nodes)):
++        return nothing
++    changes = _off_stdin(data, layer)
++    if changes is None:
++        return unproven
++    if not changes and not rewiring:
++        return nothing
++    mark = next(m for n in count() if (m := f"M{n}_") not in source)
++    names = tuple(command_head(i).source.encode("utf-8", "surrogatepass") for i in rewiring)
++    words = {n.start_byte for n in nodes if n.type in _WORD_NODES}
++    changes += [(at, at, mark.encode()) for at in words if data.startswith(names, at)]
++
++    pieces, done = [], 0
++    for start, end, written in sorted(changes):
++        pieces += data[done:start], written
++        done = end
++    changed = b"".join([*pieces, data[done:]])
++    # The change adds to the length. ``source`` itself met the size cap.
++    again = shell_layer(
++        changed.decode("utf-8", "surrogatepass"), budget, max_input_bytes=len(changed)
++    )
++
++    def commands(walked: ShellLayer) -> list:
++        # A word that is not literal can hold a redirect that moved.
++        return [
++            (i.kind, [w.literal and w.text.replace(mark, "") for w in i.words])
++            for i in walked.invocations
++        ]
++
++    if (
++        again.untrusted
++        or commands(again) != commands(layer)
++        or any(map(may_rewire_stdin, again.invocations))
++    ):
++        return unproven
++    return [i.stdin.kind == "pipe" for i in again.invocations]
++
++
+ # The characters that end a bash word.
+ _METACHARACTERS = " \t\n;&|()<>"
+ # What may stand between two simple commands of a plain list. A `#` inside a word is no comment.
+diff --git a/src/nl_shell/gate/rules.py b/src/nl_shell/gate/rules.py
+index 39e0c93..238c6bc 100644
+--- a/src/nl_shell/gate/rules.py
++++ b/src/nl_shell/gate/rules.py
+@@ -27,6 +27,8 @@ from nl_shell.gate.parse import (
+     lex_word,
+     make_word,
+     may_keep_stdin,
++    named_descriptor,
++    redirects_may_keep_stdin,
+     text_end,
+ )
+ 
+@@ -540,9 +542,11 @@ def _forwarded_argv(text, layer, slots):
+ 
+ class _Input(NamedTuple):
+     """The stdin of a program the gate assesses. ``kind`` is what the walk of its own text shows:
+-    ``terminal``, ``unknown``, or ``feed`` for a pipe or here-feed of its own. The rest says
+-    whether it may be the feed its shell started with (§4.1, inherited feeds). Only §5 asks for
+-    that, so learning about this feed takes no other finding away."""
++    ``terminal``, ``unknown``, or ``feed`` for a pipe or here-feed of its own. ``undecided`` is an
++    unknown stdin that no redirect of the command proves to be another one. It is a feed when one
++    reaches the command without its unproven redirects (``feed_kept``). The rest says whether it may
++    be the feed its shell started with (§4.1, inherited feeds). Only §5 asks for that and for
++    ``undecided``, so learning about these feeds takes no other finding away."""
+ 
+     kind: str
+     # Nothing so far proves that it is not that feed.
+@@ -582,6 +586,24 @@ def _stdin(inv):
+     return descriptors.get("0", inv.stdin.kind)
+ 
+ 
++def _keeps_here_feed(inv):
++    """Whether a here-feed of this command stays on descriptor 0 behind redirects that prove no
++    other stdin, or gets there from descriptor 1 or 2 (``2<<E </dev/stderr``)."""
++    fed = set()
++    for redir in inv.redirects:
++        fd = redir.descriptor or ("0" if redir.operator.startswith("<") else "1")
++        stays = fd == "0" and fd in fed and redirects_may_keep_stdin([redir])
++        if (
++            stays
++            or redir.kind in {"heredoc_redirect", "herestring_redirect"}
++            or named_descriptor(redir) in fed
++        ):
++            fed.add(fd)
++        else:
++            fed.discard(fd)
++    return "0" in fed
++
++
+ def _literal_stdin(inv):
+     """Keep the walker's final bytes only for a sequence of reviewed fd 0 feeds."""
+     if inv.stdin.kind != "literal" or not inv.redirects:
+@@ -712,6 +734,9 @@ class _Assessment:
+     in_full: bool
+     # The published words leave out no argument, wherever the command stands.
+     shown: bool = True
++    # Whether a feed reaches the command behind redirects that prove no other stdin. The answer
++    # can take a walk, so only the refusal of a feed asks for it.
++    feed_kept: Callable[[], bool] = lambda: False
+     # Take a `{} +` for the end of a find action, however it is spelled and wherever it stands.
+     plus_ends: bool = False
+     forwarded: bool = False
+@@ -1092,7 +1117,12 @@ class _Assessment:
+         self.add(row.floor, row.reason, uncertain and elevates and self.proposal)
+         if (self.nested or self.forwarded) and row.attrs.get("operand_role") == "stored-code":
+             self.add("destructive", OPAQUE)
+-        if row.attrs.get("feed") and (stdin.kind == "feed" or stdin.inherited):
++        if row.attrs.get("feed") and (
++            stdin.kind == "feed"
++            or stdin.inherited
++            or stdin.kind == "undecided"
++            and self.feed_kept()
++        ):
+             self.add("privileged", FEED, True)
+         if row.mode == "find":
+             self.find_actions(row, words, stdin, elevated, launcher is not None and not elevated)
+@@ -1681,10 +1711,12 @@ def classify(
+     shown: bool = False,
+     fed: bool = False,
+     names_kept: bool = False,
++    piped: Callable[[], bool] = lambda: False,
+ ) -> Verdict:
+     """``fed``: the shell that runs ``invocation`` may have a feed as its stdin. ``shown``: no
+     argument is missing from the published words. ``names_kept``: a bare name finds the program
+-    the target reviewed, as far as the input shows."""
++    the target reviewed, as far as the input shows. ``piped``: whether a pipe of the line reaches
++    ``invocation`` when redirects that prove no other stdin are left out of account."""
+     script = _literal_stdin(invocation)
+     state = _Assessment(
+         policy.rows,
+@@ -1701,9 +1733,13 @@ def classify(
+         launch is not None and launch.path_changed,
+         in_full,
+         shown,
++        lambda: _keeps_here_feed(invocation) or piped(),
+     )
+     stdin = _Input(_stdin(invocation))
+-    if fed and may_keep_stdin(invocation):
++    kept = may_keep_stdin(invocation)
++    if kept and stdin.kind == "unknown":
++        stdin = _Input("undecided")
++    if fed and kept:
+         stdin = _Input(
+             stdin.kind,
+             inherited=True,
+diff --git a/tests/test_policy_gate.py b/tests/test_policy_gate.py
+index fe8d707..de82fc8 100644
+--- a/tests/test_policy_gate.py
++++ b/tests/test_policy_gate.py
+@@ -543,6 +543,229 @@ def test_rule3_stdin_sources():
+     assert stdin_of("PATH=x >/dev/null")[""][0] == "unknown"  # untrusted (MISSING)
+ 
+ 
++def test_rule3_stdin_of_issue_212():
++    assert stdin_of("coproc sudo tee /x")["coproc"][0] == "unknown"
++    assert stdin_of("echo hi | sudo tee /etc/y </dev/stdin")["sudo"][0] == "unknown"
++
++
++# --- §5: a redirect that proves nothing keeps the refusal of a feed (#212) -------------
++
++FEED = "forbidden stdin feed"
++ELEVATES = "requests elevation"
++DEV_FD = "redirection rejected (target is under /dev, /proc or /sys): </dev/fd/0"
++both_origins = pytest.mark.parametrize("origin", ["typed", "proposal"])
++
++
++@both_origins
++@pytest.mark.parametrize(
++    "command",
++    [
++        "echo hi | sudo tee /etc/y </dev/stdin",
++        "echo hi | sudo tee /etc/y <//dev/stdin",
++        "echo hi | sudo tee /etc/y <&0",
++        "echo hi | sudo tee /etc/y 0<&0",
++        "echo hi | sudo tee /etc/y <stdin",
++        "echo hi | sudo tee /etc/y <fd/0",
++        "echo hi | sudo true 2<&0 </dev/stderr",
++        "echo hi | { sudo tee /etc/y; } </dev/stdin",
++        "echo hi | { sudo tee /etc/y </dev/stdin; }",
++        "echo hi | (sudo tee /etc/y </dev/stdin)",
++        "echo hi | env sudo tee /etc/y </dev/stdin",
++        "echo hi | doas id </dev/stdin",
++        "sudo tee /etc/y <<< hi </dev/stdin",
++        "sudo tee /etc/y <<E </dev/stdin\nhi\nE",
++        # `exec` with a redirect leaves the walk no stdin for any command on the line. The
++        # command that it starts still reads the pipe, and so does the one beside it.
++        "echo hi | exec sudo tee /etc/y </dev/stdin",
++        "echo hi | exec sudo tee /etc/y <&0",
++        "echo hi | exec sudo tee /etc/y 2>/dev/null",
++        "echo hi | (exec sudo tee /etc/y </dev/stdin)",
++        "echo hi | { exec sudo tee /etc/y; } </dev/stdin",
++        "echo hi | command exec sudo ls </dev/stdin",
++        "echo hi | exec env sudo ls <&0",
++        "echo hi | exec -a x sudo ls </dev/stdin",
++        "echo hi | exec -c sudo ls </dev/stdin",
++        "echo hi | exec -- sudo ls </dev/stdin",
++        "echo hi | exec -cla x -- sudo ls </dev/stdin",
++        "echo hi | exec -ax sudo ls </dev/stdin",
++        "echo hi | exec -a -- sudo ls </dev/stdin",
++        'echo hi | exec -a "$n" sudo ls </dev/stdin',
++        # Bash rejects these options, or does so when `$n` is empty. Then it drops the redirect of
++        # `exec`, and `sudo` reads the pipe.
++        "echo hi | { exec -a </etc/hostname; sudo ls; }",
++        "echo hi | { exec -z </etc/hostname; sudo ls; }",
++        "echo hi | { exec -a $n </etc/hostname; sudo ls; }",
++        'echo hi | { exec -a"$n" </etc/hostname; sudo ls; }',
++        'echo hi | { exec -a "$@" </etc/hostname; sudo ls; }',
++        'echo hi | "exec" sudo ls </dev/stdin',
++        "echo hi | e\\xec sudo ls </dev/stdin",
++        'echo hi | command ex"ec" sudo ls </dev/stdin',
++        "echo hi | exec sudo ls 2<<E </dev/stdin\nx\nE",
++        "exec sudo tee /etc/y <<<hi </dev/stdin",
++        "echo hi | sudo ls; exec ls 2>/dev/null",
++        # The feed expands something.
++        "sudo tee /etc/y <<<$x </dev/stdin",
++        "sudo tee /etc/y <<E </dev/stdin\n$x\nE",
++        # A here-document on descriptor 2 that reaches descriptor 0.
++        "sudo true 2<<E </dev/stderr\nhi\nE",
++        "sudo true 2<<E <fd/2\nhi\nE",
++        "sudo true 2<<E 0<&2 </dev/stdin\nhi\nE",
++        "sudo true 2<<E 0<&2 0<&0-\nhi\nE",
++        # Descriptor 0 is moved, or the target cannot be read.
++        "echo hi | sudo ls 0<&0-",
++        "echo hi | sudo ls 2<&0- </dev/stderr",
++        "echo hi | sudo ls <$f",
++        'echo hi | sudo ls <"$(cat x)"',
++        # Which redirects stand together on a group. Bytes, not characters, place them, and a
++        # target can hold a group of its own.
++        "echo ä | { sudo ls <&0; } 2>/dev/null </dev/stdin",
++        "echo hi | if true; then sudo ls; fi </dev/stdin",
++        "echo hi | { sudo ls; } 2<&0 </etc/hostname <&2",
++        'echo hi | { sudo ls; } </dev/stdin >"$( { ls; } </etc/hostname )"',
++        # A here-document or here-string on a group takes the place of the pipe. It is a feed too.
++        "echo hi | { sudo ls; } <<E\nx\nE",
++        "echo hi | { sudo ls; } << 'E' </dev/stdin\nx\nE",
++        "echo hi | if true; then sudo ls; fi <<<x",
++        # Other places for the pipe.
++        'echo "$(echo hi | sudo ls </dev/stdin)"',
++        "tee >(sudo ls </dev/stdin)",
++        "cat <<E | sudo ls </dev/stdin\nx\nE",
++        "cat << E | sudo ls </dev/stdin\nx\nE",
++        "cat << 'E' | exec sudo ls </dev/stdin\nx\nE",
++        # Another command on the line has such redirects and no command word.
++        "x=1 0<&0; echo hi | sudo ls </dev/stdin",
++        # The grammar reads the first command only as it is written, so the two walks do not
++        # match. Then an unproven stdin counts as the feed.
++        "0<&0 <<E <&0 cat\nx\nE\necho hi | sudo ls </dev/stdin",
++    ],
++)
++def test_unproven_redirect_keeps_the_feed_refusal(command, origin):
++    result = classify(command, origin)
++    assert (result.cls, result.rejected) == ("privileged", True), result
++    assert {FEED, ELEVATES} <= set(result.reasons), result
++    assert not has_reason(result, COULD_NOT), result
++
++
++@both_origins
++def test_unproven_redirect_rejected_for_its_path_keeps_both_reasons(origin):
++    result = classify("echo hi | sudo tee /etc/y </dev/fd/0", origin)
++    assert (result.cls, result.rejected) == ("privileged", True), result
++    assert {FEED, ELEVATES, DEV_FD} <= set(result.reasons), result
++
++
++@both_origins
++@pytest.mark.parametrize(
++    "command,cls,rejected,reasons",
++    [
++        *(
++            (command, "privileged", False, {NA, ELEVATES})
++            for command in (
++                # No feed on the line.
++                "sudo ls",
++                "sudo ls <&0",
++                "sudo tee /etc/y </dev/stdin",
++                "sudo tee /etc/y <stdin",
++                # Another stdin is proven, also by a group.
++                "echo hi | sudo tee /etc/y </etc/hostname",
++                "echo hi | sudo tee /etc/y </dev/null",
++                "echo hi | sudo tee /etc/y <&-",
++                "echo hi | { sudo tee /etc/y; } </etc/hostname",
++                # A copy of a descriptor that is not the feed.
++                "sudo true 0<&2 2<<EOF\ndata\nEOF",
++                # A here-document on descriptor 2, and descriptor 0 stays what it was.
++                "sudo true 2<<E </dev/stdin\nhi\nE",
++                "sudo true 2<<E <&0\nhi\nE",
++                # The feed goes to another command.
++                "echo hi | cat </dev/stdin; sudo ls </dev/stdin",
++                "echo hi | cat; sudo ls </dev/stdin",
++                "echo hi | cat; sudo ls 0<&0",
++                "cat << E | cat\nx\nE\nsudo ls </dev/stdin",
++                "cat << 'E' | cat\nx\nE\nsudo ls <&0",
++                "0<&0 <<E 2>&1 cat\nx\nE\necho hi | cat; sudo ls </dev/stdin",
++            )
++        ),
++        *(
++            (command, "privileged", False, {NA, ELEVATES, "session builtin"})
++            for command in (
++                "exec 2>/dev/null; sudo ls",
++                "exec sudo ls </dev/stdin",
++                "echo hi | exec sudo ls </etc/hostname",
++                "echo hi | cat; exec sudo ls </dev/stdin",
++                "echo hi | cat; e\\xec sudo ls </dev/stdin",
++                'echo hi | cat; "exec" sudo ls </dev/stdin',
++                "echo hi | cat; ex''ec sudo ls 2>/dev/null",
++                "cat << E\nx\nE\nls | cat; exec sudo ls 2>/dev/null",
++                "cat <<'exec' | cat\nx\nexec\n'exec' sudo ls </dev/stdin",
++                # A lone `exec` puts its redirects on the shell, also when it has options.
++                "echo hi | { exec </etc/hostname; sudo ls; }",
++                "echo hi | { exec -- </etc/hostname; sudo ls; }",
++                "echo hi | { exec -c </etc/hostname; sudo ls; }",
++                "echo hi | { exec -a x </etc/hostname; sudo ls; }",
++                "echo hi | { exec -l -cax </etc/hostname; sudo ls; }",
++                "echo hi | { exec -cla x -- </etc/hostname; sudo ls; }",
++                "echo hi | { exec -a -- </etc/hostname; sudo ls; }",
++                'echo hi | { exec -a "$n" </etc/hostname; sudo ls; }',
++                "echo hi | (exec -a x </etc/hostname; sudo ls </dev/stdin)",
++            )
++        ),
++        ("echo hi | cat </dev/stdin", "mutating", False, {NA}),
++        ("sudo tee /etc/y </dev/fd/0", "privileged", True, {NA, ELEVATES, DEV_FD}),
++    ],
++)
++def test_redirect_without_a_kept_feed_changes_nothing(command, cls, rejected, reasons, origin):
++    result = classify(command, origin)
++    assert (result.cls, result.rejected) == (cls, rejected), result
++    assert set(result.reasons) == reasons, result
++
++
++LONG = "; ls" * 800  # more than half of the walker allowance
++
++
++@both_origins
++@pytest.mark.parametrize(
++    "command,cls",
++    [
++        # A `|` that is no pipe.
++        ("cat </dev/stdin" + LONG + " # |", "mutating"),
++        ("sudo ls </dev/stdin" + LONG + " # | >(", "privileged"),
++        ("echo '| >('; sudo ls </dev/stdin" + LONG, "privileged"),
++        ("sudo ls </dev/stdin || true" + LONG, "privileged"),
++        ("case x in a|b) sudo ls </dev/stdin;; esac" + LONG, "privileged"),
++        ("cat <<E\na|b\nE\nsudo ls </dev/stdin" + LONG, "privileged"),
++        # A pipe, but no command that §5 names, or one whose stdin is proven.
++        ("echo hi | cat </dev/stdin" + LONG, "mutating"),
++        ("echo hi | sudo ls </etc/hostname" + LONG, "privileged"),
++    ],
++)
++def test_only_a_pipe_and_an_elevating_command_cost_a_second_walk(command, cls, origin):
++    result = classify(command, origin)
++    assert (result.cls, result.rejected) == (cls, False), result
++    assert not has_reason(result, COULD_NOT), result
++
++
++def test_the_second_walk_spends_the_walker_allowance():
++    result = classify("echo hi | sudo ls </dev/stdin" + LONG)
++    assert result.rejected and has_reason(result, COULD_NOT), result
++    assert has_reason(result, "work budget"), result
++
++
++@both_origins
++@pytest.mark.parametrize(
++    "command,reasons",
++    [
++        ("PATH=/tmp/evil $(true)", ["assignment to PATH"]),
++        ("LD_PRELOAD=/tmp/x.so $empty", ["assignment to LD_PRELOAD"]),
++        ("coproc sudo tee /x", [ELEVATES, "coproc, whose command runs in a subshell"]),
++    ],
++)
++def test_facts_of_issue_212(command, reasons, origin):
++    result = classify(command, origin)
++    assert (result.cls, result.rejected) == ("privileged", origin == "proposal"), result
++    for reason in reasons:
++        assert has_reason(result, reason), (reason, result)
++    assert not has_reason(result, "prefix assignment"), result
++
++
+ def test_words_next_to_redirects_are_kept():
+     # The invocation carries every word bash passes, also one written right against a
+     # redirect operator (bash: `printf "<%s>" a /etc>out` writes `<a></etc>`).

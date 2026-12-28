@@ -1,0 +1,144 @@
+diff --git a/.oss-scanner/threat_model.md b/.oss-scanner/threat_model.md
+index 5dbeb86..5d5678c 100644
+--- a/.oss-scanner/threat_model.md
++++ b/.oss-scanner/threat_model.md
+@@ -170,6 +170,10 @@ Trusted:
+ - **Output rendering is filtered everywhere**: the mirrored PTY output, `:context` and
+   `:history` must not let printed text write the clipboard (OSC 52) or spoof nl-shell's
+   own UI. Full-screen programs keep their escape sequences, but not those.
++  The character policy above leaves LF and TAB as they are. One message is stricter: when a
++  command redirects one of the shell's own fds, the session's degrade reason names the new
++  target with LF, TAB and backslashes escaped too, so a hostile file name can't add a line
++  of its own or pass typed text off as an escaped character (#165).
+ - **Background output can't reach the screen during a confirm.** Between commands, PTY
+   output from background jobs is buffered and shown only outside a confirm, under
+   `[background output]`; it is untrusted and never enters the state block (spec
+diff --git a/docs/design/architecture/05-building-block-view.md b/docs/design/architecture/05-building-block-view.md
+index 22107cc..a49d41a 100644
+--- a/docs/design/architecture/05-building-block-view.md
++++ b/docs/design/architecture/05-building-block-view.md
+@@ -54,7 +54,7 @@ graph TB
+ | Model backend | Builds the prompt from the editable YAML prompts; calls the command model; parses the proposal | No (its output is untrusted) |
+ | Policy gate | Classes every command by the allowlist, static rules and the live session snapshot (spec `policy-gate/v1`) | **Yes, the most critical** |
+ | Confirm UI | Shows the command exactly as bash will parse it; strips escape sequences | Yes |
+-| PTY session | One persistent bash with a control channel on fd 3 for start/done records and session snapshots (spec `pty-protocol/v1`); input forwarding; sudo passthrough | Yes (password, completion) |
++| PTY session | One persistent bash with a control channel on fd 3 for start/done records and session snapshots (spec `pty-protocol/v1`); input forwarding; sudo passthrough; escapes an untrusted file name before it goes into a degrade reason | Yes (password, completion, untrusted file names) |
+ | Quarantined reader | Reads raw untrusted text as a separate model request; returns only fixed choices and validated names (ADR-0017) | Yes |
+ | Session log, history | JSONL per turn; appends executed commands to `~/.bash_history`; silent during passthrough | Yes (secrets) |
+ | Target folder `targets/<id>/` | Active-target data shared by REPL start-up, gate, installer and pipeline; status below | Yes (policy and model integrity) |
+diff --git a/docs/design/specs/pty-protocol/v1.md b/docs/design/specs/pty-protocol/v1.md
+index 715cb8e..4bc9436 100644
+--- a/docs/design/specs/pty-protocol/v1.md
++++ b/docs/design/specs/pty-protocol/v1.md
+@@ -425,7 +425,10 @@ depends on nl-shell being scheduled inside a window bash does not wait for.
+    fired: `h-changed` (`H` differs), `missing-record` (a snapshot record missing, or the
+    prompt rule, also when `/proc/<bash pid>/syscall` cannot be read), `exited` (bash
+    exited), `outside-check`, `stopped`, `tiocsti`, and
+-   `other` for the rest (`Session.degraded_code`, `SessionDegraded.code`).
++   `other` for the rest (`Session.degraded_code`, `SessionDegraded.code`). A reason that
++   names the file a changed fd 0, 1 or 2 now points to MUST write the name's hidden
++   characters and extra combining marks (`nl_shell.render`), LF, TAB and backslashes as
++   visible escapes: the name is untrusted, and the reason stays on one line.
+ 3. In degraded mode nl-shell MUST NOT send the session any further command until it is
+    restarted. The user MUST be told why, and nl-shell MUST offer to restart the session.
+ 4. **Session recovery.** When bash exits unexpectedly or the user accepts a restart,
+diff --git a/src/nl_shell/render.py b/src/nl_shell/render.py
+index be6f303..ca78f16 100644
+--- a/src/nl_shell/render.py
++++ b/src/nl_shell/render.py
+@@ -37,6 +37,7 @@ This is not confusable or mixed-script detection: look-alike letters pass.
+ ``\\UHHHHHHHH``, in lowercase hex; everything else is unchanged, LF and TAB included.
+ With ``backslash=True`` (``:context``) a backslash is written as ``\\\\`` too, so a real
+ ESC (``\\x1b``) and the typed text ``\\x1b`` (``\\\\x1b``) print differently.
++With ``one_line=True`` (a name quoted inside a one-line message) LF and TAB are escaped too.
+ """
+ 
+ from __future__ import annotations
+@@ -168,21 +169,21 @@ def escape_char(char: str, *, braces: bool = False) -> str:
+     return f"\\U{code:08x}"
+ 
+ 
+-def escape(text: str, *, backslash: bool = False) -> str:
++def escape(text: str, *, backslash: bool = False, one_line: bool = False) -> str:
+     """``text`` with every hidden character, every combining mark past ``MAX_MARKS`` in a
+-    row, and (if asked) every backslash escaped."""
+-    return "".join(_escape_pieces(text, backslash=backslash))
++    row, and (if asked) every backslash, or every LF and TAB, escaped."""
++    return "".join(_escape_pieces(text, backslash=backslash, one_line=one_line))
+ 
+ 
+ def _escape_pieces(
+-    text: str, *, backslash: bool, ascii_only: bool = False
++    text: str, *, backslash: bool, ascii_only: bool = False, one_line: bool = False
+ ) -> Iterator[str]:
+     for char, run in _mark_runs(text):
+         if backslash and char == "\\":
+             yield "\\\\"
+         elif ascii_only and not " " <= char <= "~":
+             yield escape_char(char, braces=True)
+-        elif is_hidden(char) or run > MAX_MARKS:
++        elif is_hidden(char) or run > MAX_MARKS or (one_line and char in "\n\t"):
+             yield escape_char(char, braces=ascii_only)
+         else:
+             yield char
+diff --git a/src/nl_shell/session.py b/src/nl_shell/session.py
+index 01de9ef..842d718 100644
+--- a/src/nl_shell/session.py
++++ b/src/nl_shell/session.py
+@@ -38,6 +38,7 @@ from typing import Callable
+ 
+ import ptyprocess
+ 
++from nl_shell import render
+ from nl_shell.pty_protocol import (
+     MAX_RECORD,
+     PASTE_END,
+@@ -1354,6 +1355,8 @@ class Session:
+                     target = os.readlink(path)
+                 except OSError:
+                     target = "unknown"
++                # A file name is untrusted: it must not reach a terminal raw (#165).
++                target = render.escape(target, backslash=True, one_line=True)
+                 self._tracker.degrade(
+                     f"the shell's fd {fd} is not what it was at the first prompt"
+                     f" (now {target})",
+diff --git a/tests/test_session.py b/tests/test_session.py
+index d6837b4..b2e2719 100644
+--- a/tests/test_session.py
++++ b/tests/test_session.py
+@@ -1136,6 +1136,35 @@ def test_redirected_shell_fds_are_refused(start_session, monkeypatch, tmp_path,
+     _assert_refused_unsent(session, pty_writes, f"touch {marker}; echo hello", marker)
+ 
+ 
++# Each name as bash's $'…' writes it, and how the reason shows it (#165).
++_HOSTILE_FD_TARGETS = {
++    "osc52": (r"a\e]52;c;QUFB\ab.log", r"a\x1b]52;c;QUFB\x07b.log"),
++    "newline": (r"a\nb.log", r"a\x0ab.log"),
++    "tab": (r"a\tb.log", r"a\x09b.log"),
++    "bidi": (r"a\xe2\x80\xaeb.log", r"a\u202eb.log"),
++    "braille-blank": (r"a\xe2\xa0\x80b.log", r"a\u2800b.log"),
++    "raw-byte": (r"a\xffb.log", r"a\udcffb.log"),
++    # Text that only looks like an escape reads differently from the real character.
++    "typed-escape": (r"a\\x1bb.log", r"a\\x1bb.log"),
++    "plain": ("plain.log", "plain.log"),
++}
++
++
++@pytest.mark.parametrize("name", sorted(_HOSTILE_FD_TARGETS))
++def test_redirected_fd_target_is_escaped_in_the_reason(start_session, name):
++    render = importlib.import_module("nl_shell.render")
++    quoted, shown = _HOSTILE_FD_TARGETS[name]
++    session, _ = start_session()
++    outcome = _assert_degrades_at_its_snapshot(session, f"exec 2>$'{quoted}'",
++                                               "outside-check")
++    for text in (session.degraded_reason, outcome.reason, str(outcome)):
++        raw = [c for c in text if ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F
++               or 0xD800 <= ord(c) <= 0xDFFF or render.is_hidden(c)]
++        assert not raw, (raw, text)
++        assert "fd 2" in text
++        assert f"/{shown})" in text, text
++
++
+ # ---- (h2) code that runs synchronously after D, before readline --
+ 
+ 

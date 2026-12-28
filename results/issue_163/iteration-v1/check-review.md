@@ -1,0 +1,24 @@
+Issue #163 filters command output on its way to the terminal while preserving raw capture, prompt timing, colours and full-screen controls.
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | NEEDS-HUMAN | Confirm the prior-art conclusion for `src/nl_shell/session_terminal.py` — `brief.md:21` records merged #102 and no closed unmerged work by path, but the single local base commit and lack of PR history prevent independent confirmation. |
+| C2 Reproduction (red pre-fix) | PASS | With only production stashed, real Bash sent OSC 52 to the stand-in terminal before the visible text, failing the public API assertion at `tests/test_session_terminal.py:1093` as in `gate-logs/C4-verify.log:30`. |
+| C3 Change | NEEDS-HUMAN | Decide whether to allow exceptions to byte preservation — I observed underline colour `58;5;8` become `58:5:8` and `1000;31` become `31` without a conceal parameter, beyond the kept-SGR rule in `brief.md:40` (`src/nl_shell/session_terminal.py:217`, `src/nl_shell/session_terminal.py:237`). |
+| C4 Verification (red→green) | PASS | The same 76 tests went from 20 failures to 76 passes after stash pop, including unchanged raw capture and prompt delivery during execution (`tests/test_session_terminal.py:1094`, `tests/test_session_terminal.py:1184`, `gate-logs/C4-verify.log:13`, `gate-logs/C4-verify.log:556`). |
+| C5 Causal adequacy | PASS | The unfiltered copy was the exposure point. Filtering before queue admission protects even resumed output, while capture still receives the original input (`src/nl_shell/session.py:525`, `src/nl_shell/session_terminal.py:597`, `tests/test_session_terminal.py:1251`). |
+| T1 Structure | PASS | Each run owns its pending sequence and bounded queue, so unfinished controls cannot consume the next command’s prompt (`src/nl_shell/session_terminal.py:466`, `src/nl_shell/session_terminal.py:645`, `tests/test_session_terminal.py:1164`). |
+| T2 Shape | PASS | The protocol, architecture and threat model agree on full-screen filtering and disclose remaining spoofing and stall risks (`docs/design/specs/pty-protocol/v1.md:489`, `docs/design/architecture/08-crosscutting-concepts.md:141`, `.oss-scanner/threat_model.md:502`, `gate-logs/T2-threat-model.log:10`). |
+| T3 Runtime | PASS | The frozen full suite reports 7,836 passed, 2 skipped and 5 warnings (`gate-logs/T3-suite.log:130`). Missing `bashwalker` blocked local full-suite collection (`tests/test_gate_partial_evidence.py:9`), while all 76 terminal tests ran locally. |
+| T4 Contribution | N/A | The PR description is drafted after Check and the substantive audit runs at publish (`gate-logs/T4-contribution.log:10`). The separate host documentation checks passed again (`gate-logs/host-docs.log:18–23`). |
+| T5 Judgment | NEEDS-HUMAN [impl] | Add the missing UTF-8 C1 variants to the shared test cases — printing, private status and several other requests have only ESC coverage, so regressions in the second spelling could pass both test paths (`brief.md:7`, `brief.md:33`, `tests/test_session_terminal.py:1008–1023`, `tests/test_session_terminal.py:1123`). |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Decide whether the final-stall prefix guarantee applies after earlier queue losses — I observed a gap when the queue overflowed, drained, then stalled mid-colour. Requiring a prefix of all filtered output conflicts with resuming after loss (`brief.md:52–53`, `docs/design/specs/pty-protocol/v1.md:533–539`). |
+
+### Independent checks
+
+- The disposable target matched `patch.diff` byte for byte after restoration. Real Bash ran through `ptyprocess` 0.7.0 with the default process checks, readable syscall state, `legacy_tiocsti=0` and `ptrace_scope=1` (`tests/test_session_terminal.py:141`, `src/nl_shell/session.py:730`, `src/nl_shell/session.py:1152`).
+- I exercised 11 additional C1 variants in memory through the Bash PTY test and all four filter chunk sizes. All five test invocations passed. The variants covered tertiary device attributes, private status, mode state, terminal parameters, version, keyboard, checksum, printing, colour, cursor and modes (`tests/test_session_terminal.py:1099`, `tests/test_session_terminal.py:1121`).
+- Using the one-page pipe at `tests/test_session_terminal.py:1187`, I filled the pipe and 1 MiB queue, submitted four more text bytes, drained both, then sent 4,094 text bytes and a colour sequence. The terminal retained the first two sequence bytes. Settlement took 0.25 s and set `mirror_dropped`. The received bytes formed a prefix only after excluding the four previously dropped bytes (`src/nl_shell/session_terminal.py:605`, `src/nl_shell/session_terminal.py:654`).
+- The documentation rerun passed six checker tests and immutability, with zero broken links among 94 and zero ADR index problems across 30 ADRs (`gate-logs/host-docs.log:18–23`).
+
+<!-- pdca:leaf-complete -->
