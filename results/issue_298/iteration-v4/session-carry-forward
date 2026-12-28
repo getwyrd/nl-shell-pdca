@@ -1,0 +1,11 @@
+The code is sound; keep it unchanged (`rules.py`, `uutils_env.py`, `commands.toml`). This round corrects the docs and adds one test that pins the documented behaviour.
+
+1. The docs promise more than the code does. Spec §4.1 "Split strings" (the "argument that is not literal" bullet: "It holds too for a wrapper that the decoded argv starts") and the threat model ("or in a wrapper that the string starts") claim the unreadable-code floor for any wrapper. The check only covers wrappers that have a row with mode `argv` or `replace-argv` in the target file.
+   - Case: `env -S 'ionice -c' 3 -c $Y printf x` is `destructive` with the unreadable-code reason on the base and `mutating` with the patch, unrejected in both origins. A hostile `$Y` can replace the command (the adversary confirmed it with the real env). The direct form `env ionice -c 3 -c $Y printf x` is also `mutating`, so the behaviour is accepted as parity with the direct form.
+   - Limit both sentences to wrappers the target declares. Check the `~` word and leading `-` command-word bullets, and architecture §8.3, for the same overclaim.
+   - Name the gap in the threat model's residual gaps: a wrapper without a row (for example `ionice`, `stdbuf`, `setsid`, `flock`, `unshare`) is classed as an ordinary unknown command, as in the direct form.
+2. Add a test in both origins: `env -S 'ionice -c' 3 -c $Y printf x` equals its direct form, next to a declared wrapper that keeps the floor (`env -S 'nice -n' 3 -n $Y printf x`).
+
+Do not raise the class for unknown commands with a variable argument; that would also raise harmless commands.
+
+Settled, do not reopen: scripts on stdin and loader variables inside the string (iteration 2), the four plan-review findings, no split of the slice, and the lost-refusal gap for an `env` that is not established (documented in iteration 3; the base gives the same result). #313 must still merge before this one.

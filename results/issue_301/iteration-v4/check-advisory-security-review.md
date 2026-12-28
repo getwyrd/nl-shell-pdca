@@ -1,0 +1,7 @@
+Attacker-reachable input is model-proposed Bash source, including the `-c` operand, its expansion syntax, and surrounding commands and redirections.
+
+- NEEDS-HUMAN [impl] — **High**, `src/nl_shell/gate/parse.py:373`. An attacker who steers the model can supply a quoted here-document delimiter containing ordinary text that resembles a redirect. The second walk rewrites that text inside the delimiter and reports a missing token, even though Bash and the first walk accept the source. The fallback at `src/nl_shell/gate/__init__.py:278` then loses B′ evidence for a valid Bash invocation after the here-document. That can leave an established privileged option classified as merely destructive and omit its hard refusal. A classification-only regression uses a synthetic `fixture` target row with `--blocked` flagged as `forbid-fixture`. Classify `": <<'a>&-b'\na>&-b\nbash -c 'fixture --blocked $x'"` in both origins and assert the same privileged rejection as with delimiter `ab`. The control rejects and the variant returns destructive without rejection in both origins. The assertion at `tests/test_gate_partial_evidence.py:112` covers evidence from the invocation before the here-document. Add a both-origin assertion for the invocation after it.
+
+The 406 focused tests passed with the pinned parser. They cover the ordinary partial operands, hidden arguments, retention of prior rejections, and shared walker exhaustion. The finding affects the assessment-only CLI.
+
+<!-- pdca:leaf-complete -->

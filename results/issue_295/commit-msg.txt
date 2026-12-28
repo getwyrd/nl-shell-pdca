@@ -1,0 +1,19 @@
+fix(gate): Require stronger confirmation after loader changes
+
+The gate reads the script given to a clean `env -i ... bash` launcher and
+rates the command by what that script does. But /usr/bin/env itself starts
+under the calling shell's environment. If the same input writes or exports
+LD_* or GLIBC_TUNABLES first, other code can load into env before Bash
+starts, yet the command could still be confirmed with a plain `y`.
+
+Such input is now rated at least destructive, for both the -c and the
+here-string forms, so it needs the stronger confirmation. The script is
+still assessed, and its own classes and rejections still apply. The
+variable names are part of the Ubuntu 26.04 target's command policy.
+
+This is a partial fix of launch environment verification. Only the forms
+listed in policy-gate v1 section 4.1, in the input itself, are detected.
+Loader variables exported by an earlier command line or inherited by the
+session are not seen; closing that needs the live session snapshot (#192).
+
+Fixes #295

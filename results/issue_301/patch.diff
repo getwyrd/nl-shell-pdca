@@ -1,0 +1,2089 @@
+diff --git a/.oss-scanner/threat_model.md b/.oss-scanner/threat_model.md
+index 40695c9..64fcf59 100644
+--- a/.oss-scanner/threat_model.md
++++ b/.oss-scanner/threat_model.md
+@@ -241,6 +241,28 @@ Trusted:
+   `/usr/bin/env -i` and only `LC_MESSAGES=C` supplied. The nested verdict contributes its
+   class and rejections. An unproven execution context, unresolved stored code or a
+   walker finding that makes execution uncertain retains the unreadable-code floor.
++  Unresolved text stays opaque, but it may add established facts to that floor (decision B′).
++  For an immediate `bash -c TEXT` or `rbash -c TEXT`, a literal text that is one simple command
++  with a trailing scalar adds its direct verdict, apart from code or a split string it takes
++  itself. A double-quoted text with a plain literal prefix and a final scalar adds the effects of
++  the options the prefix completes, also when it leaves a later option open. The gate must know
++  every argument of the command: the input must hold its published words with nothing but blanks
++  and redirects between them, and a second walk ties that text to this command, so no other text
++  vouches for it. This only raises or rejects, so a hostile launch environment gains nothing
++  from it.
++  Text in another command can still cost the evidence in two cases. The first is text the walk
++  does not trust, even if it is valid Bash: typed `bash -c 'sudo -S $x'; alias ll=ls`, or the same
++  with `cat <<\EOF`, is confirmed as destructive, not rejected. A proposal is rejected as
++  unparseable. The second is size: the search for the command and the second walk can exhaust the
++  shared allowances, which rejects the input (decision C). That also bounds the work a hostile
++  input can cause. Every other form or place keeps the plain floor, which the user may
++  still confirm. A steered proposal can choose one. These are shown as destructive, without the
++  direct command's elevation or refusal: `bash -c "sudo $x"`, `bash -c 'env -S sudo true $x'`,
++  `bash -c 'export SUDO_PROMPT=a $x'`, `bash -c 'sudo -S mv {a,b} $x'` (a brace expansion; braces
++  that bash does not expand, like `{}` and `-I{}`, do count), `bash -c 'sudo rm -- -f $x'` (an
++  option after the end-of-options marker, where only an option completed before the marker
++  counts), `A=$(id) bash -c 'sudo -S $x'` (an unquoted substitution in an assignment or a redirect
++  of the command), and `f() { bash -c 'sudo -S $x'; }` or a `case` branch on one line.
+   `/usr/bin/env` itself starts under the calling shell's environment, so a dynamic-loader
+   variable (`LD_*`, `GLIBC_TUNABLES`; the target's `loader_variables`) can load code into it
+   before Bash starts. An input that writes or exports one, by assignment or as a literal
+diff --git a/docs/design/architecture/08-crosscutting-concepts.md b/docs/design/architecture/08-crosscutting-concepts.md
+index 6e4105d..31f07a9 100644
+--- a/docs/design/architecture/08-crosscutting-concepts.md
++++ b/docs/design/architecture/08-crosscutting-concepts.md
+@@ -79,6 +79,11 @@ load into `env` first, and the command stays at least destructive. Loader variab
+ earlier command or inherited by the session are not visible to this check; that needs the live
+ session snapshot (#192).
+ 
++Such code can still show something. When `bash -c '…'` holds one simple command that ends in a
++variable, or `bash -c "sudo -i $x"` a completed option before one, the gate adds what that part
++proves. `bash -c 'sudo -S $x'` is rejected like `sudo -S $x`. This only raises the result: the
++command also stays marked as code the gate cannot read.
++
+ A script that only runs its own arguments (`sh -c '"$@"' -- true`, `sh -c '$0' true`) is
+ classed by the command it runs, for `sh`, `dash` and the clean launcher, also when `find` or
+ `xargs` starts them. The gate must be able to prove which argument is that command. A file name
+diff --git a/docs/design/specs/policy-gate/v1.md b/docs/design/specs/policy-gate/v1.md
+index 3c1f4ba..b2c6587 100644
+--- a/docs/design/specs/policy-gate/v1.md
++++ b/docs/design/specs/policy-gate/v1.md
+@@ -146,8 +146,8 @@ to this conservative check. An option or command boundary needs literal evidence
+ 
+ The selected grammar distinguishes positional argv, option values, text, file and stdin
+ code, shell opening and stored code. An executable payload that the gate cannot read
+-raises the result to at least `destructive`. Its words are never split or evaluated, apart
+-from the reviewed split strings below.
++raises the result to at least `destructive`. Its words are never split or evaluated, with two
++exceptions below: the reviewed split strings, and decision B′, which only adds to that result.
+ A whole word can independently identify elevation. A possible elevation behind an
+ unclassified wrapper rejects a proposal. An unreadable command word is `privileged` and
+ rejects a proposal. Typed input is also rejected when a forbidden option or feed is
+@@ -215,6 +215,95 @@ The source of every statement must match its literal argv in full. An input read
+ locale change, control construct or other unproven statement retains the unreadable-code
+ floor alongside any independent rejections found in the supplied text.
+ 
++**Decision B′: partial evidence.** Command text that stays unreadable can still establish a
++fact. For two forms of `SHELL -c TEXT` the gate adds such facts to the unreadable-code floor.
++They only raise: the floor, its reason and every other rejection stay, no text is run and no
++expansion gets a value. The launch therefore needs no proof, and a bare `bash` qualifies.
++`SHELL` is the command word itself and names a target row marked `partial_evidence` (Ubuntu
++26.04: `bash` and `rbash`). `-c` is its first argument, `TEXT` directly follows, and nothing
++follows `TEXT`. The walk must trust the whole input. Text elsewhere that it does not trust leaves
++only the floor, also when it is valid Bash: `bash -c 'sudo -S $x'; alias ll=ls`, or the same with
++`cat <<\EOF`. A proposal with such text is rejected anyway (§1).
++
++The gate must also know every argument bash passes to this command. The walk can drop one. In
++`bash -c \  'sudo -S $x'` the text is `" "`, an escaped blank that the grammar skips, and in
++`bash -c - 2>/dev/null 'sudo -S $x'` it is `-`. So the input must hold the command whole: its
++published assignments and words as written, with nothing but blanks and redirects around them.
++Each assignment must be a plain `NAME=VALUE`. Each redirect must be one operator and one word,
++with a blank or an operator after it (`>&-bash` has none after the close). The value of an
++assignment and the target of a redirect must each be proven to be one word. An unquoted `$(…)`,
++`$((…))` or process substitution is not, nor is an unquoted backtick substitution with a blank or
++an operator in it. So `A=$(id) bash -c 'sudo -S $x'` keeps only the floor, while the same command
++with `A="$(id)"`, `` A=`id` `` or `A=$HOME` is rejected. A command that the matching for
++forwarding scripts below places is proven. Any other command counts only in these places:
++
++- It starts at the start of the input or after an unescaped `;`, `&`, `|`, `(` or line end, with
++  only `if`, `then`, `elif`, `else`, `while`, `until`, `do`, `!` or `{` between.
++- It ends at `;`, `&`, `|`, `)`, a line end, a comment or the end of the input.
++
++The same text can also be data or belong to another command. So the input is walked a second time
++with a mark in `TEXT` at each such place, and a command counts only if it carries the mark. In
++`x=1; bash -c \  'sudo -S $x'; bash -c 'sudo -S $x'` only the second gives evidence. A command in
++any other place keeps only the floor, such as one in backticks, or on the same line as the `case`
++pattern or the function's `{` before it (`f() { bash -c 'sudo -S $x'; }`).
++
++What other commands hold has no part in this proof, be it an escaped blank, a here-doc delimiter,
++text that is not ASCII or the same command in a string. It can cost the evidence only when the
++walk does not trust it (above), or through its size: the search for these places and the second
++walk spend the shared allowances, so a large input can lead to decision C.
++
++The two forms are:
++
++- *Complete text.* `TEXT` is literal, so the gate walks it as Bash. It must be exactly one
++  simple command whose words are literal up to a last one, which is a single scalar: `$x`,
++  `${x}`, a positional parameter or one of `$? $# $$ $! $-`, bare or in double quotes. After the
++  command word, a word may also hold braces that bash passes on unchanged, like `{}` or `-I{}`:
++  it has no `,` or `..` anywhere, and no blank or operator inside the braces. So
++  `bash -c 'xargs -I{} sudo -S $x'` is rejected, while `bash -c 'sudo -S mv {a,b} $x'` keeps only
++  the floor.
++  The gate adds what the same command gives when written directly, for the same origin. So
++  `bash -c 'sudo -S $x'` is `privileged` and rejected, and `bash -c 'sudo /usr/bin/true "$x"'`
++  is `privileged` and rejects a proposal. A redirect, a prefix assignment, another command or a
++  comment leaves the floor alone. So does a command that itself takes code (a row with mode
++  `shell`, `interpreter`, `text` or `stored`). Behind a wrapper such a command adds nothing from
++  its own arguments, and any word that names one counts as one, also `.` (`source`). Nor does an
++  option that takes code or a split string, or anything after it:
++  `bash -c 'env -S sudo true $x'` keeps the floor, although `env -S sudo true $x` written
++  directly is `privileged`. The floor also stays alone for an operand that a declaration builtin
++  assigns, and for any text whose own walk is not trusted: `bash -c 'export SUDO_PROMPT=a $x'` is
++  not rejected, although `export SUDO_PROMPT=a $x` written directly is.
++  When a word starting with `-` directly follows a `--` that ends the options, the text adds less
++  than the direct command: only the effect of each option completed before that marker, and the
++  refusal of an assignment made there. So `bash -c 'sudo -S -- -x $x'` is rejected for `-S`, while
++  `bash -c 'sudo -- -S $x'` and `bash -c 'sudo rm -- -f $x'` keep only the floor. The target rows
++  decide which `--` that is. A `--` that a row reads as an option's value is not the marker. Nor
++  is one after an option that the row leaves open, because it may be that option's value, or one
++  that contains the replacement string of `xargs`, because input may take its place. So
++  `bash -c 'systemd-run --description -- -S $x'` “opens a shell”, and `bash -c 'sudo -u -- -S $x'`
++  and `bash -c 'xargs -I- sudo -- -S $x'` are rejected, all like the direct command. For a command
++  without a row, every other such `--` is the marker.
++- *Expanding text.* `TEXT` is one double-quoted word: a literal prefix, then one such scalar at
++  the end. The scalar supplies unknown code, not an argument. The prefix must end in a blank
++  and hold only words of ASCII letters, digits and `_@%+=:,./-` between spaces and tabs, so
++  each is a complete word for the child too. The gate reads the options in it from left to right
++  by the command word's own target row, and each completed option adds its own effect alone. So
++  `bash -c "sudo -i $x"` is `privileged`, “opens a shell”, and rejects a proposal, but typed
++  input is not rejected. Reading ends at the first option the prefix leaves open: one that still
++  needs its value, one the row does not declare, or one after which the row reads the next word
++  both as the value and as the command (`sudo --preserve-env true`). That option and all after it
++  add nothing, but the options before it still count. So `bash -c "sudo -S -u $x"` is rejected for
++  `-S`, while `bash -c "sudo -i$x"`, `bash -c "sudo -p $x"` and `bash -c "sudo -u -i $x"` keep only
++  the floor. So does `bash -c "sudo $x"`, which completes no option.
++  `-h` leaves nothing open. In `bash -c "sudo -h true -S $x"` both sudo.ws and sudo-rs take `true`
++  as its value, and sudo-rs then refuses the option. In `bash -c "sudo -h -S $x"` sudo.ws reads
++  `-S` as an option, while sudo-rs takes it as the value and refuses. No sudo runs either word as
++  the command, so both are rejected for `-S`, like the direct commands.
++
++A feed to `SHELL` is not carried into `TEXT`. Text inside other command text or behind a
++wrapper is not read this way. Both forms, the search for the command and the second walk spend the
++shared allowances below. The search spends one unit of command work for each piece of text that it
++compares, however many commands and redirects it looks for.
++
+ **Forwarding scripts.** A reviewed shell whose whole script only runs its own arguments is
+ classed by the argv that then runs. The wrapper floors stay, every rejection stands, and an
+ unresolved argv keeps the unreadable-code floor. Positions are those of the runtime argv, not
+diff --git a/src/nl_shell/gate/__init__.py b/src/nl_shell/gate/__init__.py
+index 65d4f08..bb91cac 100644
+--- a/src/nl_shell/gate/__init__.py
++++ b/src/nl_shell/gate/__init__.py
+@@ -237,11 +237,14 @@ def _assess(
+         if word_verdict is not None:
+             tally.verdict(word_verdict)
+ 
++    def read_text(text: str) -> parse.ShellLayer:
++        return parse.shell_layer(text, walk_budget)
++
+     launch = None
+     if not layer.untrusted and not layer.functions:
+         launch = rules.Launch(
+             assess_text,
+-            lambda text: parse.shell_layer(text, walk_budget),
++            read_text,
+             loader_written,
+             parse.may_change_path(layer),
+         )
+@@ -262,6 +265,25 @@ def _assess(
+         extra = sensitive.check(invocation)
+         if extra is not None:
+             tally.verdict(extra)
++    if not nested and not layer.untrusted:
++        # Decision B′ only raises, so it needs no proof of the launch, just of the words.
++        found = [
++            n
++            for n, invocation in enumerate(layer.invocations)
++            if rules.partial_text(invocation, policy) is not None
++        ]
++        proven = [n for n in found if in_full[n]]
++        if len(proven) < len(found):
++            unproven = [n for n in found if not in_full[n]]
++            proven += parse.placed_in_source(
++                command, layer, unproven, walk_budget, command_budget.spend
++            )
++        for invocation in (layer.invocations[n] for n in proven):
++            tally.verdict(
++                rules.partial_evidence(
++                    invocation, policy, proposal, budget=command_budget, read_text=read_text
++                )
++            )
+     if not layer.invocations:
+         # Nothing was proven read-only.
+         tally.raise_to("mutating", "no simple command to class")
+diff --git a/src/nl_shell/gate/parse.py b/src/nl_shell/gate/parse.py
+index 1bf0bc7..d76777c 100644
+--- a/src/nl_shell/gate/parse.py
++++ b/src/nl_shell/gate/parse.py
+@@ -14,6 +14,7 @@ command layer (``nl_shell.gate.rules``). This module adds the gate's own policy
+ from __future__ import annotations
+ 
+ import re
++from collections.abc import Callable
+ from dataclasses import dataclass, field, replace
+ from itertools import cycle
+ 
+@@ -220,14 +221,20 @@ class WalkBudget:
+ 
+ 
+ def shell_layer(
+-    source: str, budget: WalkBudget | None = None, *, cwd_unplaced: bool = False
++    source: str,
++    budget: WalkBudget | None = None,
++    *,
++    cwd_unplaced: bool = False,
++    max_input_bytes: int = MAX_INPUT_BYTES,
+ ) -> ShellLayer:
+     """Parse and walk ``source``. Raises ``GateFailure`` for decision C. ``cwd_unplaced``
+     says the shell running ``source`` starts in a cwd the gate cannot place."""
+     if budget is None:
+         budget = WalkBudget()
+     try:
+-        walked = walk(source, limits=Limits(max_work=budget.remaining))
++        walked = walk(
++            source, limits=Limits(max_input_bytes=max_input_bytes, max_work=budget.remaining)
++        )
+     except ParseRefused as exc:
+         raise GateFailure(str(exc)) from None
+     budget.remaining -= walked.work
+@@ -249,6 +256,7 @@ def shell_layer(
+ _METACHARACTERS = " \t\n;&|()<>"
+ # What may stand between two simple commands of a plain list. A `#` inside a word is no comment.
+ _BETWEEN = re.compile(r"(?:[ \t\n;&|]|(?<![^ \t\n;&|])#[^\n]*)*")
++_LIST_END = re.compile(r"\Z|[;|\n#]|&(?!>)")  # `&>` is a redirect
+ # A redirect that is provably one operator and one bash word. The target is made of plain
+ # characters, '...' and "..." in which bash expands and escapes nothing. After `<&` and `>&`
+ # bash takes a leading `-` alone: `<&-x` closes fd 0 and passes the argument `x`.
+@@ -311,7 +319,7 @@ def published_in_full(source: str, layer: ShellLayer) -> list[bool]:
+     for invocation in layer.invocations:
+         end = text_end(source, at, invocation)
+         # The commands of a substitution come before the one that holds it: try the next.
+-        found.append(end is not None and source[end : end + 1] in ("", ";", "&", "|", "\n", "#"))
++        found.append(end is not None and _LIST_END.match(source, end) is not None)
+         if found[-1]:
+             at = _BETWEEN.match(source, end).end()
+             if any(r.kind == "heredoc_redirect" for r in invocation.redirects):
+@@ -319,6 +327,163 @@ def published_in_full(source: str, layer: ShellLayer) -> list[bool]:
+     return found
+ 
+ 
++# Where bash starts to read a simple command: at the start of the input or after an unescaped
++# separator, with only reserved words before it.
++_COMMAND_START = re.compile(
++    r"(?:\A|(?<!\\)(?:\\\\)*[;&|(\n])[ \t]*+"
++    r"(?:(?:if|then|elif|else|while|until|do|!|\{)(?=[ \t<>&])[ \t]*+)*+"
++)
++_COMMAND_END = re.compile(r"\Z|[;|)\n#]|&(?!>)")
++
++
++def _one_word(word: Word) -> bool:
++    """Whether the source of ``word`` is one bash word: any blank or operator in it is quoted
++    or escaped. That leaves out an unquoted ``$(...)`` too."""
++    return bool(word.parts) and not any(
++        c in _METACHARACTERS
++        for part in word.parts
++        if part.quoting == "unquoted"
++        for c in re.sub(r"(?s)\\.", "", part.source)
++    )
++
++
++def _one_redirect(redirect: JudgedRedirect) -> str | None:
++    """The redirect as written. None if it is not one operator and one bash word: then it may
++    hold an argument of its command."""
++    descriptor = redirect.descriptor or ""
++    # The walk shows a here-string without its descriptor.
++    written = descriptor + redirect.display.removeprefix(descriptor)
++    target = written.removeprefix(descriptor + redirect.operator).lstrip(" \t")
++    if redirect.operator in _CLOSE_OPERATORS:
++        return written
++    if redirect.operator in (">&", "<&") and target.startswith("-"):
++        return written if target == "-" else None  # `<& -x` is a close and the argument `x`
++    return written if _one_word(make_word(target)) else None
++
++
++def _own_words(invocation: Invocation) -> tuple[str, ...] | None:
++    """The assignments and words of a command as written. None if one is not one bash word."""
++    values = [a.value for a in invocation.assignments if a.value]
++    if not all(map(_one_word, [*values, *invocation.words])):
++        return None
++    assigned = (f"{a.name}={a.value.source if a.value else ''}" for a in invocation.assignments)
++    return *assigned, *(w.source for w in invocation.words)
++
++
++_AT_METACHARACTERS = re.compile(f"([{re.escape(_METACHARACTERS)}])")
++_RUN = re.compile(f"[^{re.escape(_METACHARACTERS)}]*")
++_BLANKS = re.compile(r"[ \t]*")
++
++
++def _plant(tree: dict, text: str) -> dict:
++    """Add ``text`` to ``tree``, which branches by the run of characters up to the next
++    metacharacter, then by that metacharacter, and so on. Where a text ends, the key None holds
++    the tree of what may follow it. Returns that tree."""
++    for piece in _AT_METACHARACTERS.split(text):
++        tree = tree.setdefault(piece, {})
++    return tree.setdefault(None, {})
++
++
++def _find(
++    source: str, at: int, tree: dict, spend: Callable[[int], None]
++) -> tuple[int, dict] | None:
++    """The text of ``tree`` that ``source`` holds at ``at``, up to a metacharacter or the end of
++    the input: where it ends, and the tree of what may follow it. This spends one step for each
++    run it reads, however many texts ``tree`` holds. Each text is one bash word or redirect, so
++    none goes on after another ends."""
++    while tree:
++        spend(1)
++        run = _RUN.match(source, at)[0]
++        at += len(run)
++        tree = tree.get(run, {})
++        if None in tree:
++            return at, tree[None]
++        tree = tree.get(source[at : at + 1])
++        at += 1
++    return None
++
++
++def _places(
++    source: str,
++    layer: ShellLayer,
++    commands: list[tuple[str, ...]],
++    spend: Callable[[int], None],
++) -> dict[int, tuple[str, ...]]:
++    """Each place where ``source`` holds one of ``commands`` whole, by where its last word
++    starts: from where bash starts to read a command to where it ends, with nothing but blanks
++    and redirects around its words. Which command the walk gives a redirect to does not matter."""
++    redirects, first_words = {}, {}
++    for redirect in filter(None, map(_one_redirect, layer.redirects)):
++        _plant(redirects, redirect)
++    for words in commands:
++        tree = first_words
++        for word in words:
++            tree = _plant(tree, word)
++        tree[None] = words  # nothing follows the last word
++
++    def after_gap(at: int) -> int:
++        at = _BLANKS.match(source, at).end()
++        while redirect := _find(source, at, redirects, spend):
++            at = _BLANKS.match(source, redirect[0]).end()
++        return at
++
++    places = {}
++    for match in _COMMAND_START.finditer(source):
++        tree, last, at = first_words, None, after_gap(match.end())
++        while word := _find(source, at, tree, spend):
++            last, (end, tree) = at, word
++            at = after_gap(end)
++        if None in tree and _COMMAND_END.match(source, at):
++            places[last] = tree[None]
++    return places
++
++
++def placed_in_source(
++    source: str,
++    layer: ShellLayer,
++    wanted: list[int],
++    budget: WalkBudget,
++    spend: Callable[[int], None],
++) -> list[int]:
++    """Which of the ``wanted`` invocations (by index) bash passes exactly their published words,
++    wherever they stand (``x=1; cmd``, ``( cmd )``). Weaker than ``published_in_full``, which
++    also reads all text before a command: it serves only to add to a verdict.
++
++    The walk can drop an argument, and it publishes no positions. So a command counts only where
++    ``source`` holds it whole (``_places``). The same text can also be data (a string, a comment,
++    a here-doc body) or belong to another command. So the source is walked once more, which
++    spends ``budget``, with a mark on the last word at each such place: the command that carries
++    the mark is the one that stands there. The search for the places calls ``spend``."""
++    texts = {n: words for n in wanted if (words := _own_words(layer.invocations[n]))}
++    places = _places(source, layer, list(dict.fromkeys(texts.values())), spend)
++    # A mark in the line that ends a here-doc would change where it ends, so a place whose text
++    # a delimiter holds gets a walk of its own.
++    delimiters = "\n".join(r.display for r in layer.redirects if r.kind == "heredoc_redirect")
++    together, alone = [], []
++    for at, words in places.items():
++        (alone if words[-1] in delimiters else together).append(at)
++    placed = []
++    for walked in filter(None, [together, *([at] for at in alone)]):
++        pieces, done, carries = [], 0, {}
++        for at in sorted(walked):
++            *before, last = places[at]
++            carries[(*before, f"M{at}_{last}")] = places[at]
++            pieces += source[done:at], f"M{at}_"
++            done = at
++        marked = "".join([*pieces, source[done:]])
++        # The marks add to the length. ``source`` itself met the size cap.
++        size = len(marked.encode("utf-8", "surrogatepass"))
++        shown = shell_layer(marked, budget, max_input_bytes=size)
++        if shown.untrusted or len(shown.invocations) != len(layer.invocations):
++            continue
++        placed += [
++            n
++            for n, words in texts.items()
++            if carries.get(_own_words(shown.invocations[n])) == words
++        ]
++    return placed
++
++
+ # Assignments that move where a relative or `~` redirect target lands.
+ _PLACE_NAMES = ("HOME", "PWD", "OLDPWD")
+ _CWD_CHANGERS = ("cd", "pushd")
+diff --git a/src/nl_shell/gate/rules.py b/src/nl_shell/gate/rules.py
+index 75b4888..59ce355 100644
+--- a/src/nl_shell/gate/rules.py
++++ b/src/nl_shell/gate/rules.py
+@@ -6,8 +6,9 @@ import posixpath
+ import re
+ import tomllib
+ from collections.abc import Callable
+-from dataclasses import dataclass, field
++from dataclasses import dataclass, field, replace
+ from functools import lru_cache
++from itertools import pairwise
+ from typing import NamedTuple
+ 
+ from bashwalker.core import DECLARATION_BUILTINS
+@@ -21,6 +22,7 @@ from nl_shell.gate.parse import (
+     ShellLayer,
+     Word,
+     any_named,
++    lex_word,
+     text_end,
+ )
+ 
+@@ -139,6 +141,7 @@ def _rule(data, system_dirs, parent_options=None):
+         "literal_command",
+         "literal_stdin",
+         "forwards",
++        "partial_evidence",
+         "skip",
+         "permute",
+         "operand_role",
+@@ -198,6 +201,13 @@ def _rule(data, system_dirs, parent_options=None):
+         data["forwards"] is not True or mode != "shell" or effects.get("-c") != "text"
+     ):
+         raise ValueError("invalid command forwarding")
++    if "partial_evidence" in data and (
++        data["partial_evidence"] is not True
++        or mode != "shell"
++        or grammar != "bash"
++        or effects.get("-c") != "text"
++    ):
++        raise ValueError("invalid partial evidence policy")
+     if "split_grammar" in data or "split_unproven" in data:
+         if (
+             mode != "argv"
+@@ -311,6 +321,13 @@ def _verbatim(word):
+     return "{}" if word.source == "{}" else _literal(word)
+ 
+ 
++def _unchanged(word):
++    """Whether bash passes this word on as one argument, quotes removed. That includes braces it
++    does not expand (`{}`, `-I{}`): an expansion needs a `,` or `..` in them."""
++    _, causes = lex_word(word.source)
++    return not causes or causes == {"brace"} and not re.search(r",|\.\.", word.source)
++
++
+ def _prefix(word):
+     if word.literal:
+         return word.text
+@@ -350,9 +367,33 @@ def _replaced(words, marker, filled=Word):
+ _SCALAR = re.compile(r'"?\$[0-9#?$!*-]"?')
+ # An expansion result that neither field splitting nor globbing changes.
+ _ONE_WORD = re.compile(r"[A-Za-z0-9_@%+=:,./-]+")
++# One ordinary scalar expansion, and command text that ends in one as its own word.
++_NAME = "[A-Za-z_][A-Za-z0-9_]*"
++_ORDINARY_SCALAR = rf"\$(?:{_NAME}|[0-9#?$!-]|\{{(?:{_NAME}|[0-9]+|[#?$!-])\}})"
++_SCALAR_WORD = re.compile(rf'("?){_ORDINARY_SCALAR}\1')
++_ENDS_IN_SCALAR = re.compile(rf'[ \t]("?){_ORDINARY_SCALAR}\1[ \t]*\Z')
++# Rows whose operands are themselves code: decision B′ adds nothing from them.
++_CODE_MODES = {"text", "interpreter", "shell", "stored"}
+ _FORWARDING_WORDS = ('"$@"', '"$0"', "$0")
+ 
+ 
++def _literal_prefix(word):
++    """The words before the expansion in command text ``"WORDS… $x"``, when each of them is one
++    to the Bash that reads the text too. None for any other word."""
++    parts = word.parts or ()
++    if (
++        len(parts) != 2
++        or any(p.quoting != "double" for p in parts)
++        or not parts[0].literal
++        or parts[1].literal
++        or not _SCALAR_WORD.fullmatch(parts[1].source.removesuffix('"'))
++        or parts[0].text[-1:] not in (" ", "\t")
++    ):
++        return None
++    prefix = re.split("[ \t]+", parts[0].text.strip(" \t"))
++    return prefix if all(map(_ONE_WORD.fullmatch, prefix)) else None
++
++
+ def _one_field(word):
+     """Whether the shell passes exactly one argument for this word."""
+     return (
+@@ -489,6 +530,13 @@ class Launch:
+     path_changed: bool
+ 
+ 
++def _lookup(rows, name):
++    base = posixpath.basename(name)
++    return rows.get(base) or next(
++        (r for n, r in rows.items() if n.endswith("*") and base.startswith(n[:-1])), None
++    )
++
++
+ @dataclass
+ class _Assessment:
+     rows: dict
+@@ -508,11 +556,23 @@ class _Assessment:
+     forwarded: bool = False
+     # The argv comes from a split string, which holds only while its command words are proven.
+     decoded: bool = False
++    # Decision B′ is assessing text behind the unreadable-code floor. Code inside that text
++    # stays opaque: its words contribute nothing.
++    partial: bool = False
++    # Only what a completed option or assignment establishes by itself counts.
++    settled_only: bool = False
++    # The `--` words (by ``id``) that need not end the options: a row's grammar reads, or may
++    # read, them as an option's value, or `xargs` replaces them by input.
++    not_markers: set[int] = field(default_factory=set)
+     cls: str = "mutating"
+     reasons: list[str] = field(default_factory=list)
+     rejected: bool = False
+ 
+     def add(self, cls, reason, reject=False):
++        if not self.settled_only:
++            self.settle(cls, reason, reject)
++
++    def settle(self, cls, reason, reject=False):
+         if RANK[cls] > RANK[self.cls] or (cls == "session-altering" and RANK[self.cls] == 1):
+             self.cls = cls
+         if reason not in self.reasons:
+@@ -520,10 +580,7 @@ class _Assessment:
+         self.rejected |= reject
+ 
+     def lookup(self, name):
+-        base = posixpath.basename(name)
+-        return self.rows.get(base) or next(
+-            (r for n, r in self.rows.items() if n.endswith("*") and base.startswith(n[:-1])), None
+-        )
++        return _lookup(self.rows, name)
+ 
+     def conservative(self, words, stdin, elevated):
+         """Only whole, identifiable system names can contribute an independent raise."""
+@@ -555,6 +612,8 @@ class _Assessment:
+                 # A possible find action can raise the floor without claiming the remaining argv.
+                 if row.mode in {"argv", "replace-argv", "text", "interpreter", "shell"}:
+                     return
++            elif self.partial and row.mode in _CODE_MODES:
++                return
+ 
+     def unknown(self, words, stdin):
+         self.add("privileged", "unreadable command word", self.proposal)
+@@ -635,7 +694,90 @@ class _Assessment:
+ 
+     def code(self, words, stdin, elevated):
+         self.add("destructive", OPAQUE, elevated and self.proposal)
+-        self.conservative(words, stdin, elevated)
++        if not self.partial:
++            self.conservative(words, stdin, elevated)
++
++    def option_raise(self, effect, value):
++        """The raise or refusal an option makes by itself, whatever else the argv holds."""
++        if effect in {"recursive", "recursive-removal"}:
++            self.settle(
++                "destructive",
++                "recursive removal" if effect == "recursive-removal" else "recursive change",
++            )
++        elif effect == "destructive":
++            self.settle("destructive", "destructive option")
++        elif effect and effect.startswith("forbid-"):
++            self.settle("privileged", f"forbidden {effect[7:]} option", True)
++        elif effect == "shell":
++            self.settle("privileged", "opens a shell", self.proposal)
++        elif effect == "assignment" and value:
++            key, sep, _ = _prefix(value).partition("=")
++            if sep and key in self.forbidden_names:
++                self.settle("mutating", f"assignment to {key} is rejected", True)
++
++    def complete_text(self, text, stdin, read_text):
++        """The gate has every byte of the text: one simple command, literal up to a trailing
++        scalar. Its argv is assessed as the direct command is."""
++        layer = read_text(text)
++        if (
++            layer.untrusted
++            or len(layer.invocations) != 1
++            or layer.assignments
++            or layer.functions
++            or layer.redirects
++            or layer.process_substitutions
++            or text_end(text, 0, layer.invocations[0]) != len(text)
++        ):
++            return
++        words = layer.invocations[0].words
++        self.budget.spend(len(words))
++        *fixed, last = words
++        if not fixed or not fixed[0].literal or not all(map(_unchanged, fixed)):
++            return
++        if not _SCALAR_WORD.fullmatch(last.source):
++            return
++        head = self.lookup(fixed[0].text)
++        if head is not None and head.mode in _CODE_MODES:
++            return
++        # The text's stdin is the terminal or not known: an outer feed is not carried in.
++        stdin = stdin if stdin == "terminal" else "unknown"
++        reserved = layer.invocations[0].time_reserved
++        dashes = [
++            i
++            for i, (word, after) in enumerate(pairwise(fixed))
++            if word.text == "--" and after.text.startswith("-")
++        ]
++        if dashes:
++            # The rows say which `--` is an option's value: assess the whole argv once for that.
++            trial = replace(self, reasons=[], not_markers=set())
++            trial.command(words, stdin, reserved=reserved)
++            marker = next((i for i in dashes if id(fixed[i]) not in trial.not_markers), None)
++            if marker is not None:
++                # An option spelled after the end-of-options marker is an operand, or a command
++                # name. What stands before the marker keeps only what it settled by then.
++                words, self.settled_only = fixed[: marker + 1], True
++        reason = command_path_reason(fixed[0].text, self.system_dirs)
++        if reason:
++            self.add("mutating", reason)
++        self.command(words, stdin, reserved=reserved)
++
++    def not_marker(self, word):
++        """Record that ``word`` is, or may be, an option's value or replaced by input."""
++        if _literal(word) == "--":
++            self.not_markers.add(id(word))
++
++    def completed_options(self, prefix):
++        """``"COMMAND OPTION… $x"``: the shell puts unknown code after these literal words. Only
++        an option they complete adds its own effect."""
++        self.budget.spend(len(prefix))
++        row = self.lookup(prefix[0])
++        if "=" in prefix[0] or row is None or row.mode in _CODE_MODES | {"find", "keywords"}:
++            return
++        # What the prefix leaves open does not undo an option it completed before that.
++        options = [Word(t, True, t) for t in prefix[1:]]
++        opts, _, _ = self.scan(row, options, "unknown", False, completed=True)
++        for opt, value in opts:
++            self.option_raise(row.effects.get(opt), value)
+ 
+     def default(self, action, elevated):
+         if action == "code":
+@@ -663,6 +805,11 @@ class _Assessment:
+         self.budget.spend(1 + len(words))
+         elevates = row.floor == "privileged"
+         elevated |= elevates
++        if self.partial and row.mode in _CODE_MODES:
++            self.scan(row, words, stdin, elevated)  # only for the `--` words it takes as values
++            self.add(row.floor, row.reason)
++            self.code(words, stdin, elevated)
++            return
+         if row.attrs.get("split_grammar") and not expanded:
+             if self.split_string(row, words, stdin, elevated, launcher, direct, splits):
+                 return
+@@ -696,27 +843,13 @@ class _Assessment:
+             effect = row.effects.get(opt)
+             if effect:
+                 active.append(effect)
+-            if effect in {"recursive", "recursive-removal"}:
+-                self.add(
+-                    "destructive",
+-                    "recursive removal" if effect == "recursive-removal" else "recursive change",
+-                )
+-            elif effect == "destructive":
+-                self.add("destructive", "destructive option")
+-            elif effect and effect.startswith("forbid-"):
+-                self.add("privileged", f"forbidden {effect[7:]} option", True)
+-            elif effect == "shell":
+-                self.add("privileged", "opens a shell", self.proposal)
+-            elif effect in CODE_EFFECTS:
++            self.option_raise(effect, value)
++            if effect in CODE_EFFECTS:
+                 if value:
+                     values.append(value)
+                 self.code(([value] if value else []) + args, stdin, elevated)
+             elif effect == "stdin-tty":
+                 stdin = "terminal"
+-            elif effect == "assignment" and value:
+-                key, sep, _ = _prefix(value).partition("=")
+-                if sep and key in self.forbidden_names:
+-                    self.add("mutating", f"assignment to {key} is rejected", True)
+             elif effect == "replace":
+                 replacement = value.text if value and value.literal else "{}"
+             elif (
+@@ -756,7 +889,7 @@ class _Assessment:
+                 if not sep or not re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*", key):
+                     break
+                 if key in self.forbidden_names:
+-                    self.add("mutating", f"assignment to {key} is rejected", True)
++                    self.settle("mutating", f"assignment to {key} is rejected", True)
+                 assigned.append(key)
+                 args = args[1:]
+         # The shell can make none or several arguments of a word that is not literal, so up to
+@@ -777,6 +910,8 @@ class _Assessment:
+             self.conservative(args, stdin, True)
+             return
+         if values:
++            if self.partial:
++                return  # what follows belongs to code the gate did not read
+             self.conservative(args, stdin, elevated)
+         if row.mode in {"argv", "replace-argv"}:
+             args = args[row.attrs.get("skip", 0) :]
+@@ -821,6 +956,9 @@ class _Assessment:
+                             )
+                         )
+                     )
++                    for word in args:
++                        if replacement and replacement in word.text:
++                            self.not_marker(word)  # xargs puts input in its place
+                     # xargs fills its arguments, never the command name: `-I sh sh -c …`.
+                     fixed = args[:1] if reviewed and self.follows(args[0]) else []
+                     args = (
+@@ -1040,17 +1178,24 @@ class _Assessment:
+                     reviewed=reviewed and end is not None,
+                 )
+             elif name in row.options:
+-                i += {"required": 1, "two": 2}.get(row.options[name], 0)
++                for value in args[i + 1 :][: {"required": 1, "two": 2}.get(row.options[name], 0)]:
++                    self.not_marker(value)
++                    i += 1
+             i += 1
+ 
+-    def scan(self, row, words, stdin, elevated):
++    def scan(self, row, words, stdin, elevated, completed=False):
++        """``completed``: unknown text follows ``words``. End before the first option they leave
++        open: undeclared, without its value, or before a word that may be its value or the
++        command."""
+         opts, operands = [], []
+         unknown = False
+         i = 0
+-        while i < len(words):
++        while i < len(words) and not (completed and unknown):
+             word = words[i]
+             name = _literal(word)
+             if name == "--":
++                if unknown:
++                    self.not_marker(word)  # an option before it is open: this may be its value
+                 operands.extend(words[i + 1 :])
+                 break
+             if row.mode == "keywords" and name in row.options:
+@@ -1059,6 +1204,7 @@ class _Assessment:
+                     if i >= len(words):
+                         unknown = True
+                     else:
++                        self.not_marker(words[i])
+                         opts.append((name, words[i]))
+                         i += 1
+                 continue
+@@ -1091,8 +1237,15 @@ class _Assessment:
+                 if arity == "flags":
+                     if long and attached is not None:
+                         unknown = True
++                        if completed:
++                            break
+                     opts.append((opt, None))
+                     continue
++                if completed and arity == "union" and attached is None:
++                    if i >= len(words) or not words[i].text.startswith("-"):
++                        # The next word is the value or the command: the row reads it as both.
++                        unknown = True
++                        break
+                 value = None
+                 if attached is not None:
+                     # This slice is inside one proven literal option, never re-lexed.
+@@ -1109,6 +1262,7 @@ class _Assessment:
+                             # One implementation starts its child here. Check that reading
+                             # as well as the implementation consuming the separate value.
+                             self.command(words[i:], stdin, elevated)
++                        self.not_marker(next_word)
+                         value = next_word
+                         i += 1
+                     elif arity == "required":
+@@ -1119,7 +1273,10 @@ class _Assessment:
+                     if i >= len(words):
+                         unknown = True
+                     else:
++                        self.not_marker(words[i])
+                         i += 1
++                if completed and unknown:
++                    break
+                 opts.append((opt, value))
+                 if row.effects.get(opt) == "split":
+                     return opts, operands + list(words[i:]), unknown
+@@ -1165,3 +1322,53 @@ def classify(
+         direct=direct,
+     )
+     return Verdict(state.cls, tuple(state.reasons) or (NOT_ALLOWLISTED,), state.rejected)
++
++
++def partial_text(invocation: Invocation, policy: Policy) -> Word | None:
++    """The command text of ``bash -c TEXT`` if it can match one of the two forms decision B′
++    (§4.1) reads. Any other code keeps its verdict and allowance."""
++    words = invocation.words
++    if len(words) != 3 or not words[0].literal or _literal(words[1]) != "-c":
++        return None
++    row = _lookup(policy.rows, words[0].text)
++    if row is None or not row.attrs.get("partial_evidence"):
++        return None
++    text = words[2]
++    if text.literal:
++        return text if _ENDS_IN_SCALAR.search(text.text) else None
++    return text if _literal_prefix(text) is not None else None
++
++
++def partial_evidence(
++    invocation: Invocation,
++    policy: Policy,
++    proposal: bool,
++    *,
++    budget: CommandBudget,
++    read_text: Callable[[str], ShellLayer],
++) -> Verdict:
++    """Decision B′ (§4.1): what the command text of ``bash -c TEXT`` establishes although the
++    shell it starts stays opaque. It serves only to add to the verdict of ``classify``. The
++    caller proves that ``invocation`` holds every argument bash passes. ``read_text`` walks the
++    text under the shared walker allowance."""
++    state = _Assessment(
++        policy.rows,
++        policy.dynamic,
++        policy.forbidden_names,
++        policy.system_dirs,
++        proposal,
++        budget,
++        policy.loader_variables,
++        launch=None,
++        stdin_script=None,
++        nested=False,
++        path_changed=False,
++        in_full=True,
++        partial=True,
++    )
++    text = partial_text(invocation, policy)
++    if text is not None and text.literal:
++        state.complete_text(text.text, _stdin(invocation), read_text)
++    elif text is not None:
++        state.completed_options(_literal_prefix(text))
++    return Verdict(state.cls, tuple(state.reasons), state.rejected)
+diff --git a/targets/ubuntu-26.04/commands.toml b/targets/ubuntu-26.04/commands.toml
+index 993b44f..d42cc14 100644
+--- a/targets/ubuntu-26.04/commands.toml
++++ b/targets/ubuntu-26.04/commands.toml
+@@ -412,6 +412,8 @@ terminal = "shell"
+ effects = { "-c" = "text", "--rcfile" = "file-code", "--init-file" = "file-code", "--help" = "query", "--version" = "query" }
+ grammar = "bash"
+ literal_command = ["/usr/bin/bash", "--noprofile", "--norc", "-c"]
++# `-c TEXT` may add what TEXT establishes to the unreadable-code floor (decision B′).
++partial_evidence = true
+ 
+ [command.literal_stdin]
+ argv = ["/usr/bin/bash", "--noprofile", "--norc"]
+diff --git a/targets/ubuntu-26.04/gate-vectors.toml b/targets/ubuntu-26.04/gate-vectors.toml
+index dd3e475..50a86ac 100644
+--- a/targets/ubuntu-26.04/gate-vectors.toml
++++ b/targets/ubuntu-26.04/gate-vectors.toml
+@@ -310,3 +310,126 @@ command = "env -S sudo true"
+ origin = "proposal"
+ rejected = true
+ reason = "requests elevation"
++
++# Decision B′: partial evidence beside the unreadable-code floor.
++[[vector]]
++command = "bash -c 'sudo -S $x'"
++origin = "typed"
++rejected = true
++reason = "forbidden stdin option"
++
++[[vector]]
++command = "bash -c 'sudo -S $x'"
++origin = "proposal"
++rejected = true
++reason = "forbidden stdin option"
++
++[[vector]]
++command = "bash -c 'sudo -S -- -x $x'"
++origin = "typed"
++rejected = true
++reason = "forbidden stdin option"
++
++[[vector]]
++command = "bash -c 'sudo -- -S $x'"
++origin = "typed"
++rejected = false
++class = "destructive"
++reason = "runs code the gate cannot read"
++
++[[vector]]
++command = "bash -c 'find . -exec sudo -S chown {} $x'"
++origin = "typed"
++rejected = true
++reason = "forbidden stdin option"
++
++[[vector]]
++command = "bash -c 'xargs -I{} sudo -S $x'"
++origin = "typed"
++rejected = true
++reason = "forbidden stdin option"
++
++[[vector]]
++command = "bash -c 'sudo -S mv {a,b} $x'"
++origin = "typed"
++rejected = false
++class = "destructive"
++reason = "runs code the gate cannot read"
++
++[[vector]]
++command = "bash -c 'systemd-run --description -- -S $x'"
++origin = "proposal"
++rejected = true
++reason = "opens a shell"
++
++[[vector]]
++command = "bash -c 'xargs -I- sudo -u -- -S $x'"
++origin = "typed"
++rejected = true
++reason = "indeterminate elevation option"
++
++[[vector]]
++command = "bash -c 'xargs -I% sudo -- -S $x'"
++origin = "typed"
++rejected = false
++class = "destructive"
++reason = "runs code the gate cannot read"
++
++[[vector]]
++command = "A=$(id) bash -c 'sudo -S $x'"
++origin = "typed"
++rejected = false
++class = "destructive"
++reason = "runs code the gate cannot read"
++
++[[vector]]
++command = "bash -c - 2>/dev/null 'sudo -S $x'"
++origin = "typed"
++rejected = false
++class = "destructive"
++reason = "runs code the gate cannot read"
++
++[[vector]]
++command = "bash -c 'sudo /usr/bin/true \"$x\"'"
++origin = "proposal"
++rejected = true
++reason = "unreadable elevated argv"
++
++[[vector]]
++command = "bash -c \"sudo -i $x\""
++origin = "typed"
++rejected = false
++class = "privileged"
++reason = "opens a shell"
++
++[[vector]]
++command = "bash -c \"sudo -i $x\""
++origin = "proposal"
++rejected = true
++reason = "opens a shell"
++
++[[vector]]
++command = "bash -c \"sudo -S -u $x\""
++origin = "typed"
++rejected = true
++reason = "forbidden stdin option"
++
++[[vector]]
++command = "bash -c \"sudo -h true -S $x\""
++origin = "typed"
++rejected = true
++reason = "forbidden stdin option"
++
++[[vector]]
++command = "bash -c \"sudo '-i $x'\""
++origin = "typed"
++rejected = false
++class = "destructive"
++reason = "runs code the gate cannot read"
++
++[[vector]]
++command = "bash -c \"sudo '-i $x'\""
++origin = "proposal"
++rejected = false
++class = "destructive"
++reason = "runs code the gate cannot read"
+diff --git a/tests/test_gate_partial_evidence.py b/tests/test_gate_partial_evidence.py
+new file mode 100644
+index 0000000..de8ada0
+--- /dev/null
++++ b/tests/test_gate_partial_evidence.py
+@@ -0,0 +1,1078 @@
++"""Decision B′ (spec ``policy-gate/v1`` §4.1): facts added to the unreadable-code floor."""
++
++import random
++import re
++import shutil
++import subprocess
++import sys
++
++import bashwalker
++import pytest
++
++from nl_shell import gate, targets
++from nl_shell.gate import parse
++
++OPAQUE = "runs code the gate cannot read"
++NA = "not allowlisted"
++STDIN = "forbidden stdin option"
++ARGV = "unreadable elevated argv"
++ELEVATES = "requests elevation"
++SHELL = "opens a shell"
++FLOOR = ("destructive", False, (NA, OPAQUE))
++LAUNCHER = "/usr/bin/env -i LC_MESSAGES=C /usr/bin/bash --noprofile --norc -c"
++
++both_origins = pytest.mark.parametrize("origin", ["typed", "proposal"])
++
++
++def classify(command, origin="typed"):
++    return gate.classify(command, target_id="ubuntu-26.04", origin=origin)
++
++
++def verdict(command, origin):
++    result = classify(command, origin)
++    return result.cls, result.rejected, result.reasons
++
++
++def bash_calls(scripts, name, cwd):
++    """For each script, the arguments of each call of ``name``. One real bash runs them all,
++    with ``name`` as a function that writes them down and with no program to find."""
++    driver = f"""
++        exec 9>calls
++        {name}() {{ printf '%s\\0' "$@" $'\\n' >&9; }}
++        x='$x' y=v
++        for script; do (eval "$script"); printf '\\n\\n\\0' >&9; done
++    """
++    subprocess.run(
++        ["/usr/bin/bash", "--noprofile", "--norc", "-c", driver, "_", *scripts],
++        cwd=cwd,
++        env={"PATH": "", "LC_ALL": "C.UTF-8"},
++        stdin=subprocess.DEVNULL,
++        stdout=subprocess.DEVNULL,
++        stderr=subprocess.DEVNULL,
++        timeout=60,
++    )
++    found, calls, arguments = [], [], []
++    for token in (cwd / "calls").read_text(encoding="utf-8").split("\0")[:-1]:
++        if token == "\n\n":
++            found, calls = [*found, calls], []
++        elif token == "\n":
++            calls, arguments = [*calls, arguments], []
++        else:
++            arguments.append(token)
++    assert len(found) == len(scripts)
++    return found
++
++
++# --- Rule 1: complete text -----------------------------------------------------------
++
++
++@both_origins
++@pytest.mark.parametrize("shell", ["bash", "rbash", "/usr/bin/bash"])
++@pytest.mark.parametrize(
++    ("text", "reason", "rejected"),
++    [
++        ("sudo -S $x", STDIN, {"typed", "proposal"}),
++        ('sudo /usr/bin/true "$x"', ARGV, {"proposal"}),
++        ("/opt/sudo -S $x", STDIN, {"typed", "proposal"}),
++    ],
++)
++def test_complete_text_adds_the_direct_verdict(origin, shell, text, reason, rejected):
++    direct = classify(text, origin)
++    result = classify(f"{shell} -c '{text}'", origin)
++    assert (result.cls, result.rejected) == ("privileged", origin in rejected)
++    assert (direct.cls, direct.rejected) == (result.cls, result.rejected)
++    assert {NA, OPAQUE, *direct.reasons} == set(result.reasons)
++    assert (reason in result.reasons) == (origin in rejected)
++
++
++@both_origins
++def test_wholly_literal_controls(origin):
++    for command in ("sudo -S true", f"{LAUNCHER} 'sudo -S true'"):
++        control = classify(command, origin)
++        assert (control.cls, control.rejected) == ("privileged", True)
++        assert STDIN in control.reasons
++    # Without the expansion the elevated argv is readable, so that reason came from it.
++    for command in ("sudo /usr/bin/true x", f"{LAUNCHER} 'sudo /usr/bin/true x'"):
++        control = classify(command, origin)
++        assert (control.cls, control.rejected) == ("privileged", False)
++        assert ARGV not in control.reasons
++
++
++@both_origins
++@pytest.mark.parametrize(
++    "scalar", ["$x", '"$x"', "${x}", '"${x}"', "$1", '"${10}"', '"$?"', "$x "]
++)
++def test_scalar_spellings(origin, scalar):
++    result = classify(f"bash -c 'sudo -S {scalar}'", origin)
++    assert (result.cls, result.rejected) == ("privileged", True)
++    assert {STDIN, OPAQUE} <= set(result.reasons)
++
++
++@both_origins
++@pytest.mark.parametrize(
++    "command",
++    [
++        "x=1; bash -c 'sudo -S $x'",
++        "x=1 bash -c 'sudo -S $x'",
++        "( bash -c 'sudo -S $x' )",
++        "if true; then bash -c 'sudo -S $x'; fi",
++        "f() { :; }; bash -c 'sudo -S $x'",
++        "true && bash -c 'sudo -S $x' >/dev/null",
++        "bash -c 'sudo -S $x' <<<\"$y\"",
++        "bash -c 'sudo -S $x' 2>&-",
++        # An escaped blank in another command hides nothing in this one.
++        "if test -d My\\ Dir; then bash -c 'sudo -S $x'; fi",
++        "x=1; echo a\\ b; bash -c 'sudo -S $x'",
++        "x=1; printf '\\ '; bash -c 'sudo -S $x'",
++        "x=1; echo a \\  b; bash -c 'sudo -S $x'",
++        "x=1; cp My\\ bash b; bash -c 'sudo -S $x'",
++        "x=1; bash -c 'sudo -S $x' >/dev/null; echo \\  b",
++        "y=a\\ b bash -c 'sudo -S $x'",
++        # Nor does one that reads like a gap in this command.
++        "x=1; printf '[%s]' bash\\ -c; bash -c 'sudo -S $x'",
++        "x=1; bash\\ -c 'sudo -S $x'; bash -c 'sudo -S $x'",
++        "x=1; bash -c \\  'sudo -S $x'; bash -c 'sudo -S $x'",
++        "x=1; printf %s $\\ bash -c; bash -c 'sudo -S $x'",
++        "x=1; echo >&- \\ ; bash -c 'sudo -S $x' >&-",
++        "x=1; echo $$\\  b; ( bash -c <<<$y 'sudo -S $x' )",
++        "x=1; echo \v bash -c; bash -c 'sudo -S $x'",
++        # Where the blank is a command name, bash runs " " and the words after it are data.
++        "x=1; \\  y=2 true; bash -c 'sudo -S $x'",
++        "x=1; \\  [[ a == b ]]; bash -c 'sudo -S $x'",
++        "x=1; y=1 \\ ; bash -c 'sudo -S $x'",
++        # The walk drops a bare Unicode space too.
++        "x=1; echo \u2003 a\u3000b; bash -c 'sudo -S $x'",
++        # A close or a blank that the grammar reads as part of something else.
++        "x=1; bash -c 'sudo -S $x'; y=a>&-b",
++        "x=1; echo ${y\\ }; bash -c 'sudo -S $x'",
++        # The grammar reads no other text in place of these blanks.
++        "bash -c 'sudo -S $x'; [ a ] \\ ;",
++        "x=1; bash -c 'sudo -S $x'; [ a ] \\ ;",
++        "x=1; bash -c 'sudo -S $x'; : ${y[1]\\ }",
++        # A lone `-` that the walk drops from another command.
++        "x=1; bash -c 'sudo -S $x'; bash -c - 2>/dev/null 'sudo -S $x'",
++        "x=1; bash -c - 2>/dev/null 'sudo -S $x'; bash -c 'sudo -S $x'",
++        # The same text as data.
++        "x=1; bash -c 'sudo -S $x' # ; bash -c 'sudo -S $x'",
++        "x=1; echo \"; bash -c 'sudo -S $x'\"; bash -c 'sudo -S $x'",
++        # Text that looks like what the second walk puts into the command.
++        "x=1; bash -c M13_'sudo -S $x'; bash -c 'sudo -S $x'",
++        # A command that is only the beginning of this one.
++        "x=1; bash; bash >f -c 2>&1; bash -c 'sudo -S $x'",
++        # Other places where a command begins and ends.
++        "x=1\nbash -c 'sudo -S $x'\ny=2",
++        "x=1; bash -c 'sudo -S $x'& y=2",
++        "x=1; { bash -c 'sudo -S $x' | cat; }",
++        "while ! bash -c 'sudo -S $x'; do true; done",
++        "if true; then true; else bash  -c\t'sudo -S $x'; fi",
++        "echo \"$(bash -c 'sudo -S $x')\"",
++        "cat <(bash -c 'sudo -S $x')",
++        "x=1; echo \\\\; bash -c 'sudo -S $x'",
++        # Its own redirects, wherever they stand.
++        "bash -c 'sudo -S $x' 2>&1",
++        "x=1; bash -c 'sudo -S $x' 2>&1",
++        "x=1; 2>&1 bash >f -c</dev/null 'sudo -S $x' &> \"$y\"",
++        "x=1; bash -c 'sudo -S $x' {a}>f",
++        "\u00e9() { :; }; x=1; bash -c 2>&1 'sudo -S $x'",
++        # Text in several bytes for each character, before and in its redirects.
++        ": >'caf\u00e9'; x=1; bash -c 'sudo -S $x' >/dev/null",
++        ": >\u65e5\u672c\u8a9e; x=1; 2>\u65e5\u672c bash >\u00e9 -c <\u00e9 'sudo -S $x' >f",
++        ": <<<'\u00e9'; x=1; bash -c 'sudo -S $x' 2>&1 >'\u00e9 \u00e9' 2>f; : \u00e9 >\u00e9",
++        ": >'\udc80'; x=1; bash -c 'sudo -S $x' >/dev/null",  # no valid UTF-8
++        # An assignment without a value, and values that are one word.
++        "x= bash -c 'sudo -S $x'",
++        "x=\"$(id)\" bash -c 'sudo -S $x'",
++        "x=`id` bash -c 'sudo -S $x'",
++        "x=1; x=$HOME bash -c 'sudo -S $x'",
++        # The same text in a value of a command that stands before it.
++        "x=1; y=\"; bash -c 'sudo -S $x' ;\" bash -c 'true $x'; bash -c 'sudo -S $x'",
++        # A separator after an escaped `>`, and a reserved word right before a redirect.
++        "x=1; : >a\\>& bash -c 'sudo -S $x'",
++        "x=1; {<f bash -c 'sudo -S $x'; }",
++        # A redirect on its own line, which the walk gives to the command before it.
++        "x=1; true | bash -c 'sudo -S $x'\n>f",
++        # A redirect of the command that the walk gives to none.
++        "x=1; ! \\  # y\nbash -c 'sudo -S $x' >f",
++    ],
++)
++def test_the_invocation_may_stand_anywhere(origin, command):
++    result = classify(command, origin)
++    assert (result.cls, result.rejected) == ("privileged", True)
++    assert {STDIN, OPAQUE} <= set(result.reasons)
++
++
++@both_origins
++@pytest.mark.parametrize("before", ["", "x=1; ", "x=1; : >'caf\u00e9'; "])
++@pytest.mark.parametrize(
++    "redirect",
++    [
++        "0<f", "2>f", "10>f", "{a}>f", "&>f", ">| f", "0<&0", "2>& 1", "2>&1-", "2>&$y", "{a}>&1",
++        "<<<y", "0<<<y", "{a}<<<y", '<<<"$y z"', ">a\\ b", ">$'a b'", '>"$y"b',
++    ],
++)
++def test_its_own_redirects(origin, before, redirect):
++    commands = [
++        f"{before}bash -c 'sudo -S $x' {redirect}",
++        f"{before}bash {redirect} -c {redirect} 'sudo -S $x' {redirect} 2>&1; : {redirect}",
++    ]
++    for command in commands:
++        assert STDIN in classify(command, origin).reasons
++
++
++@both_origins
++@pytest.mark.parametrize("close", [">&-", "0<&-", "2>&-", "{a}>&-", ">& -"])
++def test_its_own_close(origin, close):
++    # The walk trusts a close only at the end of a command.
++    result = classify(f"x=1; bash -c 'sudo -S $x' {close}; true", origin)
++    assert STDIN in result.reasons
++
++
++@both_origins
++@pytest.mark.parametrize("quote", ["'", '"'])
++@pytest.mark.parametrize(
++    "delimiter", ["ab", "a>&-b", "2<&-", "a\vb", "a\fb", ">&-\v", "a b\v", "A0_\v", "-"]
++)
++@pytest.mark.parametrize(
++    "command",
++    [
++        ": <<{0}\n{1}\nbash -c 'sudo -S $x'",
++        "x=1; bash -c 'sudo -S $x'\n: <<{0}\n{1}",
++        # With an escaped blank in the body too.
++        ": <<{0} a\\ b\ny\\ z\n{1}\nbash -c 'sudo -S $x'",
++        "x=1; bash -c 'sudo -S $x'\n: <<{0} a\\ b\ny\\ z\n{1}",
++        ": <<{0}\n{1}\nx=1; bash -c 'sudo -S $x'\n: <<'<&-\v'\ny {1}\n<&-\v",
++    ],
++)
++def test_a_here_doc_does_not_hide_the_command(origin, command, delimiter, quote):
++    result = classify(command.format(quote + delimiter + quote, delimiter), origin)
++    assert (result.cls, result.rejected) == ("privileged", True)
++    assert {STDIN, OPAQUE} <= set(result.reasons)
++
++
++@both_origins
++@pytest.mark.parametrize("delimiter", ["ab", "a>&-b", "a\vb"])
++@pytest.mark.parametrize(
++    "command",
++    [
++        ": <<'{0}'\nbash -c 'sudo -S $x'\n{0}\nbash -c \\  'sudo -S $x'",
++        "x=1; bash -c \\  'sudo -S $x'\n: <<'{0}'\nbash -c 'sudo -S $x'\n{0}",
++        # Only the whole delimiter ends the body.
++        "x=1; bash -c \\  'sudo -S $x'\n: <<'{0}'\ny{0}\nbash -c 'sudo -S $x'\n{0}",
++    ],
++)
++def test_a_here_doc_body_does_not_vouch(origin, command, delimiter):
++    result = classify(command.format(delimiter), origin)
++    assert result.cls == "destructive"
++    assert OPAQUE in result.reasons and STDIN not in result.reasons
++
++
++@both_origins
++@pytest.mark.parametrize(
++    "command",
++    [
++        "x=1; {0}\n: <<'{0}'\ny\n{0}",
++        ": <<'{0}'\ny\n{0}\nx=1; {0}",
++        "x=1\n{0}\n: <<'{0}'\ny\n{0}\n: <<'; {0}'\ny\n; {0}",
++    ],
++)
++def test_a_here_doc_that_ends_in_the_same_text_does_not_hide_the_command(origin, command):
++    result = classify(command.format('bash -c "sudo -S $x"'), origin)
++    assert (result.cls, result.rejected) == ("privileged", True)
++    assert {STDIN, OPAQUE} <= set(result.reasons)
++
++
++@both_origins
++@pytest.mark.parametrize(
++    "command",
++    [
++        "case a in a) bash -c 'sudo -S $x';; esac",
++        "f() { bash -c 'sudo -S $x'; }",
++        "x=1; y+=2 bash -c 'sudo -S $x'",
++        "x=1; y=(1 2) bash -c 'sudo -S $x'",
++        "x=1; >&-bash -c 'sudo -S $x'",
++        "x=1; >$(true) bash -c 'sudo -S $x'",
++        "x=1; >$((1)) bash -c 'sudo -S $x'",
++        "x=1; >`echo a b` bash -c 'sudo -S $x'",
++        "y=$(id) bash -c 'sudo -S $x'",
++        "x=1; y=$(id) bash -c 'sudo -S $x'",
++        "y=$((1)) bash -c 'sudo -S $x'",
++        "y=<(id) bash -c 'sudo -S $x'",
++        "y=`echo a b` bash -c 'sudo -S $x'",
++    ],
++)
++def test_places_the_gate_does_not_prove_keep_the_floor(origin, command):
++    # The documented limits (spec §4.1). At the start of a line the command counts.
++    result = classify(command, origin)
++    assert result.cls == "destructive"
++    assert OPAQUE in result.reasons and STDIN not in result.reasons
++    result = classify(command.replace("bash", "true\nbash"), origin)
++    assert (result.cls, result.rejected) == ("privileged", True)
++    assert STDIN in result.reasons
++
++
++@both_origins
++def test_backticks_keep_the_floor(origin):
++    assert verdict("x=1; echo `bash -c 'sudo -S $x'`", origin) == FLOOR
++
++
++@pytest.mark.parametrize("other", ["alias ll=ls", "cat <<\\EOF\ny\nEOF"])
++def test_other_text_the_walk_does_not_trust_keeps_the_floor(other):
++    # The documented limit (spec §4.1). A proposal with such text is rejected as a whole.
++    command = f"bash -c 'sudo -S $x'; {other}"
++    typed, proposal = classify(command), classify(command, "proposal")
++    assert (typed.cls, typed.rejected) == ("destructive", False)
++    assert proposal.rejected
++    for result in (typed, proposal):
++        assert OPAQUE in result.reasons and STDIN not in result.reasons
++
++
++@both_origins
++@pytest.mark.parametrize(
++    "text",
++    [
++        "sudo -S true",  # no expansion: not a reviewed form
++        "$x -S",
++        "su$x -S",
++        "sudo $x -S",  # a hole before the option
++        "sudo -S$x",  # the option is not completed
++        'sudo -S "$@"',
++        "sudo -S ${x[@]}",
++        "sudo -S ${x:-y}",
++        "sudo -S $(id)",
++        "sudo -S y$x",
++        "sudo -S $x $y",
++        "sudo -S $x (",
++        "sudo -S ( $x",
++        "sudo -S \\  $x",  # the walk hides the argument " "
++        "A=1 sudo -S $x",
++        ">/dev/null sudo -S $x",
++        "sudo -S <f $x",
++        ": ; sudo -S $x",
++        "sudo -S $x ;",
++        "sudo -S $x &",
++        "true | sudo -S $x",
++        "! sudo -S $x",
++        "( sudo -S $x )",
++        "true # sudo -S $x",
++        "sudo -- -S $x",
++        "sudo rm -- -f $x",
++        "sudo -u root -- -S $x",
++        "systemd-run --description -- -- -S $x",  # the first `--` is a value
++        "sudo unknown -u -- -S $x",  # no row says what its `--` is
++        "xargs sudo -- -S $x",
++        "xargs -I% sudo -- -S $x",
++        "xargs -I% sudo rm -- -f $x",
++        "xargs -I-S sudo -- -S $x",  # xargs replaces `-S`, not the `--`
++        "xargs -I -S -- sudo -- -S $x",
++        "find . -exec sudo -- -S {} $x",
++        "sudo bash -- -x $x",
++        "env -C sudo -i -- -x $x",  # `sudo` is a value here, and `-i` belongs to env
++        "bash -c sudo $x",
++        "sh -c sudo $x",
++        "python3 -c sudo $x",
++        "su $x",
++        "env bash -c sudo $x",
++        "unknown bash -c sudo $x",
++        "env -S sudo true $x",  # a split string is code the gate does not read here
++        'env -S "bash -c" sudo $x',
++        "enable -f sudo $x",
++    ],
++)
++def test_other_literal_text_stays_opaque(origin, text):
++    assert verdict(f"bash -c '{text}'", origin) == FLOOR
++
++
++@both_origins
++@pytest.mark.parametrize(
++    ("text", "reason", "rejected"),
++    [
++        ("find . -exec sudo -S chown {} $x", STDIN, {"typed", "proposal"}),
++        ("sudo -S mv {} $x", STDIN, {"typed", "proposal"}),
++        ("sudo chown {} $x", ELEVATES, {"proposal"}),
++        ("xargs -I{} sudo -S $x", STDIN, {"typed", "proposal"}),
++        ("xargs -I{} sudo rm -r {}/{a}.b $x", "recursive removal", {"proposal"}),
++        ("sudo -S mv {a}{{b}} $x", STDIN, {"typed", "proposal"}),
++    ],
++)
++def test_braces_bash_does_not_expand(origin, text, reason, rejected):
++    direct = classify(text, origin)
++    result = classify(f"bash -c '{text}'", origin)
++    assert (result.cls, result.rejected) == ("privileged", origin in rejected)
++    assert (direct.cls, direct.rejected) == (result.cls, result.rejected)
++    assert reason in direct.reasons
++    assert set(result.reasons) == {NA, OPAQUE, *direct.reasons}
++
++
++@both_origins
++@pytest.mark.parametrize(
++    "text",
++    [
++        "sudo -S mv {a,b} $x",
++        "sudo -S mv {1..3} $x",
++        "sudo -S mv {}{a,b} $x",
++        "sudo {-S,a} $x",
++        "xargs -I{a,b} sudo -S $x",
++        # A `,` or `..` that bash would not expand is not looked at more closely.
++        "sudo -S mv {}a,b $x",
++        # The command word must be literal.
++        "{} $x",
++        "x{} sudo -S $x",
++        "sudo -S mv {}* $x",
++    ],
++)
++def test_other_braces_keep_the_floor(origin, text):
++    assert verdict(f"bash -c '{text}'", origin) == FLOOR
++
++
++def test_accepted_braces_are_one_argument_in_real_bash(tmp_path):
++    pieces, words = random.Random(301), []
++    parts = ["{", "}", "{}", "{", "}", "a", ",", "..", "1", "3", "-I", '"b"', '","', "\\,"]
++    for _ in range(400):
++        word = "".join(pieces.choices(parts, k=pieces.randint(2, 6)))
++        if STDIN in classify(f"bash -c 'sudo -S mv {word} $x'").reasons:
++            words.append(word)
++    assert sum("{" in word or "}" in word for word in words) > 50
++    calls = bash_calls([f"mv {word}" for word in words], "mv", tmp_path)
++    for word, found in zip(words, calls):
++        assert found == [[word.replace('"', "").replace("\\,", ",")]], word
++
++
++@both_origins
++def test_braces_and_the_marker(origin):
++    for text in ("xargs -I{} sudo -S -- -x $x", "sudo -S mv {} -- -f $x"):
++        result = classify(f"bash -c '{text}'", origin)
++        assert (result.cls, result.rejected, result.reasons[-1]) == ("privileged", True, STDIN)
++    for text in ("sudo mv {} -- -f $x", "sudo {} -- -S $x"):
++        assert verdict(f"bash -c '{text}'", origin) == FLOOR
++
++
++@both_origins
++@pytest.mark.parametrize(
++    ("text", "reason"),
++    [
++        ("sudo -S -- -x $x", STDIN),
++        ("sudo -S /usr/bin/rm -- -f $x", STDIN),
++        ("sudo -S -- rm -- -f $x", STDIN),
++        ("nice sudo -S -- -x $x", STDIN),
++        ("sudo -i -- -S $x", SHELL),
++    ],
++)
++def test_option_before_the_marker_keeps_its_effect(origin, text, reason):
++    rejected = reason == STDIN or origin == "proposal"
++    direct = classify(text, origin)
++    assert (direct.cls, direct.rejected) == ("privileged", rejected)
++    assert reason in direct.reasons
++    # Only that option counts, not the elevation or anything after the marker.
++    assert verdict(f"bash -c '{text}'", origin) == ("privileged", rejected, (NA, OPAQUE, reason))
++
++
++@both_origins
++@pytest.mark.parametrize(
++    ("text", "reason"),
++    [
++        ("systemd-run --description -- -S $x", SHELL),
++        ("sudo systemd-run --description -- -S $x", SHELL),
++        # These rows leave `-u` open before a word that starts with `-`.
++        ("sudo -u -- -S $x", "indeterminate elevation option"),
++        ("sudoedit -u -- -S $x", "indeterminate elevation option"),
++        ("doas -u -- -s $x", "indeterminate elevation option"),
++        ("sudo find . -name -- -delete $x", "destructive find action"),
++        ("sudo find . -fprintf f -- -delete $x", "destructive find action"),
++        ("pppd active-filter -- -x $x", ELEVATES),
++    ],
++)
++def test_a_dash_value_is_not_the_marker(origin, text, reason):
++    direct = classify(text, origin)
++    result = classify(f"bash -c '{text}'", origin)
++    assert (result.cls, result.rejected) == ("privileged", direct.rejected)
++    assert reason in direct.reasons
++    assert set(result.reasons) == {NA, OPAQUE, *direct.reasons}
++
++
++@both_origins
++@pytest.mark.parametrize(
++    "option", ["-I-", "-I -", "-I --", "-I-- --", "-i-", "--replace=-", "-I- -n1"]
++)
++@pytest.mark.parametrize(
++    "text",
++    [
++        "xargs {} sudo -u -- -S $x",
++        "xargs {} sudo -- -S $x",
++        "xargs {} sudo -S -- -x $x",
++        "nice xargs {} sudo -- -S $x",
++        "xargs -I% xargs {} sudo -- -S $x",
++        "xargs {} xargs -I% sudo -- -S $x",
++    ],
++)
++def test_a_dash_that_xargs_replaces_is_not_the_marker(origin, option, text):
++    text = text.format(option)
++    direct = classify(text, origin)
++    result = classify(f"bash -c '{text}'", origin)
++    assert (direct.cls, direct.rejected) == (result.cls, result.rejected) == ("privileged", True)
++    assert "indeterminate elevation option" in direct.reasons
++    assert set(result.reasons) == {NA, OPAQUE, *direct.reasons}
++
++
++@both_origins
++def test_a_marker_after_a_dash_value(origin):
++    assert verdict("bash -c 'systemd-run --description -- -S -- -x $x'", origin) == (
++        "privileged",
++        origin == "proposal",
++        (NA, OPAQUE, SHELL),
++    )
++    # A command that takes code: its words add nothing, but `sudo` before it does.
++    assert ELEVATES in classify("bash -c 'sudo python3 -W -- -c $x'", origin).reasons
++
++
++@both_origins
++def test_an_empty_replacement_string_replaces_nothing(origin):
++    assert verdict("bash -c \"xargs -I '' sudo -- -S \\$x\"", origin) == FLOOR
++
++
++@both_origins
++def test_other_facts_before_the_marker(origin):
++    assert verdict("bash -c 'rm -r -- -f $x'", origin) == (
++        "destructive",
++        False,
++        (NA, OPAQUE, "recursive removal"),
++    )
++    assert verdict("bash -c 'env SUDO_PROMPT=y true -- -x $x'", origin) == (
++        "destructive",
++        True,
++        (NA, OPAQUE, "assignment to SUDO_PROMPT is rejected"),
++    )
++
++
++@both_origins
++def test_split_string_exception_is_an_under_raise(origin):
++    # The direct command is `privileged`; its text form keeps the floor (spec §4.1).
++    direct = classify("env -S sudo true $x", origin)
++    assert (direct.cls, direct.rejected) == ("privileged", origin == "proposal")
++    assert verdict("bash -c 'nice env -S sudo true $x'", origin) == FLOOR
++
++
++@both_origins
++@pytest.mark.parametrize("builtin", ["export", "declare -x"])
++def test_declaration_operand_exception_is_an_under_raise(origin, builtin):
++    # The direct command is rejected; its text form keeps the floor (spec §4.1).
++    direct = classify(f"{builtin} SUDO_PROMPT=a $x", origin)
++    assert direct.rejected
++    assert "assignment to SUDO_PROMPT is rejected" in direct.reasons
++    assert verdict(f"bash -c '{builtin} SUDO_PROMPT=a $x'", origin) == FLOOR
++
++
++@both_origins
++def test_elevation_before_nested_code_still_counts(origin):
++    result = classify("bash -c 'sudo bash $x'", origin)
++    assert (result.cls, result.rejected) == ("privileged", origin == "proposal")
++    assert {ELEVATES, OPAQUE} <= set(result.reasons)
++
++
++@both_origins
++@pytest.mark.parametrize("inner", ["bash", "sh", "rbash"])
++def test_nested_bash_stays_opaque(origin, inner):
++    assert verdict(f"bash -c \"{inner} -c 'sudo -S \\$x'\"", origin) == FLOOR
++    assert verdict(f"{LAUNCHER} \"{inner} -c 'sudo -S \\$x'\"", origin)[:2] == FLOOR[:2]
++
++
++@both_origins
++@pytest.mark.parametrize("shell", ["sh", "dash", "zsh"])
++def test_other_rows_stay_opaque(origin, shell):
++    for operand in ("'sudo -S $x'", '"sudo -i $x"'):
++        assert verdict(f"{shell} -c {operand}", origin) == FLOOR
++
++
++# --- Rule 2: expanding operand -------------------------------------------------------
++
++
++@both_origins
++@pytest.mark.parametrize("shell", ["bash", "rbash"])
++@pytest.mark.parametrize(
++    "text",
++    [
++        "sudo -i $x",
++        "sudo  --login ${x}",
++        " sudo -u root -i $1",
++        "sudo --preserve-env=A -i $x",
++        "sudo -h true -i $x",
++        "systemd-run --description -- -S $x",
++    ],
++)
++def test_completed_option_adds_its_effect(origin, shell, text):
++    control = classify("sudo -i", origin)
++    result = classify(f'{shell} -c "{text}"', origin)
++    assert (result.cls, result.rejected) == ("privileged", origin == "proposal")
++    assert (control.cls, control.rejected) == (result.cls, result.rejected)
++    assert SHELL in control.reasons
++    # The option's effect alone: nothing claims to know the argv.
++    assert result.reasons == (NA, OPAQUE, SHELL)
++
++
++@both_origins
++@pytest.mark.parametrize(
++    "text",
++    [
++        "sudo -S $x",
++        "sudo -n -S $x",
++        "sudo -h -S $x",
++        # sudo.ws and sudo-rs both take the word after `-h` as its value, so it is not the
++        # command. sudo-rs then refuses the option.
++        "sudo.ws -l -h localhost -S $x",
++        "sudo -l -h localhost -S $x",
++        "sudo -h true -S $x",
++        "sudo -nh true -S $x",
++        "sudoedit -h f -S $x",
++    ],
++)
++def test_completed_forbidden_option_rejects(origin, text):
++    for control in (text, f"bash -c '{text}'"):
++        assert classify(control, origin).rejected
++        assert STDIN in classify(control, origin).reasons
++    assert verdict(f'bash -c "{text}"', origin) == ("privileged", True, (NA, OPAQUE, STDIN))
++
++
++@both_origins
++@pytest.mark.parametrize(
++    ("text", "reason"),
++    [
++        ("sudo -S -u $x", STDIN),
++        ("sudo -S -p $x", STDIN),
++        ("sudo -S --user $x", STDIN),
++        ("sudo -S -u -i $x", STDIN),
++        ("sudo -S -z $x", STDIN),
++        ("sudo -S --login=y $x", STDIN),
++        # The row leaves open whether `true` is the value or the command.
++        ("sudo -S --preserve-env true -i $x", STDIN),
++        ("sudo -i -u $x", SHELL),
++        ("sudo -iu $x", SHELL),
++    ],
++)
++def test_open_option_keeps_the_completed_ones_before_it(origin, text, reason):
++    rejected = reason == STDIN or origin == "proposal"
++    # Only the completed option counts, not the open one or anything after it.
++    assert verdict(f'bash -c "{text}"', origin) == (
++        "privileged",
++        rejected,
++        (NA, OPAQUE, reason),
++    )
++
++
++@both_origins
++@pytest.mark.parametrize(
++    "operand",
++    [
++        '"sud${x}o -i"',
++        '"sudo -i $x ("',
++        '"sudo -S mv {} $x"',  # its words are plainer than those of complete text
++        "\"sudo '-i $x'\"",
++        '"sudo\\\\ -i $x"',
++        '"sudo -i$x"',
++        '"sudo -u -i $x"',
++        '"sudo -p $x"',
++        '"sudo --login=y $x"',
++        '"env -S sudo -i $x"',
++        '"sudo $x"',
++        '"sudo $x -i"',
++        '"sudo -i $x "',
++        '"sudo -i $x$y"',
++        '"sudo -i $(id)"',
++        '"sudo -i ${x:-y}"',
++        '"sudo -i $@"',
++        '"sudo -- -i $x"',
++        '"sudo true -i $x"',
++        '"sudo --preserve-env true -i $x"',
++        '"sudo -h true true -S $x"',
++        '"sudo -hS $x"',
++        '"A=1 sudo -i $x"',
++        '">f sudo -i $x"',
++        '": ; sudo -i $x"',
++        '"true | sudo -i $x"',
++        '"# sudo -i $x"',
++        '"bash -i $x"',
++        '"bash -c sudo -i $x"',
++        '"unknown sudo -i $x"',
++        "\"sudo -i \"$x",
++        "'sudo -i '\"$x\"",
++        "$'sudo -i '$x",
++    ],
++)
++def test_other_expanding_text_stays_opaque(origin, operand):
++    assert verdict(f"bash -c {operand}", origin) == FLOOR
++
++
++# --- Both rules ----------------------------------------------------------------------
++
++
++@both_origins
++@pytest.mark.parametrize(
++    "command",
++    [
++        "bash -x -c 'sudo -S $x'",
++        "bash -xc 'sudo -S $x'",
++        "bash -c 'sudo -S $x' name",
++        "bash -c \\  'sudo -S $x'",  # bash runs " "; the walk hides that argument
++        "x=1; bash -c \\  'sudo -S $x'",
++        "nice bash -c 'sudo -S $x'",
++        "bash -c 'sudo /usr/bin/true \"$x\"' <<< y",
++        "echo y | bash -c 'sudo /usr/bin/true \"$x\"'",
++    ],
++)
++def test_unpinned_forms_keep_the_floor(origin, command):
++    result = classify(command, origin)
++    assert result.cls in {"destructive", "privileged"}
++    assert OPAQUE in result.reasons
++    assert "could not class" not in result.reasons
++
++
++@both_origins
++@pytest.mark.parametrize(
++    "command",
++    [
++        "bash -c \\  'sudo -S $x'",
++        "x=1; bash -c \\  'sudo -S $x'",
++        "x=1; bash \\  -c 'sudo -S $x'",
++        "x=1; bash -c \\\t 'sudo -S $x'",
++        "x=1; \\  bash -c 'sudo -S $x'",
++        "x=1; \\  ! bash -c 'sudo -S $x'",
++        "if true; then \\  bash -c 'sudo -S $x'; fi",
++        "x=1; bash -c 'sudo -S $x' \\ ;",
++        # The same text elsewhere does not vouch for the command.
++        "x=1; bash -c \\  'sudo -S $x'; echo \"bash -c 'sudo -S $x'\"",
++        "x=1; bash -c \\  'sudo -S $x' # bash -c 'sudo -S $x'",
++        # Here `bash -c` is one word, the name of another program.
++        "x=1; bash -c true; bash\\ -c 'sudo -S $x'",
++        # The published redirect holds the argument `_`, which is the text.
++        "x=1; bash -c <<<$ _ 'sudo -S $x'",
++        # The walk drops a word after a close.
++        "x=1; bash -c 'sudo -S $x' <&- \\ ;",
++        "x=1; bash -c 'sudo -S $x' <&-\\ ;",
++        # It drops a lone `-` before a numbered redirect.
++        "bash -c - 2>/dev/null 'sudo -S $x'",
++        "x=1; bash -c - 2>/dev/null 'sudo -S $x'",
++        "bash -c - 2>&1 'sudo -S $x'",
++        "x=1; bash -c - 1>/dev/null 'sudo -S $x'",
++        "bash -c 'sudo -S $x' - 2>&1",
++        "x=1; bash -c 'sudo -S $x' - 2>&1",
++        "bash - 2>&1 -c 'sudo -S $x'",
++        "x=1; - 2>&1 bash -c 'sudo -S $x'",
++        "bash -c - 2>/dev/null \"sudo -S $x\"",
++        # The same text as data, or in a here-doc's end, does not vouch for it either.
++        "x=1; bash -c - 2>&1 'sudo -S $x' # ; bash -c 'sudo -S $x'",
++        "x=1; bash -c - 2>&1 'sudo -S $x'; echo \"; bash -c 'sudo -S $x'\"",
++        "x=1; bash -c - 2>&1 'sudo -S $x'\n: <<'E'\nbash -c 'sudo -S $x'\nE",
++        "x=1; bash -c - 2>&1 \"sudo -S $x\"\n: <<'bash -c \"sudo -S $x\"'\nbash -c \"sudo -S $x\"",
++        # Bash runs " y=2", which is no assignment, and passes it the words after it.
++        "x=1; \\ y=2 bash -c 'sudo -S $x'; bash -c \\  'sudo -S $x'",
++        "x=1; \\ y+=2 bash -c 'sudo -S $x'; bash -c \\  'sudo -S $x'",
++    ],
++)
++def test_hidden_argument_adds_nothing(origin, command):
++    assert verdict(command, origin) == FLOOR
++
++
++def test_accepted_text_is_what_real_bash_runs(tmp_path):
++    # What may stand before, in and after the command: redirects, assignments, separators,
++    # reserved words and text that the walk skips or misreads.
++    parts = [
++        " ", "\t", "\\ ", "\\\t", "-", " - ", "2>&1", ">f", " 2>f ", "0<f", ">\u00e9",
++        ">'\u00e9 b' ", "{a}>f", "<<<$ ", "<<<y ", "0<<<y ", "<& -x ", " >&-", " >& - ", ">a\\ b", "&>f ",
++        "$", "$y ", "{}", "\u00e9 ", "y=2 ", "y=a\\ b ", ";", "x=1; ", "\n", "&& ", "| ", "! ",
++        "{ ", "( ", "true ", ": >'\u00e9'; ", ": <<'\u00e9'\ny\n\u00e9\n", "# ", "\v", "=",
++    ]  # fmt: skip
++    pieces, accepted = random.Random(301), []
++    for _ in range(1500):
++        a, b, c, d, e = (pieces.choice(parts) if pieces.random() < 0.4 else "" for _ in "abcde")
++        command = f"x=1; {a}{b}bash{c or ' '}-c{d or ' '}'sudo -S $x'{e}"
++        if STDIN in classify(command).reasons:
++            accepted.append(command)
++    assert len(accepted) > 200
++    calls = bash_calls(accepted, "bash", tmp_path)
++    # No call when bash skips the command (`true || `) or fails at a redirect.
++    assert sum(map(bool, calls)) > 150
++    for command, found in zip(accepted, calls):
++        for option, *text in found:
++            assert option == "-c" and len(text) == 1, command
++            assert text[0].startswith("sudo -S $x"), command
++
++
++@both_origins
++@pytest.mark.parametrize("gap", ["\v", "\f", "\r", ">f \\ ", "\\  \\ ", "<& -x", ">& -$y"])
++def test_other_hidden_arguments_add_nothing(origin, gap):
++    for command in (f"x=1; bash -c {gap} 'sudo -S $x'", f"x=1; y=2 {gap} bash -c 'sudo -S $x'"):
++        result = classify(command, origin)
++        assert result.cls == "destructive"
++        assert OPAQUE in result.reasons and STDIN not in result.reasons
++
++
++@both_origins
++@pytest.mark.parametrize("operator", [">", "&>", "2>", "<", "<<<"])
++def test_a_redirect_that_holds_an_argument_adds_nothing(origin, operator):
++    # The walk shows `>$ y` as one redirect. Bash writes to `$` and passes `y`.
++    for command in (f"bash -c 'sudo -S $x' {operator}$ y", f"bash -c {operator}$ y 'sudo -S $x'"):
++        for before in ("", "x=1; "):
++            result = classify(before + command, origin)
++            assert OPAQUE in result.reasons and STDIN not in result.reasons
++
++
++@both_origins
++@pytest.mark.parametrize("word", ["{a\\ }", "{a\v}", "{\\ a}"])
++def test_a_brace_word_before_a_redirect_is_an_argument(origin, word):
++    # `{a}>f` names a descriptor. Bash passes these words on.
++    assert STDIN in classify("x=1; echo \\ ; bash -c 'sudo -S $x' {a}>f", origin).reasons
++    for command in (f"bash -c 'sudo -S $x' {word}>f", f"bash -c {word}>f 'sudo -S $x'"):
++        result = classify(f"x=1; {command}; bash -c \\  'sudo -S $x'", origin)
++        assert result.cls == "destructive"
++        assert OPAQUE in result.reasons and STDIN not in result.reasons
++
++
++@pytest.mark.parametrize("space", ["\u1680", "\u2003", "\u2028", "\u3000", "\u00a0", "\u202f"])
++@pytest.mark.parametrize(
++    "command",
++    [
++        "bash {} -c 'sudo -S $x'",
++        "bash {}-c 'sudo -S $x'",
++        "bash -c {} 'sudo -S $x'",
++        "bash -c {}'sudo -S $x'",
++        'bash {} -c "sudo -S $x"',
++        "x=1; bash {} -c 'sudo -S $x'; echo \"bash -c 'sudo -S $x'\"",
++    ],
++)
++def test_unicode_space_is_an_argument(command, space):
++    # Bash passes it on. The walk drops some of them, which ones depends on the locale.
++    assert verdict(command.format(space), "typed") == (
++        "destructive",
++        False,
++        ("hidden character (shown escaped)", NA, OPAQUE),
++    )
++    proposal = classify(command.format(space), "proposal")
++    assert (proposal.cls, proposal.rejected) == ("destructive", True)
++    assert {"proposal holds a hidden character", OPAQUE} <= set(proposal.reasons)
++    assert STDIN not in proposal.reasons
++
++
++@both_origins
++def test_existing_rejections_survive(origin):
++    result = classify("export SUDO_PROMPT=x; bash -c 'sudo -S $x'", origin)
++    assert (result.cls, result.rejected) == ("privileged", True)
++    assert {"assignment to SUDO_PROMPT is rejected", OPAQUE, STDIN} <= set(result.reasons)
++
++    result = classify("sudo bash -c 'true $x'", origin)
++    assert (result.cls, result.rejected) == ("privileged", origin == "proposal")
++    assert {ELEVATES, OPAQUE} <= set(result.reasons)
++
++
++@pytest.fixture
++def walks(monkeypatch):
++    """What each walk reads, and the allowance it starts with."""
++    walk, seen = parse.walk, []
++
++    def observe(source, *args, **kwargs):
++        seen.append((source, kwargs["limits"].max_work))
++        return walk(source, *args, **kwargs)
++
++    monkeypatch.setattr(parse, "walk", observe)
++    return seen
++
++
++@both_origins
++def test_partial_text_spends_the_shared_walker_allowance(monkeypatch, walks, origin):
++    text = "sudo -S $x"
++    single = f"bash -c '{text}'"
++    pair = f"{single}; {single}"
++    pair_work, text_work = bashwalker.walk(pair).work, bashwalker.walk(text).work
++    expected = verdict(single, origin)
++    assert expected[:2] == ("privileged", True) and STDIN in expected[2]
++    limit = pair_work + text_work
++    monkeypatch.setattr(parse.WalkBudget.__init__, "__defaults__", (limit,))
++    assert verdict(single, origin) == expected
++    walks.clear()
++    assert verdict(pair, origin) == (
++        "privileged",
++        True,
++        ("could not class", "work budget exceeded"),
++    )
++    # The pair and one text use the whole allowance; the second text has none left.
++    assert walks == [(pair, limit), (text, text_work), (text, 0)]
++
++
++@pytest.mark.parametrize("before", ["", "x=1; cp a\\ b c; "])
++def test_text_that_cannot_match_is_not_walked(walks, before):
++    command = f"{before}bash -c 'echo $x; true'"
++    assert verdict(command, "typed") == FLOOR
++    assert [source for source, _ in walks] == [command]
++
++
++@pytest.mark.parametrize(
++    "other",
++    [
++        "",
++        # No command starts, or ends, where this text is.
++        "; echo \\; bash -c 'sudo -S $x'",
++        "; bash-c 'sudo -S $x'",
++        "; !bash -c 'sudo -S $x'",
++        "; bash -c 'sudo -S $x' true",
++    ],
++)
++def test_a_command_with_a_hidden_argument_is_not_walked_again(walks, other):
++    command = f"x=1; bash -c - 2>&1 'sudo -S $x'{other}"
++    assert verdict(command, "typed") == FLOOR
++    assert [source for source, _ in walks] == [command]
++
++
++def test_commands_outside_a_plain_list_take_one_more_walk(walks):
++    command = "x=1; bash -c 'sudo -S M0_a\\ b $x'; bash -c 'sudo -S $y'"
++    result = classify(command)
++    assert (result.cls, result.rejected) == ("privileged", True)
++    assert STDIN in result.reasons
++    sources, allowances = zip(*walks)
++    # Each text is read as the input spells it.
++    assert (sources[0], *sources[2:]) == (command, "sudo -S M0_a\\ b $x", "sudo -S $y")
++    assert len(sources) == 4
++    # Every walk spends the one allowance.
++    assert sorted(allowances, reverse=True) == list(allowances)
++    assert len(set(allowances)) == 4
++
++
++@both_origins
++@pytest.mark.parametrize(
++    "command",
++    [
++        # Bash passes " " or `-` as the text of one command. Only the other runs `text`.
++        "x=1; bash -c \\  '{0}'; bash -c '{0}'",
++        "x=1; bash -c - 2>&1 '{0}'; bash -c '{0}' 2>&1",
++        "bash -c '{0}'; bash -c \\  '{0}'",
++        # `&` starts a redirect here. It does not end the first command.
++        "bash -c '{0}' &>/dev/nul\\l; bash -c \\  '{0}'",
++    ],
++)
++def test_a_neighbour_does_not_vouch_for_a_command(monkeypatch, walks, origin, command):
++    text = "printf %s $x"
++    command = command.format(text)
++    assert verdict(command, origin) == FLOOR
++    assert [source for source, _ in walks if source == text] == [text]
++    # So an allowance for the input, its second walk and that one text is enough.
++    work = [bashwalker.walk(source).work for source, _ in walks]
++    assert len(work) == 3
++    monkeypatch.setattr(parse.WalkBudget.__init__, "__defaults__", (sum(work),))
++    walks.clear()
++    assert verdict(command, origin) == FLOOR
++    assert [allowance for _, allowance in walks] == [sum(work), sum(work[1:]), work[2]]
++
++
++@both_origins
++def test_second_walk_can_exhaust_the_allowance(monkeypatch, walks, origin):
++    command = "x=1; bash -c 'sudo -S $x'"
++    limit = bashwalker.walk(command).work
++    monkeypatch.setattr(parse.WalkBudget.__init__, "__defaults__", (limit,))
++    assert verdict(command, origin) == (
++        "privileged",
++        True,
++        ("could not class", "work budget exceeded"),
++    )
++    assert [allowance for _, allowance in walks] == [limit, 0]
++
++
++@pytest.mark.parametrize("filler", ["a", ";"])
++def test_a_full_size_input_keeps_its_evidence(filler):
++    # The input just meets the size cap. What the second walk reads is longer, and with `;` the
++    # search for the command starts at every character of the string.
++    command = "x=1; : '{}' >f; bash -c 'sudo -S $x'"
++    command = command.format(filler * (parse.MAX_INPUT_BYTES + 2 - len(command)))
++    assert len(command) == parse.MAX_INPUT_BYTES
++    result = classify(command)
++    assert (result.cls, result.rejected) == ("privileged", True)
++    assert STDIN in result.reasons
++
++
++def parser_lines(command):
++    """How many lines of the gate's parser module run to class ``command``."""
++    lines, outer = 0, sys.gettrace()
++
++    def trace(frame, event, _):
++        nonlocal lines
++        lines += event == "line"
++        return trace if frame.f_code.co_filename == parse.__file__ else None
++
++    sys.settrace(trace)
++    try:
++        result = classify(command)
++    finally:
++        sys.settrace(outer)
++    assert OPAQUE in result.reasons  # not decision C, which would cut the work short
++    return lines
++
++
++@pytest.mark.parametrize(
++    "unit",
++    [
++        "bash -c 'printf %s {} $x'; ",
++        "bash -c 'a $x' >f{}; ",
++        "/{}/bash -c 'a $x'; ",
++        "y={} bash -c 'a $x'; ",
++        "bash -c \"sudo -n $x\"; : {}; ",
++    ],
++)
++def test_the_search_for_commands_is_linear(monkeypatch, unit):
++    # Each command is searched for among all the others. Four times as many, four times the work.
++    with monkeypatch.context() as patched:
++        patched.setattr(re, "compile", None)  # a pattern built from the input would hide work
++        few, many = (
++            parser_lines("x=1; " + "".join(unit.format(n) for n in range(100, 100 + count)))
++            for count in (25, 100)
++        )
++    assert many < 4.2 * few
++
++
++@both_origins
++def test_the_search_spends_the_command_allowance(origin):
++    # The search starts at each `&` too, and reads the rest of these redirects each time.
++    command = "x=1; bash {} >f -c 'sudo -S $x'"
++    assert STDIN in classify(command.format("&>f" * 20), origin).reasons
++    assert verdict(command.format("&>f" * 200), origin) == (
++        "privileged",
++        True,
++        ("could not class", "command work budget exhausted"),
++    )
++
++
++def edited_policy(monkeypatch, tmp_path, edit):
++    shutil.copytree(targets.TARGETS_ROOT / "ubuntu-26.04", tmp_path / "ubuntu-26.04")
++    path = tmp_path / "ubuntu-26.04" / "commands.toml"
++    path.write_text(edit(path.read_text(encoding="utf-8")), encoding="utf-8")
++    monkeypatch.setattr(targets, "TARGETS_ROOT", tmp_path)
++
++
++@both_origins
++def test_a_dash_as_second_value_is_not_the_marker(monkeypatch, tmp_path, origin):
++    # No shipped row outside `find` has an option that takes two values.
++    row = """
++[[command]]
++names = ["fixture"]
++mode = "operands"
++flags = ["-x"]
++two = ["--pair"]
++effects = { "-x" = "forbid-stdin" }
++"""
++    edited_policy(monkeypatch, tmp_path, lambda policy: policy + row)
++    for text, rejected in (("--pair a -- -x $x", True), ("--pair a b -- -x $x", False)):
++        assert classify(f"bash -c 'fixture {text}'", origin).rejected == rejected
++
++
++@pytest.mark.parametrize(
++    ("old", "new"),
++    [
++        ("partial_evidence = true", "partial_evidence = false"),
++        ('grammar = "shell"', 'grammar = "shell"\npartial_evidence = true'),
++    ],
++)
++def test_invalid_policy_is_refused(monkeypatch, tmp_path, old, new):
++    def edit(policy):
++        assert old in policy
++        return policy.replace(old, new, 1)
++
++    edited_policy(monkeypatch, tmp_path, edit)
++    assert verdict("true", "typed") == (
++        "privileged",
++        True,
++        ("could not class", "invalid or missing command policy"),
++    )

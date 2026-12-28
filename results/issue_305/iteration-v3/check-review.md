@@ -1,0 +1,28 @@
+Review issue #305, which extends the policy gate’s stdin-feed refusal to elevating commands that inherit a feed from nested shell text.
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | PASS | Both origins have testable rules for fd 0 inheritance, replacement, and preservation of existing reasons. The brief bounds the `-c` exception and identifies all three prerequisite probes (`brief.md:10`, `brief.md:32`, `brief.md:49`, `brief.md:63`). |
+| C2 Reproduction (red pre-fix) | PASS | With the same tests on the folded base, 86 of 317 failed, including the original nested feed in both origins (`tests/test_gate_bash_stdin.py:277`, `gate-logs/C4-verify.log:4662`). |
+| C3 Change | PASS | Both origins cover the required refusals and replacements, the bounded `-c` exception, and the forwarding, split-string, and partial-text integrations present on the folded base (`tests/test_gate_bash_stdin.py:238`, `tests/test_gate_bash_stdin.py:294`, `tests/test_gate_bash_stdin.py:337`, `tests/test_gate_bash_stdin.py:422`). |
+| C4 Verification (red→green) | PASS | The independent rerun went from 86 failures to 317 passes using the pinned parser and walker. The frozen gate also ran all 317 tests in each leg with zero setup or collection errors (`pyproject.toml:20`, `gate-logs/C4-verify.log:17`, `gate-logs/C4-verify.log:4663`). |
+| C5 Causal adequacy | PASS | Bash fd 0 probes confirmed inheritance through a here-feed and nested `-c`, and replacement by `/dev/null`. In 106 paired classifier verdicts the patch preserved all prior classes, rejections, and reasons. The change addresses the missing stdin context at the nested assessment boundary (`src/nl_shell/gate/__init__.py:199`, `src/nl_shell/gate/rules.py:475`, `src/nl_shell/gate/rules.py:867`). |
+| T1 Structure | PASS | Descriptor facts stay with the walker and recursive assessment shares the existing work allowances. The pinned walker reported seven work units and the gate debited seven (`src/nl_shell/gate/__init__.py:205`, `src/nl_shell/gate/parse.py:235`, `tests/test_gate_bash_stdin.py:202`). |
+| T2 Shape | NEEDS-HUMAN | Sign off on the threat model’s evidence boundary. Unproven stdin can leave elevation at confirmation, and a descriptor self-copy can cause a conservative refusal. The affected-path check confirmed the threat-model update alongside the spec and architecture edits (`.oss-scanner/threat_model.md:283`, `.oss-scanner/threat_model.md:293`, `docs/design/specs/policy-gate/v1.md:214`, `docs/design/architecture/08-crosscutting-concepts.md:70`, `gate-logs/T2-threat-model.log:10`). |
+| T3 Runtime | PASS | The frozen full suite passed 7,117 tests with two skips. The local gate tests passed 5,621 with one skip. The local full-suite run hit 52 socket permission failures, and all 52 repeated on the unpatched base (`gate-logs/T3-suite.log:120`, `tests/test_reader.py:291`, `tests/test_teacher_client.py:219`, `tests/test_teacher_endpoint.py:526`). |
+| T4 Contribution | N/A | The contribution audit runs at publish because the PR description is drafted after Check. The separately configured host documentation checks passed on rerun (`gate-logs/T4-contribution.log:10`, `gate-logs/host-docs.log:20`). |
+| T5 Judgment | NEEDS-HUMAN | Confirm the `systemd-run` stdin rules on the Ubuntu 26.04 reference host. The service-manager bus was unavailable in the review sandbox, so the wrapper verdicts rest on classifier tests without a live transient service (`targets/ubuntu-26.04/commands.toml:185`, `tests/test_gate_bash_stdin.py:267`, `tests/test_gate_bash_stdin.py:333`). |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Decide whether the added hard refusal is fit to ship with the documented proof limits. It closes the tested nested-feed path for both origins and still allows privileged confirmation where the gate cannot establish inheritance (`brief.md:26`, `.oss-scanner/threat_model.md:293`, `docs/design/specs/policy-gate/v1.md:548`). |
+
+## Review evidence
+
+- Prior art was checked by affected file path against `main` and the folded base, including both Bash gate test files. The relevant merged work includes the literal-stdin change and outer-cwd precedent. The three overlapping open PRs are the planned stack and their integration probes passed on the folded base. The sole closed-unmerged PR touched only the linked-issue workflow. [#294](https://github.com/getwyrd/nl-shell/pull/294), [outer-cwd precedent](https://github.com/getwyrd/nl-shell/commit/faf4a6d72), [#313](https://github.com/getwyrd/nl-shell/pull/313), [#314](https://github.com/getwyrd/nl-shell/pull/314), [#315](https://github.com/getwyrd/nl-shell/pull/315), [#227](https://github.com/getwyrd/nl-shell/pull/227).
+- Harmless Bash 5.3 probes observed the feed on fd 0 through a here-string, a quoted here-document, a descriptor self-copy, and a nested `-c`. An explicit `/dev/null` replacement reached the child. GNU `find -exec` and `xargs -a FILE` passed the descriptor through. `find -ok`, `find -okdir`, and `xargs -a -` gave the child `/dev/null`.
+- To verify the outstanding service-manager behavior, run the commands below from a logged-in user session on the Ubuntu 26.04 reference VM. The first should exit zero and the second should report that `grep` exited with status 1. Repeat the first with `--pty` and `--pty-late` in place of `--pipe`, and with `--scope` in place of `--wait --collect --pipe`. Check whether the marker reaches the child in each mode.
+
+  ```bash
+  timeout 10s systemd-run --user --wait --collect --pipe /usr/bin/grep -qx pdca <<< pdca
+  timeout 10s systemd-run --user --wait --collect /usr/bin/grep -qx pdca <<< pdca
+  ```
+
+<!-- pdca:leaf-complete -->

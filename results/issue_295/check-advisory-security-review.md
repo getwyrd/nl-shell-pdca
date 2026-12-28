@@ -1,0 +1,5 @@
+Attacker-reachable inputs touched — model-proposed Bash text and shell variables that affect expansion of its builtin operands.
+
+- NEEDS-HUMAN [impl] — **Medium** — `src/nl_shell/gate/parse.py:337` keeps only later literal operands when a `read` option value is dynamic. A model proposal can supply an unquoted value that splits into the option argument and a variable destination. The walker accepts the tree, and the gate omits the destructive floor when the destination is a loader variable, weakening the confirmation required by the verdict. The shipped CLI is assessment-only. In a harmless Bash test, `set -a; prompt='label REVIEW_RESULT'; read -p $prompt <<< value` exports `REVIEW_RESULT=value`. With `REVIEW_RESULT` in the fixture policy's loader set, adding either reviewed launcher form gives `session-altering`, unrejected and without the unreadable-code reason, for both origins. Spelling the prompt and destination as separate literals gives `destructive`. The test at `tests/test_gate_bash_command_string.py:184` covers an expansion that disappears. Add the split-into-multiple-words case alongside it.
+
+<!-- pdca:leaf-complete -->

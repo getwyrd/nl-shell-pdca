@@ -1,0 +1,21 @@
+Review issue #305, which makes the policy gate refuse an inherited stdin feed to an elevating or unreadable command in shell text the gate can inspect.
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | PASS | Both origins have falsifiable acceptance cases for required refusals and preserved verdicts. The latest carry-forward scopes the brace handling and preserves the documented work limits. `brief.md:11`, `brief.md:214`, `docs/design/specs/policy-gate/v1.md:629` |
+| C2 Reproduction (red pre-fix) | PASS | On the folded base, the public classifier’s refusal assertions failed for both origins with the acceptance tests present. This reproduced the missing inherited-feed refusal. `tests/test_gate_bash_stdin.py:288`, `tests/test_gate_bash_stdin.py:694`, `gate-logs/C4-verify.log:14636` |
+| C3 Change | NEEDS-HUMAN | Confirm prior-art clearance against merged and closed work. The brief records searches covering all nine affected paths, including the later brace work, and the supplied target contains a single synthetic base commit. `brief.md:24`, `brief.md:221`, `src/nl_shell/gate/braces.py:1` |
+| C4 Verification (red→green) | PASS | Independently reran 888 tests with the pinned parser and walker. The pre-fix run had 515 failures and all 888 passed after restoring the patch, matching the gate. `pyproject.toml:20`, `tests/test_gate_bash_stdin.py:734`, `gate-logs/C4-verify.log:14638` |
+| C5 Causal adequacy | PASS | The cause is the lost stdin fact at the nested assessment boundary. Carrying it through the known text restores the recipient-level decision and the tests check preservation of base reasons. `src/nl_shell/gate/__init__.py:207`, `src/nl_shell/gate/rules.py:983`, `tests/test_gate_bash_stdin.py:288` |
+| T1 Structure | PASS | The deterministic classifier owns the refusal and the shared work allowance covers nested reads and brace processing. The tests exercise the public classification entry point. `src/nl_shell/gate/__init__.py:263`, `src/nl_shell/gate/rules.py:609`, `tests/test_gate_bash_stdin.py:21` |
+| T2 Shape | PASS | The spec, architecture and threat model cover the new trust boundary and its residual exposures. The affected-path check confirmed that the policy and threat model changed together. `docs/design/architecture/08-crosscutting-concepts.md:74`, `.oss-scanner/threat_model.md:285`, `gate-logs/T2-threat-model.log:10` |
+| T3 Runtime | PASS | The frozen full-suite gate records 7,688 passed and two skipped. The local reruns account for the difference with cached UI dependencies and socket permission errors. `tests/test_reader.py:287`, `gate-logs/T3-suite.log:128` |
+| T4 Contribution | N/A | The contribution artifacts are drafted after Check and the substantive audit reruns at publish. The independent host docs run passed all six checker tests, immutability, link and ADR-index checks. `gate-logs/T4-contribution.log:10`, `gate-logs/host-docs.log:18` |
+| T5 Judgment | NEEDS-HUMAN [impl] | Correct and test explicit plus-sign padding so reconstructed argv matches Bash. The gate expands `{+01..+05}` to `001` through `005`, while Bash 5.3.9 yields `1` through `5`. The current Bash comparison omits this case. `src/nl_shell/gate/braces.py:161`, `tests/test_gate_bash_stdin.py:964` |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Decide whether the documented extra refusals and residual exposure from name resolution and unreadable text are acceptable for both typed and proposed commands. `docs/design/specs/policy-gate/v1.md:324`, `.oss-scanner/threat_model.md:309` |
+
+The independent red leg retained the tests and stashed the production changes. It exercised the pinned bashwalker 0.2.1, tree-sitter 0.27.0 and tree-sitter-bash 0.25.1. Of the 515 red failures, 13 were helper imports for the new brace module. The public classifier’s behavior tests independently went red.
+
+The first local full-suite run had 7,520 passes, 167 failures and three skips. With cached UI dependencies, reruns cleared 115 failures. The 52 remaining failure traces all show socket permission errors, and the local IPv6 case also skipped. The sandbox blocked the reader’s loopback socket and the approval request for rerunning it failed. The frozen gate is the runtime evidence for those cases.
+
+<!-- pdca:leaf-complete -->

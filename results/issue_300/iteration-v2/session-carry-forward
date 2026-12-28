@@ -1,0 +1,9 @@
+Security review at sign-off (manual; the codex leaf was stopped by the vendor's content filter) found a High regression. The rest of the approach held up: keep it.
+
+What is wrong: `sh -c '"$@"' \  sudo -S true` (backslash-space, then a second space) is `mutating` and not rejected for a proposal. On the base it is `privileged` and rejected. In bash `\ ` is a real one-space argument and becomes $0, so `sudo` runs. tree-sitter-bash drops a word made only of escaped blanks and bashwalker 0.2.1 does not mark the tree untrusted, so the gate takes `sudo` as the discarded slot and `true` as the command. The clean Bash launcher and `xargs` lose the class and the rejection the same way; `find -exec` loses the unreadable-code and removal reasons. An escaped tab does the same.
+
+What to change: do not treat forwarding as proven when the outer command's source text is not fully covered by its published words and plain blanks. Then keep the unreadable-code floor and every refusal that exists today. Do this in the gate; the walker pin stays at 0.2.1 (ADR-0029).
+
+Tests to add, in both origins: a word of only an escaped space, only an escaped tab, and two of them in a row, as the discarded slot before `sudo -S true` and `rm -r x`, through sh, dash, the clean launcher (`-c`), find (`;` and `+`) and xargs. Assert the floor and the unreadable-code reason, and for sudo also `privileged` and rejected. Keep a control that stays proven, such as `x\ ` or `''` as the discarded slot.
+
+Out of scope here (noted in SUMMARY section 10): the `compgen -W` policy row, and the same dropped word in direct commands such as `env -u \  sudo true`.

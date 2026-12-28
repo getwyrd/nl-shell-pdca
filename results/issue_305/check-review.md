@@ -1,0 +1,19 @@
+Review of issue #305, which makes the policy gate refuse inherited stdin feeds to elevating commands in nested shell text, including the final brace-range cases.
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | PASS | The brief defines which inputs must gain a hard refusal for both origins, which proofs can clear it, and how the final round bounds the brace-range check (`brief.md:11`, `brief.md:239`, `docs/design/specs/policy-gate/v1.md:216`). |
+| C2 Reproduction (red pre-fix) | PASS | With the production changes stashed, the typed nested elevation case stayed confirmable and the suite exposed the missing feed refusal (`tests/test_gate_bash_stdin.py:731`, `gate-logs/C4-verify.log:43`). |
+| C3 Change | PASS | The four long-range cases retain their folded-base reasons and add the refusal for both origins, and the spec records the limit on sampling long ranges (`tests/test_gate_bash_stdin.py:289`, `tests/test_gate_bash_stdin.py:522`, `docs/design/specs/policy-gate/v1.md:370`). |
+| C4 Verification (red→green) | PASS | Independently reproduced 578 failures with the production changes stashed and 989 passes after restoring them, using bashwalker 0.2.1, the pinned tree-sitter parser and Bash 5.3.9 for the range comparisons (`tests/test_gate_bash_stdin.py:1089`, `gate-logs/C4-verify.log:16465`). |
+| C5 Causal adequacy | PASS | Carrying the enclosing shell's feed to the invocation that receives it closes the missing-context defect at the §5 decision, with independent refusals preserved in the focused tests (`src/nl_shell/gate/__init__.py:207`, `src/nl_shell/gate/rules.py:1095`, `tests/test_gate_bash_stdin.py:289`). |
+| T1 Structure | PASS | Target-specific stdin proofs can be audited in the target policy, and the extra brace reads share the classification budget so the recursive analysis remains bounded (`targets/ubuntu-26.04/commands.toml:37`, `src/nl_shell/gate/rules.py:629`, `tests/test_gate_bash_stdin.py:1007`). |
+| T2 Shape | PASS | The spec, architecture and threat model describe the new refusal and its limits, and an independent path comparison matched all six security-relevant paths named by the touch check (`docs/design/specs/policy-gate/v1.md:216`, `docs/design/architecture/08-crosscutting-concepts.md:74`, `.oss-scanner/threat_model.md:283`, `gate-logs/T2-threat-model.log:10`). |
+| T3 Runtime | PASS | The frozen full suite reports 7,789 passed and 2 skipped. The local rerun had 7,736 passed and 3 skipped, with 52 failures caused by sandbox socket restrictions in reader and teacher tests (`gate-logs/T3-suite.log:130`, `review-suite.log:2373`, `tests/test_reader.py:291`). |
+| T4 Contribution | N/A | The contribution artifacts are drafted after Check and audited at publish. The separate host docs gate passed an independent rerun of checker tests, immutability, links and ADR indexing (`gate-logs/T4-contribution.log:10`, `gate-logs/host-docs.log:18`). |
+| T5 Judgment | NEEDS-HUMAN | Confirm that the dedicated security review covers this revision before sign-off — the brief requires it for the revised hard refusal, and the supplied T2 evidence establishes the threat-model update (`brief.md:243`, `gate-logs/T2-threat-model.log:10`). |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Decide whether the conservative refusals and documented residual feed paths are acceptable on Ubuntu 26.04 — they determine which legitimate inputs are refused and which remaining cases can still be confirmed (`docs/design/specs/policy-gate/v1.md:344`, `.oss-scanner/threat_model.md:310`). |
+
+The prior-art entries cover all nine affected paths across the original and carry-forward checks. They identify merged work and record the closed-unmerged search. The disposable target contains one folded commit, so the history evidence comes from those entries (`brief.md:24`, `brief.md:221`).
+
+<!-- pdca:leaf-complete -->

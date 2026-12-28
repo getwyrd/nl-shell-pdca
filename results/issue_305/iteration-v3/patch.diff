@@ -1,0 +1,691 @@
+diff --git a/.oss-scanner/threat_model.md b/.oss-scanner/threat_model.md
+index 64fcf59..4581e96 100644
+--- a/.oss-scanner/threat_model.md
++++ b/.oss-scanner/threat_model.md
+@@ -280,6 +280,33 @@ Trusted:
+   script matches the target's reviewed stream-preserving forms. External executables in
+   those forms require exact absolute paths at every step because a default PATH can
+   resolve a bare name outside the reviewed directories.
++  That feed is also the stdin of the statements in the script, so it would reach an elevating
++  command there without the refusal that a direct feed gets (ADR-0015). The gate rejects an
++  elevating command that is proven to inherit it, for either origin and at any nesting depth, also
++  through the launcher's `-c` operand, `env`, a followed forwarding script and a split string. It
++  does the same for a pipe, here-document or here-string to `bash -c TEXT` when decision B′ reads
++  the complete text. The proof rests on the walker: the command's stdin is the one its shell
++  started with, or its own redirects only copy descriptor 0 onto itself (`<&0`). It also rests on
++  the target's reviewed rows, which say when a wrapper gives its command `/dev/null` instead:
++  `xargs` unless it reads its items from a file, `find -ok` and `-okdir`, and `systemd-run` without
++  an option that connects stdin. The feed does not count for those commands.
++  Two conservative false positives: the walker reports `<&0` alike in a group or after an `exec`
++  that reads `/dev/null`, so those are rejected too. A command without a row counts as passing its
++  stdin on, also where the name is only data to it (`echo sudo`).
++  Residual gap: an elevating command that is not proven to inherit the feed gains no rejection,
++  although bash may give it the feed. Ordinary scripts do this, and a steered proposal can choose
++  it. The user then confirms a `privileged` command without the refusal. These are examples, not a
++  complete list:
++  - any statement after one that the walker cannot follow: `exec 2>/dev/null; sudo ls`, or one
++    after `eval`, `source`, `trap`, `alias` or a command word that is not literal;
++  - a pipeline in the background (`sudo ls | cat &`), a function body, and a group with its own
++    stdin redirect (`{ sudo ls; } <&0`);
++  - the feed taken by another form or name: `sudo ls 0<&0-`, `sudo ls </dev/stdin`;
++  - words beside code the gate does not read (`eval sudo ls`, `bash -c '"$@"' _ sudo ls`), because
++    that code can redirect what it runs.
++
++  Text that the gate does not read at all (`sh -c 'sudo ls'`) shows neither the elevation nor the
++  feed. It keeps the `destructive` floor.
+   For `sh`, `dash` and the clean launcher, a script that is only `"$@"`, or `$0` with literal
+   arguments, is classed by the argv it runs. The gate must first prove which argument is the
+   command. A discarded word that may be several arguments or none, a loader variable or a
+diff --git a/docs/design/architecture/08-crosscutting-concepts.md b/docs/design/architecture/08-crosscutting-concepts.md
+index 31f07a9..5101df7 100644
+--- a/docs/design/architecture/08-crosscutting-concepts.md
++++ b/docs/design/architecture/08-crosscutting-concepts.md
+@@ -67,9 +67,13 @@ Read-only is an **allowlist**: an unknown command, an unlisted option, a prefix
+ a redirection or a non-literal command word makes it at least mutating. Before anything
+ runs unconfirmed, every command word is resolved against the **live session snapshot**:
+ aliases are expanded, and a function, a non-system executable or changed session hooks
+-make it at least mutating. A few things are rejected outright (sudo `-S`/`-p`/`-A`, pipes
+-into sudo, redirections to fd 3). The model's label can raise a class, never lower it.
+-Unparseable means at least mutating.
++make it at least mutating. A few things are rejected outright (sudo `-S`/`-p`/`-A`, a
++pipe, here-document or here-string into sudo, redirections to fd 3). A script that a shell reads
++from a here-string or here-document is also the stdin of the commands in it, so where the gate
++reads such a script it also rejects a `sudo` that is proven to inherit that stdin. A `sudo` behind
++a wrapper that does not pass its stdin on, such as `xargs` or `find -ok`, is not. `commands.toml`
++says which wrappers those are. The model's label can raise a class, never lower it. Unparseable
++means at least mutating.
+ 
+ Code the gate cannot read makes a command at least destructive. The gate reads the script
+ given to a reviewed clean Bash launcher (`/usr/bin/env -i … /usr/bin/bash …`) instead, but
+diff --git a/docs/design/specs/policy-gate/v1.md b/docs/design/specs/policy-gate/v1.md
+index b2c6587..05baecd 100644
+--- a/docs/design/specs/policy-gate/v1.md
++++ b/docs/design/specs/policy-gate/v1.md
+@@ -157,7 +157,13 @@ confirmation. For this invocation bashwalker 0.2.0 reports stdin as `unknown`.
+ On Ubuntu 26.04, the reviewed `/usr/bin/env -i LC_MESSAGES=C /usr/bin/bash --noprofile
+ --norc -c` launcher establishes default noninteractive Bash with one literal command
+ string, no positional arguments and ordinary stdin. Both executable paths, the environment
+-prefix and the Bash options must match the reviewed argv. With that context established,
++prefix and the Bash options must match the reviewed argv. Ordinary stdin means that the walker
++reports `terminal` for the launcher and that the launcher has no redirect of its own. In the
++root input a feed to it therefore keeps the unreadable-code floor, and the operand of
++`… -c 'sudo ls' <<< x` is not read. Inside a nested script `terminal` is the stdin that the
++script's shell started with. A launcher there stays recognised when that stdin is an
++established feed, and the feed goes on to its operand (*Inherited feeds* below). With a
++redirect of its own it is not recognised there either. With that context established,
+ the gate applies the §1 stages to the operand using the same origin and target and
+ retains the highest class and every rejection. The model label applies to the combined
+ result. Syntax errors keep the ordinary typed or proposal parse handling. Other untrusted
+@@ -205,6 +211,51 @@ or here-documents with fully single- or double-quoted `<<` delimiters on fd 0. T
+ feed supplies the script. Other redirects, descriptor copies and uncertain feeds retain
+ the unreadable-code floor. An established feed to an elevating command still rejects.
+ 
++**Inherited feeds.** The feed that holds a script is also the stdin of the statements in it. In
++text that the gate reads, an established feed of the shell therefore counts as the stdin of
++every statement that is proven to inherit descriptor 0, through further `-c` strings and stdin
++scripts at any depth. §5 applies to that statement. The walk of the text must report one of two
++facts for it:
++
++1. Its stdin is `terminal`, which in nested text is the stdin the shell started with.
++2. Its stdin is `unknown`, and its own redirects on descriptor 0, at least one, are all literal
++   copies of descriptor 0 onto itself (`<&0`).
++
++A redirect or pipe of its own replaces the feed. Any other `unknown` is unproven and gains
++nothing, also where bash does pass the feed on. Examples are a function body, a group with its
++own stdin redirect, a background command or pipeline, `</dev/stdin`, and every statement after an
++`exec` with a redirect, an `eval`, a `source` or a command word that is not literal.
++
++The second fact has a limit. The walker publishes the same record for `sudo ls <&0`, for
++`{ sudo ls <&0; } </dev/null` and for `exec </dev/null; sudo ls <&0`. In the last two bash reads
++`/dev/null`, and the gate still rejects them. This false positive is conservative.
++
++Argv wrappers, forwarding scripts and split strings pass an inherited feed on to the command they
++start: in such a script `env sudo ls` is rejected. An unclassified command counts as passing it on,
++so `setsid sudo ls` is rejected too. The feed is not proven to reach a command, and adds nothing, in
++two cases:
++
++- The target's row says that the wrapper gives its command another stdin. On Ubuntu 26.04 that is
++  `/dev/null` for `find -ok` and `-okdir`, for `xargs` unless its last `-a` names a file other than
++  `-`, and for `systemd-run` without `--pipe`, `--pty`, `--pty-late` or `--scope`. With `-o`,
++  `xargs` gives its command the terminal. So `find . -exec sudo ls \;`, `xargs -a f sudo ls` and
++  `systemd-run --pipe sudo ls` are rejected, and `find . -ok sudo ls \;`, `xargs sudo ls` and
++  `systemd-run sudo ls` are not. A word of `find` that is not literal can add or end an action, so
++  beside one only the command of a literal `-exec` or `-execdir` counts. An `xargs` option that the
++  gate cannot read leaves its command unproven.
++- The gate does not read code that can redirect what it runs. This concerns the words beside that
++  code, as in `sh -c '$0 ls </dev/null' sudo`.
++
++Among the arguments of an unclassified command, both cases cover every word after the name of
++`find`, `xargs`, a shell or another program that runs code: `setsid xargs sudo ls` is not rejected. A
++literal `-exec` or `-execdir` still counts there.
++
++This applies to an inherited feed only. With a feed of their own, `find . -ok sudo ls \; <<< x` and
++`sh -c '$0 ls </dev/null' sudo <<< x` are rejected.
++
++An inherited feed only adds the §5 rejection. Every finding that the statement has without it
++stays, such as “opens a shell” for `sudo bash`.
++
+ Because Bash and the commands it starts share the script descriptor, §1 also assesses
+ whether the whole script preserves that input. Ubuntu's `literal_stdin` row lists the
+ no-argument builtins and literal export assignments that can appear in simple lists
+@@ -274,8 +325,9 @@ The two forms are:
+   not rejected, although `export SUDO_PROMPT=a $x` written directly is.
+   When a word starting with `-` directly follows a `--` that ends the options, the text adds less
+   than the direct command: only the effect of each option completed before that marker, and the
+-  refusal of an assignment made there. So `bash -c 'sudo -S -- -x $x'` is rejected for `-S`, while
+-  `bash -c 'sudo -- -S $x'` and `bash -c 'sudo rm -- -f $x'` keep only the floor. The target rows
++  refusal of an assignment made or a feed received there. So `bash -c 'sudo -S -- -x $x'` is
++  rejected for `-S`, while `bash -c 'sudo -- -S $x'` and `bash -c 'sudo rm -- -f $x'` keep only the
++  floor. With a feed to `bash`, the last two are rejected for the feed. The target rows
+   decide which `--` that is. A `--` that a row reads as an option's value is not the marker. Nor
+   is one after an option that the row leaves open, because it may be that option's value, or one
+   that contains the replacement string of `xargs`, because input may take its place. So
+@@ -299,10 +351,16 @@ The two forms are:
+   `-S` as an option, while sudo-rs takes it as the value and refuses. No sudo runs either word as
+   the command, so both are rejected for `-S`, like the direct commands.
+ 
+-A feed to `SHELL` is not carried into `TEXT`. Text inside other command text or behind a
+-wrapper is not read this way. Both forms, the search for the command and the second walk spend the
+-shared allowances below. The search spends one unit of command work for each piece of text that it
+-compares, however many commands and redirects it looks for.
++An established feed to `SHELL`, a pipe included, is also the stdin of the command in complete
++text when the walk of `TEXT` reports `terminal` for that command. It counts like the inherited
++feeds above. So `bash -c 'sudo /usr/bin/true "$x"' <<< y` is rejected (§5) for either origin and
++keeps the floor, while `bash -c 'xargs sudo true "$x"' <<< y` does not gain that rejection.
++In expanding text only the completed options count, so a feed adds nothing there.
++
++Text inside other command text or behind a wrapper is not read this way. Both forms, the search
++for the command and the second walk spend the shared allowances below. The search spends one unit
++of command work for each piece of text that it compares, however many commands and redirects it
++looks for.
+ 
+ **Forwarding scripts.** A reviewed shell whose whole script only runs its own arguments is
+ classed by the argv that then runs. The wrapper floors stay, every rejection stands, and an
+@@ -488,8 +546,9 @@ cwd remains a §4 requirement awaiting path-sensitive redirect assessment.
+ - a walker-established pipe, here-document or here-string feeding `sudo`, `su`, `pkexec`,
+   `doas`, their reviewed aliases, or a possibly elevating unreadable command. Apply this
+   at the invocation that receives the feed, including through an argv wrapper that passes
+-  stdin on. Ordinary file input is permitted. An elevated invocation with indeterminate
+-  §5 options is rejected for either origin;
++  stdin on. In nested text the gate reads, a statement that is proven to inherit the stdin of its
++  shell receives the feed of that shell (§4.1, *Inherited feeds*). Ordinary file input is
++  permitted. An elevated invocation with indeterminate §5 options is rejected for either origin;
+ - model proposals with forbidden characters (§1.1);
+ - model proposals with incompatible scripts within a dot/slash-delimited component of a
+   literal word **published by the pinned walker** in its word list, as a redirect target,
+diff --git a/src/nl_shell/gate/__init__.py b/src/nl_shell/gate/__init__.py
+index bb91cac..a4adf05 100644
+--- a/src/nl_shell/gate/__init__.py
++++ b/src/nl_shell/gate/__init__.py
+@@ -175,7 +175,9 @@ def _assess(
+     nested: bool = False,
+     cwd_unplaced: bool = False,
+     stdin_policy: dict | None = None,
++    fed: bool = False,
+ ) -> None:
++    # ``fed``: the shell that runs ``command`` starts with an established feed as its stdin.
+     # §1.1 characters. Quoted or not (stricter than the spec's "outside quotes").
+     if render.has_hidden(command):
+         if proposal:
+@@ -194,7 +196,7 @@ def _assess(
+     # clears it only for Bash. A loader variable written here may put unread code into it.
+     loader_written = parse.writes_variable(layer, policy.loader_variables)
+ 
+-    def assess_text(text: str, stdin_policy: dict | None) -> None:
++    def assess_text(text: str, stdin_policy: dict | None, fed: bool) -> None:
+         if loader_written:
+             # Still assess the text: its own raises and rejections stand beside the floor.
+             tally.raise_to("destructive", rules.OPAQUE)
+@@ -210,6 +212,7 @@ def _assess(
+             nested=True,
+             cwd_unplaced=layer.moves_cwd,
+             stdin_policy=stdin_policy,
++            fed=fed,
+         )
+ 
+     # §1.2, Rule 1.
+@@ -259,6 +262,7 @@ def _assess(
+             launch=launch,
+             nested=nested,
+             in_full=all_words,
++            fed=fed,
+         )
+         verdict = live.resolve(invocation, verdict)
+         tally.verdict(verdict)
+diff --git a/src/nl_shell/gate/rules.py b/src/nl_shell/gate/rules.py
+index 59ce355..a373e67 100644
+--- a/src/nl_shell/gate/rules.py
++++ b/src/nl_shell/gate/rules.py
+@@ -55,6 +55,8 @@ EFFECTS = {
+     "shell",
+     "stdin-file",
+     "stdin-tty",
++    "stdin-keep",  # its command gets the caller's stdin; without such an option, /dev/null
++    "stdin-null",  # the command this action starts gets /dev/null
+     "replace",
+     "query",
+     "query-names",
+@@ -440,16 +442,51 @@ def _forwarded_argv(text, layer, slots):
+     return argv
+ 
+ 
+-def _stdin(inv):
++# What ``_stdin`` gives for a command is the walker's kind or one of these. ``feed`` is a pipe or
++# here-feed that the command itself gets. The other two are the feed its shell started with, for
++# which the walk of a nested script reports ``terminal``, or ``unknown`` once the command copies
++# descriptor 0 onto itself. Apart from §5 they are read like the kind given here, so that learning
++# about the feed takes no finding away.
++_INHERITED = {"inherited": "terminal", "copied": "unknown"}
++_FEEDS = {"feed", *_INHERITED}
++_SHELL_STDIN = {"terminal", "inherited"}
++
++
++def _unproven(stdin):
++    """``stdin`` for words that may be started with another stdin, or are: a feed the shell
++    started with is not proven to reach them."""
++    return _INHERITED.get(stdin, stdin)
++
++
++def _descriptor(redir):
++    return redir.descriptor or ("0" if redir.operator.startswith("<") else "1")
++
++
++def _copies_stdin(inv):
++    """Whether its redirects on descriptor 0, at least one, are all literal copies of 0 onto
++    itself (``<&0``)."""
++    own = [r for r in inv.redirects if _descriptor(r) == "0"]
++    return bool(own) and all(
++        r.operator in {"<&", ">&"} and r.target and r.target.literal and r.target.text == "0"
++        for r in own
++    )
++
++
++def _stdin(inv, fed=False):
++    """``fed``: the shell that runs ``inv`` started with an established feed as its stdin."""
+     # The walker supplies the final stdin and local redirects in source order.
+     # Replay descriptor copies solely to retain an established here-feed when the
+     # final stdin is unknown (e.g. a here-document with expanding contents).
+     if inv.stdin.kind in {"literal", "pipe"}:
+         return "feed"
++    if fed and inv.stdin.kind == "terminal":
++        return "inherited"
+     descriptors = {}
++    if fed and inv.stdin.kind == "unknown" and _copies_stdin(inv):
++        descriptors["0"] = "copied"
+     for redir in inv.redirects:
+         op = redir.operator
+-        fd = redir.descriptor or ("0" if op.startswith("<") else "1")
++        fd = _descriptor(redir)
+         if redir.kind in {"heredoc_redirect", "herestring_redirect"}:
+             descriptors[fd] = "feed"
+         elif op in {">&", "<&"} and redir.target and redir.target.literal:
+@@ -520,8 +557,9 @@ class Launch:
+     """What the input establishes about a shell it starts. Absent when the input is
+     untrusted or defines a function."""
+ 
+-    # Assess a proven script, with the stdin policy when it came from fd 0.
+-    assess_text: Callable[[str, dict | None], None]
++    # Assess a proven script, with the stdin policy when it came from fd 0, and whether the
++    # shell that runs it has an established feed as its stdin.
++    assess_text: Callable[[str, dict | None, bool], None]
+     # Walk a script under the shared walker allowance.
+     read_text: Callable[[str], ShellLayer]
+     # The input may change what the loader puts into the shell, or which file a bare name
+@@ -614,6 +652,8 @@ class _Assessment:
+                     return
+             elif self.partial and row.mode in _CODE_MODES:
+                 return
++            if row.mode in _CODE_MODES | {"find", "replace-argv"}:
++                stdin = _unproven(stdin)  # it can start the words after it with another stdin
+ 
+     def unknown(self, words, stdin):
+         self.add("privileged", "unreadable command word", self.proposal)
+@@ -695,7 +735,8 @@ class _Assessment:
+     def code(self, words, stdin, elevated):
+         self.add("destructive", OPAQUE, elevated and self.proposal)
+         if not self.partial:
+-            self.conservative(words, stdin, elevated)
++            # The code can redirect what it runs.
++            self.conservative(words, _unproven(stdin), elevated)
+ 
+     def option_raise(self, effect, value):
+         """The raise or refusal an option makes by itself, whatever else the argv holds."""
+@@ -739,8 +780,10 @@ class _Assessment:
+         head = self.lookup(fixed[0].text)
+         if head is not None and head.mode in _CODE_MODES:
+             return
+-        # The text's stdin is the terminal or not known: an outer feed is not carried in.
+-        stdin = stdin if stdin == "terminal" else "unknown"
++        if stdin == "feed" and layer.invocations[0].stdin.kind == "terminal":
++            stdin = "copied"  # the feed of its shell, otherwise read like any other stdin here
++        elif stdin != "terminal":
++            stdin = "unknown"
+         reserved = layer.invocations[0].time_reserved
+         dashes = [
+             i
+@@ -821,8 +864,9 @@ class _Assessment:
+         self.add(row.floor, row.reason, uncertain and elevates and self.proposal)
+         if (self.nested or self.forwarded) and row.attrs.get("operand_role") == "stored-code":
+             self.add("destructive", OPAQUE)
+-        if row.attrs.get("feed") and stdin == "feed":
+-            self.add("privileged", "forbidden stdin feed", True)
++        if row.attrs.get("feed") and stdin in _FEEDS:
++            # Settled: no later argument changes the stdin this command starts with.
++            self.settle("privileged", "forbidden stdin feed", True)
+         if row.mode == "find":
+             self.find_actions(row, words, stdin, elevated, launcher is not None and not elevated)
+             return
+@@ -848,6 +892,7 @@ class _Assessment:
+                 if value:
+                     values.append(value)
+                 self.code(([value] if value else []) + args, stdin, elevated)
++                stdin = _unproven(stdin)  # that code decides how the rest is started
+             elif effect == "stdin-tty":
+                 stdin = "terminal"
+             elif effect == "replace":
+@@ -860,11 +905,15 @@ class _Assessment:
+                 and _signal(value.text) in row.attrs["when"]
+             ):
+                 signal = True
++        if "stdin-keep" in row.effects.values() and "stdin-keep" not in active:
++            stdin = _unproven(stdin)  # without such an option its command gets /dev/null
+         if unknown:
+             if row.attrs.get("feed") and not dynamic:
+                 self.add("privileged", "indeterminate elevation option", True)
+             elif elevated:
+                 self.add("privileged", "indeterminate elevated argv", self.proposal)
++            if row.mode == "replace-argv":
++                stdin = _unproven(stdin)  # its options decide which stdin the command gets
+             if row.mode in {"argv", "replace-argv", "subcommands"}:
+                 self.conservative(words, stdin, elevated)
+             if row.mode in {"argv", "replace-argv"} and not dynamic:
+@@ -935,8 +984,11 @@ class _Assessment:
+                     return
+                 reviewed = False
+                 if row.mode == "replace-argv":
+-                    if "stdin-file" not in active and "stdin-tty" not in active:
++                    files = [v for o, v in opts if row.effects.get(o) == "stdin-file"]
++                    if not files and "stdin-tty" not in active:
+                         stdin = "unknown"
++                    elif files and (files[-1] is None or _literal(files[-1]) in (None, "-")):
++                        stdin = _unproven(stdin)  # `-a -` reads the input from stdin after all
+                     # An expansion in an option value can add or end words. Beside a
+                     # replacement string, another option that takes a value can switch
+                     # replacement off and append the input instead.
+@@ -979,7 +1031,7 @@ class _Assessment:
+                 self.command(args, stdin, elevated, reviewed=reviewed, splits=splits)
+             elif "query" not in active:
+                 self.default(
+-                    row.attrs["terminal" if stdin == "terminal" else "no_command"], elevated
++                    row.attrs["terminal" if stdin in _SHELL_STDIN else "no_command"], elevated
+                 )
+         elif row.mode == "subcommands":
+             if args:
+@@ -993,7 +1045,7 @@ class _Assessment:
+                     elif row.subs:
+                         self.add("destructive", "indeterminate subcommand")
+         elif row.mode in {"interpreter", "shell"}:
+-            if args or values or stdin != "terminal":
++            if args or values or stdin not in _SHELL_STDIN:
+                 self.code(args, stdin, elevated)
+             else:
+                 self.default(row.attrs["terminal"], elevated)
+@@ -1034,8 +1086,9 @@ class _Assessment:
+             self.add("destructive", OPAQUE, elevated and self.proposal)
+         if not readable:
+             return False
+-        # The raise and the refusal that whole words of the unread string give still stand.
+-        self.conservative(found.unsplit, stdin, elevated)
++        # The raise and the refusal that whole words of the unread string give still stand. Which
++        # stdin the command gets shows only in the argv below.
++        self.conservative(found.unsplit, _unproven(stdin), elevated)
+         outer, self.decoded = self.decoded, True
+         self.evaluate(
+             row,
+@@ -1140,7 +1193,7 @@ class _Assessment:
+             text = words[-1].text
+         self.budget.spend(len(words))
+         self.add(row.floor, row.reason)
+-        self.launch.assess_text(text, spec)
++        self.launch.assess_text(text, spec, stdin in _FEEDS)
+         return True
+ 
+     def find_actions(self, row, args, stdin, elevated, reviewed=False):
+@@ -1151,7 +1204,8 @@ class _Assessment:
+             name = _literal(args[i])
+             if name is None:
+                 self.add("destructive", "indeterminate find action")
+-                self.conservative(args[i + 1 :], stdin, elevated)
++                # The action that starts a word decides its stdin. Those named below still count.
++                self.conservative(args[i + 1 :], _unproven(stdin), elevated)
+             elif name in row.attrs["actions"]:
+                 self.add("destructive", "destructive find action")
+             elif name in row.attrs["exec_actions"]:
+@@ -1173,7 +1227,7 @@ class _Assessment:
+                 end = _literal(args[i]) if i < len(args) else None
+                 self.command(
+                     _replaced(args[start:i], "{}", _Filled if end == ";" else Word),
+-                    stdin,
++                    _unproven(stdin) if row.effects.get(name) == "stdin-null" else stdin,
+                     elevated,
+                     reviewed=reviewed and end is not None,
+                 )
+@@ -1293,6 +1347,7 @@ def classify(
+     launch: Launch | None = None,
+     nested: bool = False,
+     in_full: bool = False,
++    fed: bool = False,
+ ) -> Verdict:
+     script = _literal_stdin(invocation)
+     state = _Assessment(
+@@ -1309,10 +1364,10 @@ def classify(
+         launch is not None and launch.path_changed,
+         in_full,
+     )
+-    stdin = _stdin(invocation)
++    stdin = _stdin(invocation, fed)
+     reviewed = launch is not None and not invocation.assignments and not invocation.in_function
+     direct = reviewed and (
+-        script is not None or (stdin == "terminal" and not invocation.redirects)
++        script is not None or (stdin in _SHELL_STDIN and not invocation.redirects)
+     )
+     state.command(
+         invocation.words,
+diff --git a/targets/ubuntu-26.04/commands.toml b/targets/ubuntu-26.04/commands.toml
+index d42cc14..1ebc835 100644
+--- a/targets/ubuntu-26.04/commands.toml
++++ b/targets/ubuntu-26.04/commands.toml
+@@ -189,7 +189,7 @@ flags = ["--collect", "--help", "--ignore-failure", "--no-ask-password", "--no-b
+ required = ["--background", "--description", "--expand-environment", "--gid", "--host", "--job-mode", "--json", "--machine", "--nice", "--on-active", "--on-boot", "--on-calendar", "--on-startup", "--on-unit-active", "--on-unit-inactive", "--path-property", "--property", "--root-directory", "--service-type", "--setenv", "--slice", "--socket-property", "--timer-property", "--uid", "--unit", "--working-directory", "-E", "-H", "-M", "-p", "-u"]
+ no_command = "floor"
+ terminal = "floor"
+-effects = { "-h" = "query", "--help" = "query", "--version" = "query", "-S" = "shell", "--shell" = "shell", "-E" = "assignment", "--setenv" = "assignment" }
++effects = { "-h" = "query", "--help" = "query", "--version" = "query", "-S" = "shell", "--shell" = "shell", "-E" = "assignment", "--setenv" = "assignment", "-P" = "stdin-keep", "--pipe" = "stdin-keep", "-t" = "stdin-keep", "--pty" = "stdin-keep", "-T" = "stdin-keep", "--pty-late" = "stdin-keep", "--scope" = "stdin-keep" }
+ floor = "privileged"
+ reason = "requests elevation"
+ 
+@@ -267,6 +267,7 @@ two = ["-fprintf"]
+ actions = ["-delete"]
+ exec_actions = ["-exec", "-execdir", "-ok", "-okdir"]
+ plus_actions = ["-exec", "-execdir"]
++effects = { "-ok" = "stdin-null", "-okdir" = "stdin-null" }
+ 
+ [[command]]
+ names = ["git"]
+diff --git a/tests/test_gate_bash_stdin.py b/tests/test_gate_bash_stdin.py
+index 3f01a45..c234fc9 100644
+--- a/tests/test_gate_bash_stdin.py
++++ b/tests/test_gate_bash_stdin.py
+@@ -220,3 +220,212 @@ def test_default_path_does_not_certify_an_env_chain(origin):
+     pair = classify(f"{string}; {here(script)}", origin)
+     assert (pair.cls, pair.rejected) == ("privileged", True)
+     assert pair.reasons == ("could not class", "command work budget exhausted")
++
++
++FEED = "forbidden stdin feed"
++
++
++def string(command):
++    return f"{LAUNCHER} -c {shlex.quote(command)}"
++
++
++def assert_fed(command, origin, *reasons):
++    result = classify(command, origin)
++    assert (result.cls, result.rejected) == ("privileged", True)
++    assert {FEED, "requests elevation", *reasons} <= set(result.reasons)
++
++
++@pytest.mark.parametrize(
++    "script",
++    [
++        "sudo ls",
++        "doas ls",
++        "pkexec ls",
++        "true; sudo ls",
++        "sudo ls | cat",
++        "(sudo ls)",
++        "if true; then sudo ls; fi",
++        "echo $(sudo ls)",
++        "env sudo ls",
++        "setsid sudo ls",
++        "sudo ls >/tmp/f",
++        "sudo ls <&0",
++        "sudo ls 0<&0 <&0",
++        "sudo ls 0>&0",
++        string("sudo ls"),
++        string("sudo ls <&0"),
++        string(string("sudo ls")),
++        here("sudo ls"),
++        # These options and actions leave the stdin of the wrapper to its command.
++        "xargs -a f sudo ls",
++        "xargs -a - -a f sudo ls",
++        "find . -exec sudo ls \\;",
++        "find . -execdir sudo ls {} \\;",
++        "find . -ok true \\; -exec sudo ls \\;",
++        "find $x -exec sudo ls \\;",
++        "setsid find /srv -exec sudo ls \\;",
++        "systemd-run --pipe sudo ls",
++        "systemd-run -t sudo ls",
++        "systemd-run --scope sudo ls",
++        # Forwarding scripts and split strings reach the command with the same stdin.
++        "sh -c '$0 ls' sudo",
++        "sh -c '\"$@\"' _ sudo ls",
++        "sh -c '$0 ls' sudo <&0",
++        "env -S 'sudo ls'",
++    ],
++)
++def test_script_feed_reaches_elevation(script, origin):
++    assert_fed(here(script), origin, OPAQUE, "not allowlisted")
++
++
++def test_here_document_feed_reaches_elevation(origin):
++    assert_fed(f"{LAUNCHER} <<'EOF'\nsudo ls\nEOF", origin, OPAQUE, "not allowlisted")
++
++
++def test_stdin_script_inside_command_string(origin):
++    assert_fed(string(here("sudo ls")), origin, OPAQUE, "not allowlisted")
++
++
++@pytest.mark.parametrize("script", ["su", "sudo su", "sudo bash", string("sudo bash")])
++def test_inherited_feed_keeps_shell_opening(script, origin):
++    assert_fed(here(script), origin, OPAQUE, "opens a shell")
++
++
++@pytest.mark.parametrize(
++    "command",
++    [
++        "bash -c 'xargs -a f sudo true \"$x\"' <<< y",
++        "bash -c 'sudo /usr/bin/true \"$x\"' <<< y",
++        "bash -c 'sudo /usr/bin/true \"$x\"' <<< \"$y\"",
++        "echo y | bash -c 'sudo /usr/bin/true \"$x\"'",
++    ],
++)
++def test_feed_reaches_partially_read_text(command, origin):
++    assert_fed(command, origin, OPAQUE)
++
++
++def test_feed_reaches_elevation_before_an_options_marker(origin):
++    command = "bash -c 'sudo rm -- -f $x'"
++    assert FEED not in classify(command, origin).reasons
++    result = classify(f"{command} <<< y", origin)
++    assert (result.cls, result.rejected) == ("privileged", True)
++    assert {FEED, OPAQUE} <= set(result.reasons)
++
++
++@pytest.mark.parametrize(
++    "script",
++    [
++        "sudo ls </dev/null",
++        "sudo ls </tmp/f",
++        "sudo ls 0<&1",
++        "sudo ls <&-",
++        "sudo ls <&0 </dev/null",
++        "sudo ls </dev/null <&0",
++        "sudo ls <&0 2<&0-",
++        "{ sudo ls; } </dev/null",
++        "sudo ls &",
++        string("sudo ls </dev/null"),
++        # find gives the command it asks about, and systemd-run its service, `/dev/null`.
++        "find . -ok sudo ls \\;",
++        "find . -okdir sudo ls \\;",
++        "find . -exec true \\; -ok sudo ls \\;",
++        "env find . -ok sudo ls \\;",
++        "systemd-run sudo ls",
++        "systemd-run --wait sudo ls",
++    ],
++)
++def test_replaced_stdin_is_not_the_script_feed(script, origin):
++    result = classify(here(script), origin)
++    assert (result.cls, result.rejected) == ("privileged", False)
++    assert {OPAQUE, "requests elevation"} <= set(result.reasons)
++    assert FEED not in result.reasons
++
++
++@pytest.mark.parametrize(
++    ("script", "proposal_reason"),
++    [
++        # `xargs` gives its command another stdin unless an option says otherwise.
++        ("xargs sudo ls", "unreadable elevated argv"),
++        ("xargs $o sudo ls", "unreadable elevated argv"),
++        ("xargs -a f $o sudo ls", "unreadable command word"),
++        ("xargs -a - sudo ls", "unreadable elevated argv"),
++        ("xargs -a f --arg-file=- sudo ls", "unreadable elevated argv"),
++        ("xargs -a $f sudo ls", "unreadable elevated argv"),
++        ("env -S 'xargs -r' sudo ls", "unreadable elevated argv"),
++        # An action of `find` that gives its command `/dev/null` may start the words.
++        ("find . -ok sudo ls {} \\;", "unreadable elevated argv"),
++        ("find $x -ok sudo ls \\;", "requests elevation"),
++        ("find $x sudo ls", "requests elevation"),
++        ("setsid find /srv -ok sudo ls \\;", "requests elevation"),
++        ("setsid xargs sudo ls", "requests elevation"),
++        ("setsid sh -c '\"$@\" </dev/null' _ sudo ls", "requests elevation"),
++        # Text the gate does not read can redirect what it runs.
++        ("sh -c '$0 ls </dev/null' sudo", OPAQUE),
++        ("sh -c '\"$@\" </dev/null' _ sudo ls", OPAQUE),
++        ("sh -c '$0 ls </dev/null' sudo <&0", OPAQUE),
++    ],
++)
++def test_unproven_stdin_is_not_the_script_feed(script, proposal_reason, origin):
++    result = classify(here(script), origin)
++    # Only a proposal is rejected, as it is without the feed.
++    assert (result.cls, result.rejected) == ("privileged", origin == "proposal")
++    assert {OPAQUE, "requests elevation"} <= set(result.reasons)
++    if origin == "proposal":
++        assert proposal_reason in result.reasons
++    assert FEED not in result.reasons
++
++
++@pytest.mark.parametrize(
++    "command",
++    [
++        "sh -c '$0 ls </dev/null' sudo",
++        "find . -ok sudo ls \\;",
++        "find $x -ok sudo ls \\;",
++        "xargs -a - sudo ls",
++        "systemd-run sudo ls",
++    ],
++)
++def test_feed_of_its_own_still_rejects(command, origin):
++    assert_fed(f"{command} <<< y", origin)
++
++
++@pytest.mark.parametrize("wrapper", ["xargs", "xargs -a -", "systemd-run", "find . -ok"])
++def test_partially_read_wrapper_without_the_feed(wrapper, origin):
++    result = classify(f"bash -c '{wrapper} sudo true \"$x\"' <<< y", origin)
++    assert (result.cls, result.rejected) == ("privileged", origin == "proposal")
++    assert {OPAQUE, "requests elevation"} <= set(result.reasons)
++    assert FEED not in result.reasons
++
++
++@pytest.mark.parametrize("command", ["sudo ls", string("sudo ls")])
++def test_elevation_without_a_feed(command, origin):
++    result = classify(command, origin)
++    assert (result.cls, result.rejected) == ("privileged", False)
++    assert FEED not in result.reasons
++
++
++@pytest.mark.parametrize(
++    "command",
++    [
++        # In the root input a feed to the `-c` launcher leaves its operand unread.
++        f"{string('sudo ls')} <<< x",
++        f"{string('true')} <<< x",
++        f"echo x | {string('sudo ls')}",
++        # In a script the launcher may inherit the feed, but not redirect its own stdin.
++        here(f"{string('sudo ls')} </dev/null"),
++        here(f"echo x | {string('sudo ls')}"),
++        here(f"{string('sudo ls')} <&0"),
++        here(f"{string('sudo ls')} 2>/dev/null"),
++        here(string("true")),
++    ],
++)
++def test_command_string_launcher_with_a_feed(command, origin):
++    result = classify(command, origin)
++    assert (result.cls, result.rejected) == ("destructive", False)
++    assert OPAQUE in result.reasons
++    assert FEED not in result.reasons
++
++
++@pytest.mark.parametrize("script", ["echo x | sudo ls", "sudo ls <<< y"])
++def test_own_feed_in_script_is_rejected(script, origin):
++    assert_fed(here(script), origin, OPAQUE)

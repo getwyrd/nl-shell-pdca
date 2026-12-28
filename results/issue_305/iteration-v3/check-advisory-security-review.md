@@ -1,0 +1,6 @@
+Attacker-reachable inputs touched — model-proposed command text, including nested scripts, stdin feeds, redirects, and wrapper arguments. A text-only attacker can steer that text through material read by the model. The same classification paths handle trusted typed commands.
+
+- No security findings in this diff. I checked how the gate carries an established feed into nested text, handles descriptor 0 copies and replacement, and passes the feed through reviewed wrappers before applying the §5 rejection. I also checked the partial `bash -c` path and the shared assessment budgets. See `src/nl_shell/gate/__init__.py:199`, `src/nl_shell/gate/rules.py:475`, `src/nl_shell/gate/rules.py:759`, `src/nl_shell/gate/rules.py:867`, and `src/nl_shell/gate/rules.py:1199`.
+- The classifier tests cover both proposal and typed origins, including feeds that reach elevation, wrappers and redirects that replace stdin, and direct feeds whose existing rejection must survive. See `tests/test_gate_bash_stdin.py:277`, `tests/test_gate_bash_stdin.py:303`, `tests/test_gate_bash_stdin.py:337`, and `tests/test_gate_bash_stdin.py:388`. Frozen C4 evidence records 317 passes with the fix and 86 failures when the fix is reverted. Frozen T3 records 7,117 passes and 2 skips.
+
+<!-- pdca:leaf-complete -->

@@ -1,0 +1,17 @@
+Classify proven runtime argv forwarded by reviewed shells, find, and xargs while preserving wrapper floors and independent refusals for #300.
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | PASS | The brief defines when a wrapper may use the direct command verdict and specifies cardinality, feed, launch environment, and exhaustion cases that can falsify the change in both origins (`brief.md:23`, `docs/design/specs/policy-gate/v1.md:216`). |
+| C2 Reproduction (red pre-fix) | PASS | With the patch stashed, the direct-true comparisons failed on the destructive class and opacity reason, including the fd 0 case (`tests/test_gate_runtime_forwarding.py:72`, `tests/test_gate_runtime_forwarding.py:272`). |
+| C3 Change | PASS | The change is confined to the reviewed positional forms and their wrapper boundaries, with the shipped policy, vectors, spec, architecture and threat model updated together (`targets/ubuntu-26.04/commands.toml:412`, `docs/design/architecture/08-crosscutting-concepts.md:82`). |
+| C4 Verification (red→green) | PASS | The pinned walker and parser gave 502 failures and 600 passes with the patch stashed, then 1,102 passes after restoration. The sibling cases exercised both shared budget limits (`tests/test_gate_runtime_forwarding.py:428`, `gate-logs/C4-verify.log:15841`). |
+| C5 Causal adequacy | NEEDS-HUMAN [impl] | Preserve the fixed xargs executable when it matches the replacement marker. In `xargs -I sh sh -c '"$@"' _ true`, GNU xargs starts the written shell, and the gate reports privileged for both origins and rejects the proposal as unreadable (`src/nl_shell/gate/rules.py:746`). |
+| T1 Structure | PASS | Forwarded commands share the normal command rules and the root’s walker and command allowances, so sibling and nested proofs compete for the same work budget (`src/nl_shell/gate/__init__.py:242`, `src/nl_shell/gate/rules.py:804`, `src/nl_shell/gate/rules.py:811`). |
+| T2 Shape | PASS | The threat model covers filename and stdin provenance, the find terminator, launch environment limits, and the unresolved earlier-session lookup, matching the affected paths in the touch check (`.oss-scanner/threat_model.md:261`, `gate-logs/T2-threat-model.log:10`). |
+| T3 Runtime | PASS | The frozen whole-suite run recorded 3,645 passed and 2 skipped. The local rerun had 3,592 passes, 3 skips, and 52 reader or teacher failures caused by socket permissions (`gate-logs/T3-suite.log:72`, `tests/test_reader.py:291`, `tests/test_teacher_client.py:158`). |
+| T4 Contribution | N/A | The contribution artifacts are drafted after Check and the substantive audit runs at publish. The separate host docs rerun passed all six checker tests, immutability, link resolution, and the ADR index (`gate-logs/T4-contribution.log:10`, `gate-logs/host-docs.log:18`). |
+| T5 Judgment | NEEDS-HUMAN | Confirm prior-art coverage includes the changed architecture path and closed or rejected work. The brief records searches by affected gate, target, spec, threat-model, and test paths, and the review target contains one snapshot commit (`brief.md:19`, `docs/design/architecture/08-crosscutting-concepts.md:82`). |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Decide whether the reviewed runtime-argv boundary meets #300’s user need, including the tradeoff of keeping destructive confirmation for scripts whose command position remains uncertain (`docs/design/specs/policy-gate/v1.md:216`). |
+
+<!-- pdca:leaf-complete -->

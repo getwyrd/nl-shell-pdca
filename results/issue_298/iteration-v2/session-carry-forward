@@ -1,0 +1,12 @@
+The decoder and the policy code are sound; keep them. Rebuild only to make the docs match the behaviour and to pin it with tests.
+
+1. Loader variable inside the split string: keep parity with the direct form. `env -S 'LD_PRELOAD=/x true'` stays equal to `env LD_PRELOAD=/x true` (`mutating`, unrejected, no unreadable-code reason).
+   - The spec §4.1 "Split strings" bullet ("an input that writes or exports a loader variable") and the threat model ("when the input writes a loader variable") read as if they cover this case. Say that the floor is for a loader variable the calling shell writes or exports, or one an outer `env` hands to a nested `env`, and that one assigned to the command inside the string is classed as in the direct form.
+   - Add a test in both origins for the plain form (`LD_PRELOAD` and `LD_AUDIT`) against its direct form.
+   - `env -S 'LD_LIBRARY_PATH=/x true'` keeps the floor today only because the lookup check matches the text `PATH`, while its direct form is `mutating`. Name this conservative exception in the spec and pin it; do not widen the change to remove it.
+
+2. Launcher script on stdin: keep the behaviour. `/usr/bin/env -S '-i LC_MESSAGES=C /usr/bin/bash --noprofile --norc' <<< ':'` equals its direct form (`mutating`).
+   - The spec promises only the literal `-c` operand. State that the reviewed literal-stdin form qualifies too, and check the threat model wording agrees.
+   - Add a test in both origins against the direct form, with a policy-significant script (`<<< 'rm -r x'` keeps `recursive removal`). Also pin that a forwarding script on stdin reached through a split is not followed (`forwarding=not expanded`, the surviving mutant). This settles the stdin form the brief left unpinned.
+
+Not build work: the security-review leaf failed in both rounds without a clear cause, so it needs to complete in the next Check. The patch builds on #313 (issue 300), which must merge before this one.

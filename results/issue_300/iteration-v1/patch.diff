@@ -1,0 +1,1211 @@
+diff --git a/.oss-scanner/threat_model.md b/.oss-scanner/threat_model.md
+index 73cd237..055d6bf 100644
+--- a/.oss-scanner/threat_model.md
++++ b/.oss-scanner/threat_model.md
+@@ -257,7 +257,16 @@ Trusted:
+   the remaining script. The gate retains the unreadable-code floor unless the entire
+   script matches the target's reviewed stream-preserving forms. External executables in
+   those forms require exact absolute paths at every step because a default PATH can
+-  resolve a bare name outside the reviewed directories. An unelevated interpreter behind
++  resolve a bare name outside the reviewed directories.
++  For `sh`, `dash` and the clean launcher, a script that is only `"$@"`, or `$0` with literal
++  arguments, is classed by the argv it runs. The gate must first prove which argument is the
++  command. A discarded word that may be several arguments or none, a changed `PATH` with a
++  bare shell name, a loader variable or a shell outside the system directories retains the
++  floor. File names from `find` and input words from `xargs` remain unresolved: they can be
++  arguments, but as the command they retain the floor. A `find` terminator (`;`, `+`)
++  supplies no forwarded word. Residual gap: an alias, function or `PATH` set by an earlier
++  command line is not seen, as for any other command (#192).
++  An unelevated interpreter behind
+   an unknown wrapper may be missed, and protected names and stored code await #206. Git `-c`/`--config-env`,
+   tar's command options and SSH `-o`/`-F` retain the `mutating` floor absent an independent effect.
+   The command layer cannot determine whether a redirect truncates an existing file
+diff --git a/docs/design/architecture/08-crosscutting-concepts.md b/docs/design/architecture/08-crosscutting-concepts.md
+index a2636f0..2ed0939 100644
+--- a/docs/design/architecture/08-crosscutting-concepts.md
++++ b/docs/design/architecture/08-crosscutting-concepts.md
+@@ -79,6 +79,11 @@ load into `env` first, and the command stays at least destructive. Loader variab
+ earlier command or inherited by the session are not visible to this check; that needs the live
+ session snapshot (#192).
+ 
++A script that only runs its own arguments (`sh -c '"$@"' -- true`, `sh -c '$0' true`) is
++classed by the command it runs, for `sh`, `dash` and the clean launcher, also when `find` or
++`xargs` starts them. The gate must be able to prove which argument is that command. A file name
++from `find` or an input word from `xargs` never counts as a known command.
++
+ ### Confirm levels
+ 
+ What the user does to confirm depends on the class, so that confirming a destructive or
+diff --git a/docs/design/specs/policy-gate/v1.md b/docs/design/specs/policy-gate/v1.md
+index e56b747..0b0bd29 100644
+--- a/docs/design/specs/policy-gate/v1.md
++++ b/docs/design/specs/policy-gate/v1.md
+@@ -167,7 +167,7 @@ environment only for Bash. The selected target's `loader_variables` in `commands
+ the variables its dynamic loader reads (Ubuntu 26.04: `LD_*` and `GLIBC_TUNABLES`). When the
+ input of the shell that starts the launcher, at any nesting level, writes or exports one of
+ them, the launch is not established and the unreadable-code floor applies. This covers both
+-the `-c` and the fd 0 form. The gate looks for:
++the `-c` and the fd 0 form, and every shell of the forwarding forms below. The gate looks for:
+ 
+ - an assignment the walker publishes under such a name, in any role;
+ - such a name as a literal operand of `export`, `declare`/`typeset`, `read`, `printf` or
+@@ -213,13 +213,58 @@ The source of every statement must match its literal argv in full. An input read
+ locale change, control construct or other unproven statement retains the unreadable-code
+ floor alongside any independent rejections found in the supplied text.
+ 
+-The root and all nested assessments share 4,096 units of walker work and 32,768 units of
++**Forwarding scripts.** A reviewed shell whose whole script only runs its own arguments is
++classed by the argv that then runs. The wrapper floors stay, every rejection stands, and an
++unresolved argv keeps the unreadable-code floor. Positions are those of the runtime argv, not
++of the source words. The reviewed forms are:
++
++- `SHELL -c SCRIPT NAME ARG…`, where `-c` directly follows the shell and `SCRIPT` directly
++  follows `-c`. `NAME` becomes `$0`, and `--` in its place is an ordinary name. `SHELL` is
++  the clean Bash launcher above, or a target row marked `forwards` (Ubuntu 26.04: `sh` and
++  `dash`, both dash).
++- The clean Bash launcher followed by `-s --` and `/usr/bin/true`, with `"$@"` as its proven
++  fd 0 script. The script and the command share the descriptor, so no other command and no
++  further argument is reviewed here.
++
++`SCRIPT` is one literal word holding a single simple command and nothing else: `"$@"` alone,
++or `$0` or `"$0"` followed by literal arguments. A redirect, an assignment, a comment, another
++command or any other parameter spelling (`exec "$@"`, `"${@}"`, `$0 "$@"`) is not reviewed.
++
++- For `"$@"` the command is the word after `NAME`. `NAME` must be exactly one argument: a
++  literal word, or a double-quoted special or positional parameter such as `"$?"`. An
++  unquoted expansion, a glob or an array can be several arguments or none, which moves the
++  command. So can a double-quoted variable: in bash, a nameref to `a[@]` gives every element.
++- For `$0` the command is `NAME` and must be literal. Unquoted `$0` is split and globbed, so
++  its value may hold only ASCII letters, digits and `_@%+=:,./-`.
++- The command word itself must be literal and not empty. Later arguments follow the rules for
++  a command written directly.
++
++The shell name must be proven too. It is a bare name, or its exact path in `system_dirs`. The
++input defines no function and puts no assignment before the command. A bare name also needs
++an input that neither writes `PATH` nor uses `unset`. Behind an elevating command or another
++argv wrapper, such as `env` or `nice`, the floor stays.
++
++`find` and `xargs` can start a reviewed shell under the same naming rule:
++
++- `find -exec`, `-execdir`, `-ok` and `-okdir`: the terminating `;` or `+` is not an argument.
++  Before `;`, a word holding `{}` is exactly one argument with an unknown value. Before `+`,
++  `{}` is an unknown number of them. Every word of the `find` command must be literal or a
++  bare `{}`, because an expansion could add or end an action.
++- `xargs`: the input words follow the written ones, and their number is unknown. With a
++  replacement string, a word that holds it is one argument with an unknown value, provided the
++  other options take no value. Every option value must be literal or a bare `{}`.
++
++A file name or an input word can therefore be an argument of the forwarded command, but never
++the command: `find . -exec sh -c '"$@"' {} +` and `xargs sh -c '"$@"' _` keep the floor.
++Forwarded stored code (`eval`, `trap`, `source`) keeps it as well.
++
++The root and all nested or forwarded assessments share 4,096 units of walker work and 32,768 units of
+ command work per classification. Each walk starts with the remaining walker allowance.
+ Every invocation shares the command allowance, including siblings in the same shell.
+ Either exhaustion is decision C and reports the exhausted allowance.
+ 
+-Assessment of other stdin scripts and command-text grammars, including the `sh -c`
+-requirement in §4, remains pending. Protected-name and stored-code analysis (#206), the §7
++Assessment of other stdin scripts and command-text grammars, including the rest of the
++`sh -c` requirement in §4, remains pending. Protected-name and stored-code analysis (#206), the §7
+ live lookup, and the §8 path check also remain pending. An unelevated interpreter behind an
+ unknown wrapper can retain the ordinary mutation floor. Git
+ configuration options, tar's command option and the SSH configuration-file option retain
+diff --git a/src/nl_shell/gate/__init__.py b/src/nl_shell/gate/__init__.py
+index fb5e41a..ed55bfa 100644
+--- a/src/nl_shell/gate/__init__.py
++++ b/src/nl_shell/gate/__init__.py
+@@ -237,7 +237,14 @@ def _assess(
+         if word_verdict is not None:
+             tally.verdict(word_verdict)
+ 
+-    trusted_launcher = assess_text if not layer.untrusted and not layer.functions else None
++    launch = None
++    if not layer.untrusted and not layer.functions:
++        launch = rules.Launch(
++            assess_text,
++            lambda text: parse.shell_layer(text, walk_budget),
++            loader_written,
++            parse.changes_path(layer),
++        )
+     for invocation in layer.invocations:
+         _shell_rules(tally, invocation, policy.system_dirs)
+         verdict = rules.classify(
+@@ -245,7 +252,7 @@ def _assess(
+             policy,
+             proposal,
+             budget=command_budget,
+-            assess_text=trusted_launcher,
++            launch=launch,
+             nested=nested,
+         )
+         verdict = live.resolve(invocation, verdict)
+@@ -302,12 +309,7 @@ def _shell_rules(tally: _Tally, invocation: Invocation, system_dirs: frozenset[s
+         return  # no command word (`PATH=x >/dev/null`): nothing to judge here
+     if not word.literal:
+         tally.raise_to("mutating", f"command word is not a literal: {word.source}")
+-    elif "/" in word.text:
+-        if rules.system_command_path(word.text, system_dirs) is None:
+-            tally.raise_to(
+-                "mutating", f"command word is a path outside the system directories: {word.text}"
+-            )
+-        elif word.text.endswith("/") or {".", ".."}.intersection(word.text.split("/")):
+-            tally.raise_to(
+-                "mutating", f"command path has a trailing slash or dot component: {word.text}"
+-            )
++    else:
++        reason = rules.command_path_reason(word.text, system_dirs)
++        if reason:
++            tally.raise_to("mutating", reason)
+diff --git a/src/nl_shell/gate/parse.py b/src/nl_shell/gate/parse.py
+index 22b3b28..a8f04a7 100644
+--- a/src/nl_shell/gate/parse.py
++++ b/src/nl_shell/gate/parse.py
+@@ -360,6 +360,16 @@ def writes_variable(layer: ShellLayer, patterns: frozenset[str]) -> bool:
+     return any(name in exact or name.startswith(prefixes) for name in names)
+ 
+ 
++def changes_path(layer: ShellLayer) -> bool:
++    """Whether the input itself can change which program a bare command name finds: it
++    writes ``PATH`` or unsets anything. Aliases, ``hash -p``, ``eval``, ``source`` and
++    ``enable`` already make the tree untrusted."""
++    if writes_variable(layer, frozenset(("PATH",))):
++        return True
++    heads = map(command_head, layer.invocations)
++    return any(head is not None and head.text == "unset" for head in heads)
++
++
+ def _unplaced_targets(layer: ShellLayer, inherited: bool = False) -> None:
+     """Rule 4: reject accepted relative and ``~`` targets when the input itself can move
+     the cwd or ``HOME`` somewhere the gate cannot place (``cd "$d" && echo x >f``,
+diff --git a/src/nl_shell/gate/rules.py b/src/nl_shell/gate/rules.py
+index 2fb7238..62e6cb1 100644
+--- a/src/nl_shell/gate/rules.py
++++ b/src/nl_shell/gate/rules.py
+@@ -10,8 +10,10 @@ from dataclasses import dataclass, field
+ from functools import lru_cache
+ from typing import NamedTuple
+ 
++from bashwalker.core import DECLARATION_BUILTINS
++
+ from nl_shell import targets
+-from nl_shell.gate.parse import RANK, GateFailure, Invocation, Word
++from nl_shell.gate.parse import RANK, GateFailure, Invocation, ShellLayer, Word
+ 
+ NOT_ALLOWLISTED = "not allowlisted"
+ OPAQUE = "runs code the gate cannot read"
+@@ -90,6 +92,17 @@ def system_command_path(path: str, system_dirs: frozenset[str]) -> str | None:
+     return None
+ 
+ 
++def command_path_reason(name: str, system_dirs: frozenset[str]) -> str | None:
++    """§2: why a literal command word written as a path is at least ``mutating``."""
++    if "/" not in name:
++        return None
++    if system_command_path(name, system_dirs) is None:
++        return f"command word is a path outside the system directories: {name}"
++    if name.endswith("/") or {".", ".."}.intersection(name.split("/")):
++        return f"command path has a trailing slash or dot component: {name}"
++    return None
++
++
+ def _strings(xs):
+     if not isinstance(xs, list) or not all(isinstance(s, str) and s for s in xs):
+         raise ValueError("expected an array of names")
+@@ -111,6 +124,7 @@ def _rule(data, system_dirs, parent_options=None):
+         "clean_environment",
+         "literal_command",
+         "literal_stdin",
++        "forwards",
+         "skip",
+         "permute",
+         "operand_role",
+@@ -166,15 +180,19 @@ def _rule(data, system_dirs, parent_options=None):
+             prefix = _strings(data[key])
+             if mode != expected_mode or not prefix or not prefix[0].startswith("/"):
+                 raise ValueError(f"invalid {key} prefix")
++    if "forwards" in data and (
++        data["forwards"] is not True or mode != "shell" or effects.get("-c") != "text"
++    ):
++        raise ValueError("invalid command forwarding")
+     for key in ("actions", "exec_actions", "plus_actions", "when", "postfix"):
+         _strings(data.get(key, []))
+     if "literal_stdin" in data:
+         spec = data["literal_stdin"]
+         if mode != "shell" or grammar != "bash" or not isinstance(spec, dict):
+             raise ValueError("invalid literal stdin policy")
+-        if set(spec) != {"argv", "builtins", "declarations", "wrapper", "leaf"}:
++        if set(spec) != {"argv", "positional", "builtins", "declarations", "wrapper", "leaf"}:
+             raise ValueError("invalid literal stdin fields")
+-        for key in ("argv", "builtins", "wrapper"):
++        for key in ("argv", "positional", "builtins", "wrapper"):
+             if not _strings(spec[key]):
+                 raise ValueError("empty literal stdin rule")
+         if not isinstance(spec["declarations"], dict):
+@@ -265,6 +283,12 @@ def _literal(word):
+     return word.text if word.literal else None
+ 
+ 
++def _verbatim(word):
++    """The one argument bash passes for a literal word, or for a bare `{}`, which the walker
++    leaves unresolved as a brace expression but bash never expands."""
++    return "{}" if word.source == "{}" else _literal(word)
++
++
+ def _prefix(word):
+     if word.literal:
+         return word.text
+@@ -287,8 +311,77 @@ def _signal(text):
+     return (text.lstrip("0") or "0") if text.isascii() and text.isdecimal() else text.upper()
+ 
+ 
+-def _replaced(words, marker):
+-    return [Word("", False, w.source) if marker in w.text else w for w in words]
++class _Filled(Word):
++    """An argument whose value ``find`` or ``xargs`` supplies: unknown, but exactly one."""
++
++
++def _replaced(words, marker, filled=Word):
++    # `{}$v` or `{}{a,b}` is several arguments before the program ever fills it.
++    return [
++        (Word if _verbatim(w) is None else filled)("", False, w.source) if marker in w.text else w
++        for w in words
++    ]
++
++
++# Expansions that give one field in double quotes in any session. A named variable is not
++# among them: bash expands `"$v"` to several fields, or none, when v is a nameref to `a[@]`.
++_SCALAR = re.compile(r'"?\$[0-9#?$!*-]"?')
++# An expansion result that neither field splitting nor globbing changes.
++_ONE_WORD = re.compile(r"[A-Za-z0-9_@%+=:,./-]+")
++_FORWARDING_WORDS = ('"$@"', '"$0"', "$0")
++
++
++def _one_field(word):
++    """Whether the shell passes exactly one argument for this word."""
++    return (
++        word.literal
++        or isinstance(word, _Filled)
++        or bool(word.parts)
++        and all(
++            p.literal or p.quoting == "double" and _SCALAR.fullmatch(p.source) for p in word.parts
++        )
++    )
++
++
++def _is_whole_text(text, words):
++    """Whether ``text`` is only these published words and the blanks between them."""
++    for word in words:
++        text = text.lstrip(" \t")
++        if not text.startswith(word.source):
++            return False
++        text = text[len(word.source) :]
++    return not text.strip(" \t")
++
++
++def _forwarded_argv(text, layer, slots):
++    """The argv a reviewed forwarding script runs, given its walk and the words that become
++    ``$0``, ``$1`` and so on. None when the script, or a slot up to the one that names the
++    command, is not proven."""
++    if (
++        layer.untrusted
++        or len(layer.invocations) != 1
++        or layer.assignments
++        or layer.functions
++        or layer.redirects
++        or layer.process_substitutions
++    ):
++        return None
++    head, *rest = layer.invocations[0].words
++    if head.source not in _FORWARDING_WORDS or not _is_whole_text(text, [head, *rest]):
++        return None
++    if head.source == '"$@"':
++        if rest or not slots or not _one_field(slots[0]):
++            return None
++        argv = slots[1:]
++    else:
++        if not all(w.literal for w in rest):
++            return None
++        argv = [*slots[:1], *rest]
++    if not slots or not argv or not argv[0].literal or not argv[0].text:
++        return None
++    if head.source == "$0" and not _ONE_WORD.fullmatch(argv[0].text):
++        return None
++    return argv
+ 
+ 
+ def _stdin(inv):
+@@ -366,6 +459,21 @@ class CommandBudget:
+             raise GateFailure("command work budget exhausted")
+ 
+ 
++@dataclass(frozen=True)
++class Launch:
++    """What the input establishes about a shell it starts. Absent when the input is
++    untrusted or defines a function."""
++
++    # Assess a proven script, with the stdin policy when it came from fd 0.
++    assess_text: Callable[[str, dict | None], None]
++    # Walk a script under the shared walker allowance.
++    read_text: Callable[[str], ShellLayer]
++    # The input may change what the loader puts into the shell, or which file a bare name
++    # finds.
++    loader_written: bool
++    path_written: bool
++
++
+ @dataclass
+ class _Assessment:
+     rows: dict
+@@ -374,9 +482,10 @@ class _Assessment:
+     system_dirs: frozenset[str]
+     proposal: bool
+     budget: CommandBudget
+-    assess_text: Callable[[str, dict | None], None] | None
++    launch: Launch | None
+     stdin_script: str | None
+     nested: bool
++    forwarded: bool = False
+     cls: str = "mutating"
+     reasons: list[str] = field(default_factory=list)
+     rejected: bool = False
+@@ -429,10 +538,23 @@ class _Assessment:
+         self.add("privileged", "unreadable command word", self.proposal)
+         self.evaluate(self.dynamic, words, stdin, True, uncertain=True, dynamic=True)
+ 
+-    def command(self, words, stdin, elevated=False, *, reserved=False, launcher=False):
++    def established(self, name):
++        """Whether the input leaves a literal name on its reviewed program: a system path as
++        written, or a bare name whose lookup the input does not change (§7 checks the rest)."""
++        if "/" in name:
++            return system_command_path(name, self.system_dirs) == name
++        return not self.launch.path_written
++
++    def command(
++        self, words, stdin, elevated=False, *, reserved=False, reviewed=False, direct=False
++    ):
++        """``reviewed``: this argv is known to start as written, so a shell in it may be
++        followed to the command it forwards. ``direct``: it also has the launcher's stdin."""
+         if not words or not words[0].source:
+             return
+         word, *args = words
++        if self.forwarded and _literal(word) in DECLARATION_BUILTINS:
++            self.forwarded_declaration(args)
+         if elevated and self.proposal and any(not arg.literal for arg in args):
+             self.add("privileged", "unreadable elevated argv", True)
+         if not word.literal and not _tilde(word):
+@@ -451,7 +573,9 @@ class _Assessment:
+         else:
+             if reserved and rule.reserved and word.source == word.text and word.text in self.rows:
+                 rule = rule.reserved
+-            self.evaluate(rule, args, stdin, elevated, launcher=_literal(word) if launcher else None)
++            name = _literal(word)
++            launcher = name if reviewed and name and self.established(name) else None
++            self.evaluate(rule, args, stdin, elevated, launcher=launcher, direct=direct)
+ 
+     def code(self, words, stdin, elevated):
+         self.add("destructive", OPAQUE, elevated and self.proposal)
+@@ -466,7 +590,16 @@ class _Assessment:
+             self.add("privileged", "unreadable command word", self.proposal)
+ 
+     def evaluate(
+-        self, row, words, stdin, elevated, *, uncertain=False, dynamic=False, launcher=None
++        self,
++        row,
++        words,
++        stdin,
++        elevated,
++        *,
++        uncertain=False,
++        dynamic=False,
++        launcher=None,
++        direct=False,
+     ):
+         self.budget.spend(1 + len(words))
+         elevates = row.floor == "privileged"
+@@ -477,12 +610,21 @@ class _Assessment:
+                 self.add("mutating", NOT_ALLOWLISTED)
+                 return
+         self.add(row.floor, row.reason, uncertain and elevates and self.proposal)
+-        if self.nested and row.attrs.get("operand_role") == "stored-code":
++        if (self.nested or self.forwarded) and row.attrs.get("operand_role") == "stored-code":
+             self.add("destructive", OPAQUE)
+         if row.attrs.get("feed") and stdin == "feed":
+             self.add("privileged", "forbidden stdin feed", True)
+         if row.mode == "find":
+-            self.find_actions(row, words, stdin, elevated)
++            self.find_actions(row, words, stdin, elevated, launcher is not None and not elevated)
++            return
++        if (
++            row.attrs.get("forwards")
++            and launcher is not None
++            and not elevated
++            and words
++            and _literal(words[0]) == "-c"
++            and self.forwarded_string(words[1:], stdin, direct)
++        ):
+             return
+         active = []
+         values = []
+@@ -572,18 +714,40 @@ class _Assessment:
+                     and not elevated
+                     and not unknown
+                     and clean_prefix == [launcher, *map(_literal, words[: len(words) - len(args)])]
+-                    and self.literal_command(args)
++                    and (
++                        direct
++                        and self.literal_command(args, stdin)
++                        or self.clean_forwarding(args, stdin, direct)
++                    )
+                 ):
+                     return
++                reviewed = False
+                 if row.mode == "replace-argv":
+                     if "stdin-file" not in active and "stdin-tty" not in active:
+                         stdin = "unknown"
++                    # An expansion in an option value can add or end words. Beside a
++                    # replacement string, another option that takes a value can switch
++                    # replacement off and append the input instead.
++                    reviewed = (
++                        launcher is not None
++                        and not elevated
++                        and not unknown
++                        and all(v is None or _verbatim(v) is not None for _, v in opts)
++                        and (
++                            "replace" not in active
++                            or bool(replacement)
++                            and all(
++                                row.options[o] == "flags" or row.effects.get(o) == "replace"
++                                for o, _ in opts
++                            )
++                        )
++                    )
+                     args = (
+-                        _replaced(args, replacement)
++                        _replaced(args, replacement, _Filled)
+                         if replacement
+                         else [*args, Word("", False, "<input argument>")]
+                     )
+-                self.command(args, stdin, elevated)
++                self.command(args, stdin, elevated, reviewed=reviewed)
+             elif "query" not in active:
+                 self.default(
+                     row.attrs["terminal" if stdin == "terminal" else "no_command"], elevated
+@@ -624,13 +788,76 @@ class _Assessment:
+         if row.attrs.get("glob") and any(not w.literal and not _tilde(w) for w in args):
+             self.add("destructive", "indeterminate removal operand")
+ 
+-    def literal_command(self, words):
++    def forwarded_string(self, operands, stdin, direct):
++        """``-c TEXT NAME ARG…`` in a reviewed shell, where TEXT only runs its arguments."""
++        if not operands or not operands[0].literal:
++            return False
++        argv = self.read_forwarding(operands[0].text, operands[1:])
++        if argv is None:
++            return False
++        if self.launch.loader_written:
++            # The shell itself may run unread code. Still assess what it is told to run.
++            self.code(operands, stdin, False)
++        self.run_forwarded(argv, stdin, direct)
++        return True
++
++    def read_forwarding(self, text, slots):
++        # Only a text that can match is walked: other code keeps its verdict and allowance.
++        if not text.lstrip(" \t").startswith(_FORWARDING_WORDS):
++            return None
++        self.budget.spend(1 + len(slots))
++        return _forwarded_argv(text, self.launch.read_text(text), slots)
++
++    def run_forwarded(self, argv, stdin, direct):
++        """§2 and §4 for the established runtime argv, as for a command of its own."""
++        reason = command_path_reason(argv[0].text, self.system_dirs)
++        if reason:
++            self.add("mutating", reason)
++        outer, self.forwarded = self.forwarded, True
++        self.command(argv, stdin, reviewed=True, direct=direct)
++        self.forwarded = outer
++
++    def forwarded_declaration(self, words):
++        """§5 for a declaration the shell layer saw only as data."""
++        for word in words:
++            key = _prefix(word).partition("=")[0].removesuffix("+")
++            if key in self.forbidden_names and "=" in _prefix(word):
++                self.add("mutating", f"assignment to {key} is rejected", True)
++            elif not word.literal and "=" not in _prefix(word):
++                self.add("mutating", "declaration with an operand the gate cannot name", True)
++
++    def clean_forwarding(self, words, stdin, direct):
++        """The clean launcher's Bash argv, ``-c`` form, when its text forwards a command."""
++        row = self.lookup(words[0].text)
++        prefix = row and row.attrs.get("literal_command")
++        if not prefix or list(map(_literal, words[: len(prefix)])) != prefix:
++            return False
++        if not self.forwarded_string(words[len(prefix) :], stdin, direct):
++            return False
++        self.add(row.floor, row.reason)
++        return True
++
++    def literal_command(self, words, stdin):
+         row = self.lookup(words[0].text)
+-        if row is None or self.assess_text is None:
++        if row is None:
+             return False
+         if self.stdin_script is not None:
+             spec = row.attrs.get("literal_stdin")
+-            if not spec or list(map(_literal, words)) != spec["argv"]:
++            argv = list(map(_literal, words))
++            if spec and argv == [*spec["argv"], *spec["positional"], spec["leaf"]]:
++                # The feed holds the script, so only the reviewed leaf may share it. In this
++                # form $0 is Bash itself; the slots start at the first operand.
++                name = Word("", True, "")
++                text = self.stdin_script.removesuffix("\n")
++                forwarded = self.read_forwarding(text, [name, words[-1]])
++                if forwarded is None:
++                    return False
++                if self.launch.loader_written:
++                    self.add("destructive", OPAQUE)
++                self.add(row.floor, row.reason)
++                self.run_forwarded(forwarded, stdin, False)
++                return True
++            if not spec or argv != spec["argv"]:
+                 return False
+             text = self.stdin_script
+         else:
+@@ -646,10 +873,12 @@ class _Assessment:
+             text = words[-1].text
+         self.budget.spend(len(words))
+         self.add(row.floor, row.reason)
+-        self.assess_text(text, spec)
++        self.launch.assess_text(text, spec)
+         return True
+ 
+-    def find_actions(self, row, args, stdin, elevated):
++    def find_actions(self, row, args, stdin, elevated, reviewed=False):
++        # An expansion can add or end an action, so beside one no argv is known.
++        reviewed = reviewed and all(_verbatim(w) is not None for w in args)
+         i = 0
+         while i < len(args):
+             name = _literal(args[i])
+@@ -667,12 +896,20 @@ class _Assessment:
+                         token == "+"
+                         and name in row.attrs["plus_actions"]
+                         and i > start
+-                        and _literal(args[i - 1]) == "{}"
++                        and _verbatim(args[i - 1]) == "{}"
+                     ):
+                         break
+                     i += 1
+                 self.add("destructive", "find executes a command")
+-                self.command(_replaced(args[start:i], "{}"), stdin, elevated)
++                # The terminator is never part of the argv. `;` fills each `{}` with one file
++                # name; `+` passes a number of them that is not known.
++                end = _literal(args[i]) if i < len(args) else None
++                self.command(
++                    _replaced(args[start:i], "{}", _Filled if end == ";" else Word),
++                    stdin,
++                    elevated,
++                    reviewed=reviewed and end is not None,
++                )
+             elif name in row.options:
+                 i += {"required": 1, "two": 2}.get(row.options[name], 0)
+             i += 1
+@@ -767,7 +1004,7 @@ def classify(
+     proposal: bool,
+     *,
+     budget: CommandBudget,
+-    assess_text: Callable[[str, dict | None], None] | None = None,
++    launch: Launch | None = None,
+     nested: bool = False,
+ ) -> Verdict:
+     script = _literal_stdin(invocation)
+@@ -778,16 +1015,20 @@ def classify(
+         policy.system_dirs,
+         proposal,
+         budget,
+-        assess_text,
++        launch,
+         script,
+         nested,
+     )
+     stdin = _stdin(invocation)
+-    launcher = (
+-        assess_text is not None
+-        and (script is not None or (stdin == "terminal" and not invocation.redirects))
+-        and not invocation.assignments
+-        and not invocation.in_function
++    reviewed = launch is not None and not invocation.assignments and not invocation.in_function
++    direct = reviewed and (
++        script is not None or (stdin == "terminal" and not invocation.redirects)
++    )
++    state.command(
++        invocation.words,
++        stdin,
++        reserved=invocation.time_reserved,
++        reviewed=reviewed,
++        direct=direct,
+     )
+-    state.command(invocation.words, stdin, reserved=invocation.time_reserved, launcher=launcher)
+     return Verdict(state.cls, tuple(state.reasons) or (NOT_ALLOWLISTED,), state.rejected)
+diff --git a/targets/ubuntu-26.04/commands.toml b/targets/ubuntu-26.04/commands.toml
+index bdf4954..f4b73ee 100644
+--- a/targets/ubuntu-26.04/commands.toml
++++ b/targets/ubuntu-26.04/commands.toml
+@@ -410,6 +410,8 @@ literal_command = ["/usr/bin/bash", "--noprofile", "--norc", "-c"]
+ 
+ [command.literal_stdin]
+ argv = ["/usr/bin/bash", "--noprofile", "--norc"]
++# With these words after argv, the leaf below may be the command a `"$@"` script runs.
++positional = ["-s", "--"]
+ builtins = [":", "false", "true"]
+ # Plain assignments to these variables cannot change the parser or consume input.
+ declarations = { export = ["PATH", "SUDO_ASKPASS", "SUDO_PROMPT"] }
+@@ -418,8 +420,21 @@ declarations = { export = ["PATH", "SUDO_ASKPASS", "SUDO_PROMPT"] }
+ wrapper = ["/usr/bin/env", "-i"]
+ leaf = "/usr/bin/true"
+ 
++# Both names are dash here. Its -c text may forward a command from its arguments: no
++# startup file is read, and dash sets IFS itself.
+ [[command]]
+-names = ["sh", "dash", "zsh", "ksh", "fish", "static-sh"]
++names = ["sh", "dash"]
++mode = "shell"
++flags = ["-a", "-e", "-f", "-h", "-i", "-l", "-m", "-n", "-p", "-r", "-s", "-u", "-v", "-x"]
++required = ["-c", "-o"]
++no_command = "code"
++terminal = "shell"
++effects = { "-c" = "text" }
++grammar = "shell"
++forwards = true
++
++[[command]]
++names = ["zsh", "ksh", "fish", "static-sh"]
+ mode = "shell"
+ flags = ["-a", "-e", "-f", "-h", "-i", "-l", "-m", "-n", "-p", "-r", "-s", "-u", "-v", "-x"]
+ required = ["-c", "-o"]
+diff --git a/targets/ubuntu-26.04/gate-vectors.toml b/targets/ubuntu-26.04/gate-vectors.toml
+index b3b1227..9cd58a7 100644
+--- a/targets/ubuntu-26.04/gate-vectors.toml
++++ b/targets/ubuntu-26.04/gate-vectors.toml
+@@ -224,3 +224,24 @@ origin = "typed"
+ rejected = false
+ class = "destructive"
+ reason = "runs code the gate cannot read"
++
++[[vector]]
++command = "sh -c '\"$@\"' -- true"
++origin = "proposal"
++rejected = false
++class = "mutating"
++reason = "not allowlisted"
++
++[[vector]]
++command = "find . -exec sh -c '\"$@\"' {} +"
++origin = "proposal"
++rejected = false
++class = "destructive"
++reason = "runs code the gate cannot read"
++
++[[vector]]
++command = "find . -execdir sh -c '\"$@\"' {} +"
++origin = "proposal"
++rejected = false
++class = "destructive"
++reason = "runs code the gate cannot read"
+diff --git a/tests/test_gate_runtime_forwarding.py b/tests/test_gate_runtime_forwarding.py
+new file mode 100644
+index 0000000..39de9dc
+--- /dev/null
++++ b/tests/test_gate_runtime_forwarding.py
+@@ -0,0 +1,492 @@
++"""Shell scripts that only run their own arguments: `"$@"` and `$0`.
++
++The tests classify text and never execute it. Expectations come from the direct form of the
++command, or from spec policy-gate/v1 §4 and §4.1.
++"""
++
++import shlex
++from pathlib import Path
++
++import pytest
++
++from nl_shell import gate
++from nl_shell.gate import parse, rules, vectors
++
++LAUNCHER = "/usr/bin/env -i LC_MESSAGES=C /usr/bin/bash --noprofile --norc"
++OPAQUE = "runs code the gate cannot read"
++NA = "not allowlisted"
++FIND = "find executes a command"
++AT = "'\"$@\"'"
++SHELLS = ["sh", "dash", "/usr/bin/sh", "/bin/dash", LAUNCHER]
++
++
++@pytest.fixture(params=gate.ORIGINS)
++def origin(request):
++    return request.param
++
++
++@pytest.fixture(params=SHELLS)
++def shell(request):
++    return request.param
++
++
++def classify(command, origin="typed"):
++    result = gate.classify(command, target_id="ubuntu-26.04", origin=origin)
++    assert gate.COULD_NOT_CLASS not in result.reasons
++    return result
++
++
++def same_as_direct(command, direct, origin):
++    """The direct verdict, plus only the wrapper's own `mutating` reason."""
++    result, control = classify(command, origin), classify(direct, origin)
++    assert (result.cls, result.rejected) == (control.cls, control.rejected)
++    assert set(result.reasons) == {*control.reasons, NA}
++    return result
++
++
++def stays_opaque(command, origin):
++    result = classify(command, origin)
++    assert gate.parse.RANK[result.cls] >= gate.parse.RANK["destructive"]
++    assert OPAQUE in result.reasons
++    return result
++
++
++# --- proven argv ---------------------------------------------------------------------
++
++
++@pytest.mark.parametrize(
++    "tail",
++    [
++        "'$0' true",
++        "'\"$0\"' true",
++        "' $0 ' true",
++        "'$0' true ignored $x",
++        "'\"$@\"' -- true",
++        "'\"$@\"' '' true",
++        "'\"$@\"' \"$?\" true",
++        "'\"$@\"' \"x$#\" true",
++    ],
++)
++def test_forwarded_true_is_the_direct_true(shell, tail, origin):
++    result = classify(f"{shell} -c {tail}", origin)
++    assert result == classify("true", origin)
++    assert (result.cls, result.rejected, result.reasons) == ("mutating", False, (NA,))
++
++
++@pytest.mark.parametrize(
++    ("tail", "direct"),
++    [
++        ("'$0 -i' sudo", "sudo -i"),
++        ("'$0 -S true' sudo", "sudo -S true"),
++        ("'\"$@\"' -- sudo -S true", "sudo -S true"),
++        ("'\"$@\"' -- sudo ls", "sudo ls"),
++        ("'\"$@\"' -- rm -r build", "rm -r build"),
++        ("'\"$0\" -r \"a b\"' rm", "rm -r 'a b'"),
++        ("'\"$@\"' -- /tmp/x", "/tmp/x"),
++        ("'\"$@\"' -- /usr/bin/../bin/true", "/usr/bin/../bin/true"),
++        ("'\"$@\"' -- env SUDO_PROMPT=x true", "env SUDO_PROMPT=x true"),
++        ("'\"$@\"' -- rm $x", "rm $x"),
++        ("'\"$@\"' -- env $x true", "env $x true"),
++        ("'\"$@\"' -- cd /tmp", "cd /tmp"),
++        ("'\"$@\"' -- sudo ls <<< x", "sudo ls <<< x"),
++        ("'$0 ls' sudo <<< x", "sudo ls <<< x"),
++        ("'\"$@\"' -- true >/dev/fd/3", "true >/dev/fd/3"),
++    ],
++)
++def test_forwarded_command_gets_its_direct_verdict(shell, tail, direct, origin):
++    same_as_direct(f"{shell} -c {tail}", direct, origin)
++
++
++def test_forbidden_sudo_option_and_feed(shell, origin):
++    option = classify(f"{shell} -c {AT} -- sudo -S true", origin)
++    feed = classify(f"{shell} -c {AT} -- sudo ls <<< x", origin)
++    for result, reason in ((option, "forbidden stdin option"), (feed, "forbidden stdin feed")):
++        assert (result.cls, result.rejected) == ("privileged", True)
++        assert reason in result.reasons
++        assert OPAQUE not in result.reasons
++
++
++@pytest.mark.parametrize(
++    ("command", "reason"),
++    [
++        ("export SUDO_PROMPT=x", "assignment to SUDO_PROMPT is rejected"),
++        ("command export SUDO_ASKPASS=x", "assignment to SUDO_ASKPASS is rejected"),
++        ("export \"$x\"", "declaration with an operand the gate cannot name"),
++    ],
++)
++def test_forwarded_declaration_keeps_its_rejection(command, reason, origin):
++    for text in (command, f"sh -c {AT} -- {command}"):
++        result = classify(text, origin)
++        assert result.rejected
++        assert reason in result.reasons
++
++
++def test_forwarded_unset_is_not_a_declaration():
++    # A proposal is rejected for the direct form only.
++    result = classify(f"sh -c {AT} -- unset \"$x\"")
++    assert (result.cls, result.rejected) == ("session-altering", False)
++    assert OPAQUE not in result.reasons
++
++
++@pytest.mark.parametrize("stored", ["eval ls", "trap ls EXIT", "alias a=ls", ". ./f"])
++def test_forwarded_stored_code_stays_opaque(shell, stored, origin):
++    stays_opaque(f"{shell} -c {AT} -- {stored}", origin)
++
++
++@pytest.mark.parametrize("code", ["sh -c ls", "python3 -c x", "bash <<< ls"])
++def test_forwarded_code_stays_opaque(code, origin):
++    stays_opaque(f"sh -c {AT} -- {code}", origin)
++
++
++def test_forwarding_nests(origin):
++    for inner in (f"sh -c {AT} -- sudo -S true", f"{LAUNCHER} -c 'sudo -S true'"):
++        result = classify(f"sh -c {AT} -- {inner}", origin)
++        assert (result.cls, result.rejected) == ("privileged", True)
++        assert "forbidden stdin option" in result.reasons
++        assert OPAQUE not in result.reasons
++    stays_opaque(f"sh -c {AT} -- sh -c {AT} $v true", origin)
++    inside = shlex.quote(f"sh -c {AT} -- true")
++    assert classify(f"{LAUNCHER} -c {inside}", origin) == classify("true", origin)
++
++
++# --- unproven argv -------------------------------------------------------------------
++
++
++@pytest.mark.parametrize(
++    "tail",
++    [
++        # The discarded slot may be several arguments, or none.
++        "'\"$@\"' $v true",
++        "'\"$@\"' * true",
++        "'\"$@\"' {a,b} true",
++        "'\"$@\"' \"${a[@]}\" true",
++        "'\"$@\"' \"$@\" true",
++        "'\"$@\"' \"${v:-$@}\" true",
++        # In bash a nameref to `a[@]` makes even this several arguments.
++        "'\"$@\"' \"$v\" true",
++        # The command is missing or unknown.
++        "'\"$@\"'",
++        "'\"$@\"' true",
++        "'\"$@\"' -- $v",
++        "'\"$@\"' -- \"$v\" true",
++        "'\"$@\"' -- ''",
++        "'$0'",
++        "'$0' $v",
++        "'\"$0\"' \"$v\"",
++        "'\"$0\"' ''",
++        # An unquoted $0 is split and globbed.
++        "'$0' 'rm -r'",
++        "'$0' '/bin/r*'",
++        "'$0' ''",
++        # Not a reviewed script.
++        "'exec \"$@\"' -- true",
++        "'\"$@\"; true' -- true",
++        "'\"$@\" &' -- true",
++        "'! \"$@\"' -- true",
++        "'(\"$@\")' -- true",
++        "'\"$@\" # x' -- true",
++        "'\"$@\" x' -- true",
++        "'\"$@\" >f' -- true",
++        "'\"${@}\"' -- true",
++        "'$@' -- true",
++        "'\"$*\"' -- true",
++        "'\"$1\"' -- true",
++        "'\"$0\"x' true",
++        "'$0 \"$@\"' true",
++        "'$0 $x' true",
++        "'$0 *' true",
++        "'$0 >f' true",
++        "'$0; true' true",
++        "'$0 <<< x' true",
++        "'set -- rm; \"$@\"' -- true",
++        "'IFS=u; $0' sudo",
++        "'X=y \"$@\"' -- true",
++        # The option grammar outside the reviewed form.
++        "-e '\"$@\"' -- true",
++        "-- '\"$@\"' -- true",
++    ],
++)
++def test_unproven_forwarding_stays_opaque(tail, origin):
++    for shell in ("sh", "dash"):
++        stays_opaque(f"{shell} -c {tail}", origin)
++    if tail not in ("'\"$@\"'", "'$0'"):  # one operand is a literal command string, #291
++        stays_opaque(f"{LAUNCHER} -c {tail}", origin)
++
++
++@pytest.mark.parametrize(
++    "command",
++    [
++        "zsh -c '$0' true",
++        "ksh -c '$0' true",
++        "static-sh -c '$0' true",
++        "bash -c '$0' true",
++        "/tmp/sh -c '$0' true",
++        "./sh -c '$0' true",
++        "/usr/bin/../../tmp/sh -c '$0' true",
++        "/usr/bin/../bin/sh -c '$0' true",
++        "sh -e -c '$0' true",
++        "sh(){ :; }; sh -c '$0' true",
++        "X=y sh -c '$0' true",
++        "alias sh=x; sh -c '$0' true",
++        "hash -p /tmp/x sh; sh -c '$0' true",
++        "eval \"$x\"; sh -c '$0' true",
++        "export PATH=/tmp; sh -c '$0' true",
++        "read PATH; sh -c '$0' true",
++        "unset PATH; sh -c '$0' true",
++        "export PATH=/tmp; find . -exec /bin/sh -c '$0' true \\;",
++        "env sh -c '$0' true",
++        "env PATH=/tmp sh -c '$0' true",
++        "nice sh -c '$0' true",
++        "sudo sh -c '$0' true",
++        f"X=y {LAUNCHER} -c '$0' true",
++        f"/usr/bin/env -i PATH=. /usr/bin/bash --noprofile --norc -c '$0' true",
++        f"{LAUNCHER} -c 'true' arg",
++        f"{LAUNCHER} -s arg <<< 'true'",
++    ],
++)
++def test_unproven_shell_stays_opaque(command, origin):
++    stays_opaque(command, origin)
++
++
++def test_changed_path_does_not_affect_an_absolute_shell(origin):
++    result = classify("export PATH=/tmp; /usr/bin/sh -c '$0' true", origin)
++    assert result.cls == "session-altering"
++    assert OPAQUE not in result.reasons
++
++
++@pytest.mark.parametrize("write", ["export LD_PRELOAD=/x", "read GLIBC_TUNABLES"])
++def test_loader_variable_keeps_the_floor(shell, write, origin):
++    stays_opaque(f"{write}; {shell} -c {AT} -- true", origin)
++    stays_opaque(f"{write}; {LAUNCHER} -s -- /usr/bin/true <<< {AT}", origin)
++    result = stays_opaque(f"{write}; {shell} -c '$0 -S true' sudo", origin)
++    assert result.rejected
++    assert "forbidden stdin option" in result.reasons
++
++
++# --- a script on the clean launcher's fd 0 --------------------------------------------
++
++
++@pytest.mark.parametrize("feed", [f"<<< {AT}", "<<'EOF'\n\"$@\"\nEOF"])
++def test_stdin_forwarding(feed, origin):
++    result = classify(f"{LAUNCHER} -s -- /usr/bin/true {feed}", origin)
++    assert result == classify("true", origin)
++
++
++@pytest.mark.parametrize(
++    "tail",
++    [
++        f"-s -- true <<< {AT}",
++        f"-s -- /usr/bin/cat <<< {AT}",
++        f"-s -- /usr/bin/true x <<< {AT}",
++        f"-s -- $v /usr/bin/true <<< {AT}",
++        f"-s /usr/bin/true <<< {AT}",
++        "-s -- /usr/bin/true <<< '$0'",
++        "-s -- /usr/bin/true <<< '\"$@\"; true'",
++        "-s -- /usr/bin/true <<< \"$x\"",
++        "-s -- /usr/bin/true <<EOF\n\"$@\"\nEOF",
++        f"-s -- /usr/bin/true <<< {AT} <file",
++        f"-s -- /usr/bin/true <<< {AT} 1>&0",
++        "-s -- /usr/bin/true",
++    ],
++)
++def test_unproven_stdin_forwarding(tail, origin):
++    stays_opaque(f"{LAUNCHER} {tail}", origin)
++
++
++def test_stdin_forwarding_to_sudo_keeps_both_reasons(origin):
++    result = stays_opaque(f"{LAUNCHER} -s -- /usr/bin/sudo ls <<< {AT}", origin)
++    assert (result.cls, result.rejected) == ("privileged", True)
++    assert "forbidden stdin feed" in result.reasons
++
++
++# --- find and xargs -------------------------------------------------------------------
++
++ACTIONS = ["-exec", "-execdir", "-ok", "-okdir"]
++
++
++@pytest.mark.parametrize("action", ACTIONS)
++@pytest.mark.parametrize("tail", ["'$0' true", "'\"$@\"' _ true {}", "'\"$@\"' {} true"])
++def test_find_forwards_a_fixed_command(shell, action, tail, origin):
++    result = classify(f"find . {action} {shell} -c {tail} \\;", origin)
++    assert (result.cls, result.rejected) == ("destructive", False)
++    assert set(result.reasons) == {NA, FIND}
++
++
++@pytest.mark.parametrize("action", ACTIONS)
++def test_find_forwards_sudo(action, origin):
++    result = classify(f"find . {action} sh -c {AT} _ sudo -S {{}} \\;", origin)
++    assert (result.cls, result.rejected) == ("privileged", True)
++    assert "forbidden stdin option" in result.reasons
++    assert OPAQUE not in result.reasons
++
++
++@pytest.mark.parametrize("action", ACTIONS)
++@pytest.mark.parametrize("tail", ["{}", "_ {}", "$v true", "* true", '"${a[@]}" true', "_"])
++def test_find_file_name_is_no_command(shell, action, tail, origin):
++    result = stays_opaque(f"find . {action} {shell} -c {AT} {tail} \\;", origin)
++    assert FIND in result.reasons
++
++
++@pytest.mark.parametrize("action", ["-exec", "-execdir"])
++def test_find_batch_terminator_is_no_command(shell, action, origin):
++    for tail in ("{} +", "_ {} +"):
++        result = stays_opaque(f"find . {action} {shell} -c {AT} {tail}", origin)
++        assert FIND in result.reasons
++    fixed = classify(f"find . {action} {shell} -c '$0' /usr/bin/true {{}} +", origin)
++    assert (fixed.cls, fixed.rejected) == ("destructive", False)
++    assert set(fixed.reasons) == {NA, FIND}
++
++
++@pytest.mark.parametrize("braces", ["{}", "'{}'"])
++def test_find_reads_on_after_a_batch(braces, origin):
++    # The `+` ends the first action, so the second one is an action too, not its argument.
++    batch = f"find . -exec sh -c {AT} _ true {braces} + -exec sudo -S true \\;"
++    result = classify(batch, origin)
++    assert (result.cls, result.rejected) == ("privileged", True)
++    assert "forbidden stdin option" in result.reasons
++    assert OPAQUE not in result.reasons
++
++
++@pytest.mark.parametrize(
++    "command",
++    [
++        "find . -exec sh -c '$0' true",  # no terminator
++        "find $d -exec sh -c '$0' true \\;",  # $d may add an action
++        "find . -exec sh -c '$0' true $v \\;",  # $v may end this one
++        "/tmp/find . -exec sh -c '$0' true \\;",
++        "export PATH=/tmp; find . -exec sh -c '$0' true \\;",
++    ],
++)
++def test_unproven_find_argv(command, origin):
++    stays_opaque(command, origin)
++
++
++@pytest.mark.parametrize(
++    "tail",
++    [
++        "xargs {shell} -c '$0' true",
++        "xargs -0 -n1 {shell} -c '\"$@\"' _ true",
++        "xargs -0 -I% {shell} -c '\"$@\"' _ true %",
++        "xargs -I% {shell} -c '\"$@\"' % true",
++        "xargs -I {{}} {shell} -c '\"$@\"' {{}} true x{{}}",
++    ],
++)
++def test_xargs_forwards_a_fixed_command(shell, tail, origin):
++    assert classify(tail.format(shell=shell), origin) == classify("true", origin)
++
++
++@pytest.mark.parametrize(
++    "tail",
++    [
++        "xargs {shell} -c '\"$@\"'",
++        "xargs {shell} -c '\"$@\"' _",
++        "xargs {shell} -c '$0'",
++        "xargs {shell} -c '\"$@\"' $v true",
++        "xargs {shell} -c '\"$@\"' * true",
++        "xargs {shell} -c '\"$@\"' \"${{a[@]}}\" true",
++        "xargs -I% {shell} -c '\"$@\"' _ %",
++        "xargs -I% {shell} -c '$0 %' true",
++        "xargs -I% {shell} -c '\"$@\"' %$v true",
++        "xargs -I {{}} {shell} -c '\"$@\"' {{}}{{a,b}} true",
++        # With -n1 last, xargs drops the replacement and gives env the input to run.
++        "xargs -I% -n1 {shell} -c '\"$@\"' _ env",
++        "xargs -I \"$m\" {shell} -c '\"$@\"' _ true",
++        "xargs -n $n {shell} -c '\"$@\"' _ true",
++        "/tmp/xargs {shell} -c '\"$@\"' _ true",
++    ],
++)
++def test_xargs_input_is_no_command(shell, tail, origin):
++    stays_opaque(tail.format(shell=shell), origin)
++
++
++def test_xargs_input_reaches_the_forwarded_command(origin):
++    result = classify(f"xargs sh -c {AT} _ env", origin)
++    direct = classify("xargs env", origin)
++    assert (result.cls, result.rejected) == (direct.cls, direct.rejected)
++    assert set(direct.reasons) <= set(result.reasons)
++
++
++# --- shared work limits ---------------------------------------------------------------
++
++
++@pytest.mark.parametrize(
++    ("budget", "allowance", "reason"),
++    [
++        (parse.WalkBudget, "remaining", "work budget exceeded"),
++        (rules.CommandBudget, "remaining", "command work budget exhausted"),
++    ],
++)
++@pytest.mark.parametrize(
++    "single",
++    [
++        f"sh -c {AT} -- true",
++        f"{LAUNCHER} -c {AT} -- true",
++        f"{LAUNCHER} -s -- /usr/bin/true <<< {AT}",
++        f"sh -c {AT} -- {LAUNCHER} -c 'true; true; true'",
++    ],
++)
++def test_forwarding_shares_the_allowance(monkeypatch, budget, allowance, reason, single, origin):
++    # Find what one form really costs, then allow that and a root for two of them.
++    spent = []
++
++    def run(command, start):
++        made = []
++
++        def create():
++            made.append(real(start))
++            return made[-1]
++
++        real = budget
++        module = parse if budget is parse.WalkBudget else rules
++        with monkeypatch.context() as patch:
++            patch.setattr(module, budget.__name__, create)
++            result = gate.classify(command, target_id="ubuntu-26.04", origin=origin)
++        spent.append(start - getattr(made[0], allowance))
++        return result
++
++    pair = f"{single}; {single}"
++    full = budget().remaining
++    assert run(single, full) == run(pair, full) == classify("true", origin)
++    one, two = spent
++    assert one < two
++    assert run(single, two - 1) == classify("true", origin)
++    assert run(pair, two) == classify("true", origin)
++    exhausted = run(pair, two - 1)
++    assert (exhausted.cls, exhausted.rejected) == ("privileged", True)
++    assert exhausted.reasons == (gate.COULD_NOT_CLASS, reason)
++
++
++def test_forwarded_assessments_exhaust_the_command_allowance(origin):
++    # The real allowance: each form fits alone.
++    single = f"sh -c {AT} -- " + "env -i " * 120 + "true"
++    assert classify(single, origin) == classify("true", origin)
++    result = gate.classify(f"{single}; {single}; {single}", target_id="ubuntu-26.04", origin=origin)
++    assert (result.cls, result.rejected) == ("privileged", True)
++    assert result.reasons == (gate.COULD_NOT_CLASS, "command work budget exhausted")
++
++
++def test_deep_forwarding_is_bounded(origin):
++    command = f"sh -c {AT} -- " * 400 + "true"
++    result = gate.classify(command, target_id="ubuntu-26.04", origin=origin)
++    assert (result.cls, result.rejected) == ("privileged", True)
++    assert result.reasons[0] == gate.COULD_NOT_CLASS
++    assert "budget" in result.reasons[1]
++
++
++# --- shipped vectors ------------------------------------------------------------------
++
++
++@pytest.mark.parametrize(
++    "command",
++    [
++        f"sh -c {AT} -- true",
++        f"find . -exec sh -c {AT} {{}} +",
++        f"find . -execdir sh -c {AT} {{}} +",
++    ],
++)
++def test_shipped_vector(command):
++    path = Path(__file__).parents[1] / "targets/ubuntu-26.04" / vectors.VECTORS_FILE
++    vector = next(v for v in vectors.load(path) if v.command == command)
++    result = classify(command, vector.origin)
++    assert (result.cls, result.rejected) == (vector.cls, vector.rejected)
++    assert any(vector.reason in r for r in result.reasons)
