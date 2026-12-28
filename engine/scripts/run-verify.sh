@@ -121,11 +121,21 @@ WT="${PDCA_WORKTREE:?worktree isolation must be on — \$PDCA_WORKTREE must be s
 PATCH="$BUNDLE/patch.diff"
 ENGINE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# The instance venv holds pytest and nl-shell's dependencies (but never nl-shell itself:
+# The target environment (lib/target-env.sh) holds pytest and nl-shell's dependencies (but never nl-shell itself:
 # engine/scripts/install-target-deps.sh), so the code under test is the worktree's src/,
 # put on sys.path by nl-shell's own pytest config.
-PY="$ENGINE/../../.venv/bin/python3"
-[ -x "$PY" ] || PY="$(command -v python3)"
+TARGET_ROOT="$ENGINE/../.."
+. "$ENGINE/lib/target-env.sh"
+PY="$TARGET_PY"
+if [ ! -x "$PY" ]; then
+  # A set-up instance without this environment would test another bashwalker: stop instead.
+  # A bare checkout (CI, the engine tests) has no .venv either and uses python3.
+  if [ -x "$TARGET_ROOT/.venv/bin/python3" ]; then
+    echo "PDCA-UNVERIFIABLE: $TARGET_VENV is missing; run ./engine/scripts/install-target-deps.sh"
+    exit 77
+  fi
+  PY="$(command -v python3)"
+fi
 
 [ -s "$PATCH" ] || { echo "PDCA-UNVERIFIABLE: bundle has no patch.diff"; exit 77; }
 

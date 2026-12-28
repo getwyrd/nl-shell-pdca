@@ -25,7 +25,7 @@ SUITE = INSTANCE / "engine" / "scripts" / "run-suite.sh"
 
 
 def _script_python() -> str:
-    venv = INSTANCE / ".venv" / "bin" / "python3"
+    venv = INSTANCE / ".venv-bashwalker-0.3.0" / "bin" / "python3"
     return str(venv) if venv.exists() else shutil.which("python3") or "python3"
 
 
