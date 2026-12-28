@@ -204,3 +204,43 @@ No delta warranted. The recurring runner, sizing, criteria and evidence gaps alr
 - On the next split family, check that each advisory receives the relevant tracker record and each acceptance criterion names concrete public-interface cases.
 - After the runner and sizing fixes land, check whether advisory socket-limit reports drop and small slices stop receiving split advice based on round count alone.
 - At the next review, check the status of #303 and #304 and whether an unrelated mixed-surface bundle confirms a reviewer-routing gap.
+
+# Act review — 2026-12-25 — cycles considered: issue_295, issue_298, issue_300, issue_301, issue_305
+
+Reviewed the five cycles frozen since the 2026-12-13 review. issue_299 was closed `wontfix` during Plan and has no completed cycle to learn from. nl-shell#299 itself is still open.
+
+## What the cycles' records exposed
+
+- **The provider's safety filter blocked 12 Codex reviews** in 4 of the 5 bundles: 11 of 30 security-review runs (298: v1, v2, final; 300: v2, v3; 301: v3, v6, v7; 305: v6, v8, v9) and 1 of 30 reviewer runs (301: final). Each matches a Codex session that ended with `cyber_policy`. The sessions opened say the account is approved but the session was not authenticated with an authorized hardware key. The bundles show only a failed leaf, and §6 calls it "substantive — needs a human". Already owned: [pdca-harness#1105](https://github.com/eduralph/pdca-harness/issues/1105) (classify the refusal) and [#1126](https://github.com/eduralph/pdca-harness/issues/1126) (the error log omits the cause).
+- **Record gap.** The frozen final artifacts say NOT COMPLETED for issue_298's security review and issue_301's reviewer, with §6 ticked. A Codex re-run for 301 seems to have finished outside the bundle; its result was not recorded there. This is a note on the record, not on the disposition.
+- **The plan reviewer took the harness's own feature number for the issue under review.** On 295, 298 and 300 it reported that its instructions named #301. The heading at `agents/plan-reviewer.md:1` says "issue #301". issue_284's advisory shows the same misreading.
+- **Gate slices still converge slowly.** The five took 3, 5, 4, 8 and 10 review rounds, with later rounds finding new spellings of the same class. issue_305 gained a stopping rule only in its last brief (`results/issue_305/brief.md:244`). This is further evidence for [pdca-harness#1155](https://github.com/eduralph/pdca-harness/issues/1155), still open.
+- **Still recurring, already owned upstream:** the size backstop on all five ([#719](https://github.com/eduralph/pdca-harness/issues/719), [#556](https://github.com/eduralph/pdca-harness/issues/556)); split children without tracker inputs on 298, 300 and 301 ([#761](https://github.com/eduralph/pdca-harness/issues/761)); T5 prior art ([#575](https://github.com/eduralph/pdca-harness/issues/575), closed 2026-12-25 for 0.61.0, not available here while the instance is on v0.60.0).
+- **Earlier deltas.** T2 was correct on all five after nl-shell-pdca#23. nl-shell-pdca#67 is closed, but no triage-bot bundle has tested it yet. No loopback item appears in §6; the builder was Claude, so that does not show pdca-harness#973 is fixed.
+
+## Process deltas
+
+Filed with the human's agreement, not applied in this session:
+
+- Agent role prompts: drop the harness issue number from the headings of the plan-reviewer, adversary, code-review, sizer and splitter prompts (`agents/plan-reviewer.md:1`, `agents/adversary.md:1`, `agents/code-review.md:1`, `agents/sizer.md:1`, `agents/splitter.md:1`; upstream `template/agents/*.md.jinja:1`). Filed [pdca-harness#1306](https://github.com/eduralph/pdca-harness/issues/1306).
+
+## Follow-ups routed (not process deltas — work handed to an owner)
+
+- Another bug (nl-shell). The loader-variable check misses two forms and over-warns on two others (issue_295 §10). Filed [nl-shell#317](https://github.com/getwyrd/nl-shell/issues/317).
+- Another bug (nl-shell). A typed here-string script with a root check hides the elevation after it (issue_305 §10). Filed [nl-shell#318](https://github.com/getwyrd/nl-shell/issues/318).
+- Another bug (nl-shell, PRs #315 and #316). A `--` in one `find -exec` child drops the later children from partial evidence (issue_301 §10). Filed [nl-shell#319](https://github.com/getwyrd/nl-shell/issues/319).
+- Another bug (nl-shell test coverage, PRs #313 and #315). Two real-shell tests check less than they appear to (issue_300 and issue_301 §10). Filed [nl-shell#320](https://github.com/getwyrd/nl-shell/issues/320).
+- Added to existing pdca-harness issues: the blocked-review counts on [#1105](https://github.com/eduralph/pdca-harness/issues/1105#issuecomment-8126888180) and the round counts on [#1155](https://github.com/eduralph/pdca-harness/issues/1155#issuecomment-8126888494).
+- Another bug (bashwalker). A redirect to a lone `$` hides the command after it in a trusted tree, so nl-shell classes `<<<$ sudo true` as `mutating` with no elevation reason, on `main` too (found through issue_301). Filed publicly at the human's decision: [bashwalker#143](https://github.com/getwyrd/bashwalker/issues/143).
+- Open Act item. nl-shell has no issue of its own for that bug. Owner: human. Next step: once bashwalker#143 is fixed and released, move nl-shell's pin and add a regression test.
+- Open Act item. Re-authenticate Codex with the hardware key before the next batch. Owner: human. Whether this clears headless runs is untested.
+- Open Act item. A review re-run outside the bundle should be recorded in the bundle. Owner: Act. Next step: if it recurs at the next review, file it upstream.
+- Open Act item, carried over. All five briefs again declare only the data surface while changing code and spec. No missed review was seen. Owner: Act. Next step: compare with the next unrelated mixed-surface bundle.
+- Open Act item, carried over. Old plan-advisory questions still sit in §6 beside the final findings. Owner: Act. Next step: check again at the next review.
+- Carried over, still open. nl-shell#198 should point to #204, not "child-1, child-2" (owner: human). Separating top-level from recursive work limits remains a design decision for the maintainer to schedule. nl-shell#303 and #304 are still open.
+
+## How effectiveness will be judged
+
+- After pdca-harness#1306 lands and is re-rendered, plan advisories stop reporting a mismatch with an issue number that comes from the prompt.
+- After Codex is re-authenticated, `cyber_policy` failures should drop to 0. If they don't, reconsider which provider runs the security review.
+- After pdca-harness#1155 lands, gate slices name a corpus and need fewer rounds, and later spellings appear as filed follow-ups.

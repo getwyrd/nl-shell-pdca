@@ -1,0 +1,21 @@
+Review of issue #305, which makes the Ubuntu policy gate reject established stdin feeds that reach elevating commands inside readable shell scripts.
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | PASS | The brief defines which invocations inherit fd 0, when replacement stdin takes precedence, and which baseline verdicts must survive for both origins (`brief.md:10`, `brief.md:32`, `brief.md:49`). |
+| C2 Reproduction (red pre-fix) | PASS | With the production fix stashed, the classifier returned `privileged` without rejection for the inherited-feed reproducer in both origins (`tests/test_gate_bash_stdin.py:267`, `gate-logs/C4-verify.log:69`, `reviewer-red.log:579`, `reviewer-red.log:601`). |
+| C3 Change | PASS | Compared 76 public classifier inputs from the added tests against the folded base. Every baseline reason, class floor and rejection survived, and the base probes confirmed that all three integration cases applied (`src/nl_shell/gate/__init__.py:199`, `tests/test_gate_bash_stdin.py:267`, `brief.md:63`). |
+| C4 Verification (red→green) | PASS | Stashing only the production fix gave 64 failures and 179 passes. Restoring it gave 243 passes with the pinned parser and walker, matching the frozen gate (`gate-logs/C4-verify.log:15`, `gate-logs/C4-verify.log:2884`). |
+| C5 Causal adequacy | NEEDS-HUMAN [impl] | Keep the inherited-feed rejection for actions that pass fd 0 through. GNU `find -ok` and `-okdir` give the child `/dev/null`, yet the patch newly rejects both in typed and proposal input for a feed the child never receives (`src/nl_shell/gate/rules.py:1218`, `docs/design/specs/policy-gate/v1.md:231`). |
+| T1 Structure | PASS | Nested assessment retains the shared work limits. The pinned-version check and real walker-counter tests passed locally (`src/nl_shell/gate/parse.py:235`, `tests/test_bashwalker_pin.py:28`, `tests/test_gate_bash_command_string.py:288`). |
+| T2 Shape | PASS | The path scan and independent diff check agree that the security-sensitive changes have matching threat-model, policy and architecture updates describing the new refusal boundary (`gate-logs/T2-threat-model.log:10`, `.oss-scanner/threat_model.md:283`, `docs/design/specs/policy-gate/v1.md:214`, `docs/design/architecture/08-crosscutting-concepts.md:70`). |
+| T3 Runtime | PASS | The frozen full suite reports 7,043 passes and 2 skips. The local rerun passed the gate tests and hit socket permission errors in the reader and teacher tests after retrying dependency-related failures (`gate-logs/T3-suite.log:119`, `tests/test_reader.py:291`, `reviewer-transport.log:16`). |
+| T4 Contribution | N/A | The contribution artifacts are drafted after Check and audited at publish. The separate host documentation checks passed both locally and in the frozen run (`gate-logs/T4-contribution.log:10`, `gate-logs/host-docs.log:20`). |
+| T5 Judgment | NEEDS-HUMAN | Confirm the recorded path-based prior-art search still covers the folded base before relying on its merged and closed-unmerged results. The review copy contains one base commit and no remote history (`brief.md:23`). |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Sign off on which privileged inputs the gate should refuse, including whether the documented descriptor-0 self-copy false positives and unproven-inheritance gaps are acceptable for both origins (`brief.md:26`, `.oss-scanner/threat_model.md:283`, `docs/design/specs/policy-gate/v1.md:227`). |
+
+Bash 5.3 reported a pipe for the clean launcher's inherited fd 0, including through a nested `-c`, and `/dev/null` after an explicit replacement. With GNU findutils 4.10.0, a harmless `readlink /proc/self/fd/0` child saw `/dev/null` under both confirmation actions and a pipe under `-exec`. The classifier checks used command text as data. For the two confirmation actions the base classified both origins as privileged without rejection, and the patch added `forbidden stdin feed`.
+
+The local full run initially lacked `wcwidth`. Retrying with the cached wheel cleared the affected test failures, and the reader and teacher socket tests reproduced the sandbox's `Operation not permitted` error. Some suite fixtures used the system temporary directory because the run set pytest's base directory but left Python's default temporary directory in effect.
+
+<!-- pdca:leaf-complete -->

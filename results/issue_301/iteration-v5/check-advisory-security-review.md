@@ -1,0 +1,7 @@
+Attacker-reachable input is model-generated Bash `-c` proposal text, including scalar expansion syntax and surrounding shell syntax. A text-only attacker can steer the model through files or command output.
+
+- NEEDS-HUMAN [impl] — **High**, `src/nl_shell/gate/rules.py:730`. A steered proposal can lose an independently established privilege effect or refusal because B′ truncates the argument list before the policy scanner determines what `--` means. The selected grammar can consume `--` as a required option value, including in privileged rows (`targets/ubuntu-26.04/commands.toml:189`). An isolated check of the target methods used an inert `fixture` row with a required `--label` value and a forbidden `-X` flag. For `fixture --label -- -X $x`, direct assessment rejected in both origins and B′ added no evidence. The attached-value control `fixture --label=-- -X $x` retained the refusal in both origins. The tests at `tests/test_gate_partial_evidence.py:231` cover genuine end-of-options markers and miss this required-value case.
+
+The frozen tests cover hidden arguments, here-document boundaries, existing refusals, and shared-budget exhaustion. C4 recorded 632 passing tests with the patch and 347 failures with the production change reverted. The full suite recorded 6,482 passing tests and two skips. The isolated check supplied parsed words to the target methods.
+
+<!-- pdca:leaf-complete -->

@@ -1,0 +1,16 @@
+The decoder (`split` in `uutils_env.py`) and the spec structure are sound; keep them. Make three narrow policy fixes and one doc change. Work from the uutils 0.10.0 source instead of guessing its behaviour: `src/uu/env/src/env.rs`, `process_all_string_arguments` (the single split pass) and `uu_app` (the option parse that follows it). Adapt the logic in Python as `split` already does; add no Rust or Bash dependency.
+
+1. Runtime value as an option value after the split pass (High, security review). `/usr/bin/env -S '-u' X -u $Y printf x` fell from `destructive` to `mutating`. Confirmed at sign-off: with `Y='X printf INJECTED:'` the real env runs the injected command.
+   - Cause: the split pass stops at `X`, but the final parse takes `X` as the value of `-u` and goes on reading options. Bash can turn an unquoted expansion into zero, one or many arguments, and the gate counts it as exactly one.
+   - Fix: when a split string was read, keep the unreadable-code floor if any argument that is not literal comes before the command word in the FINAL parse, including as an option value or in an assignment. That is what the spec already promises.
+   - Tests in both origins: `-u $Y`, `-C $Y`, and the review's case `/usr/bin/env -i -S '-u' X -u $Y /usr/bin/printf --version`.
+
+2. Signal options. `env --block-signal=INT -S 'true'` and `env -S '--block-signal=INT true'` are now `mutating`; the brief keeps unreviewed optional forms at the floor. Add `--block-signal`, `--default-signal` and `--ignore-signal` to `split_unproven`, name them in the spec, and test them before and inside the string, with and without a value.
+
+3. Tilde word before a split option. `HOME=A=1; env ~ -S 'sudo -S true'` is `mutating`, but env does split it. `~/x` has the same problem: with `HOME=A=1` it becomes the assignment `A=1/x` (confirmed with the real env). Keep the floor when a split option follows a tilde word, at least when the input writes `HOME`. Correct the `expand` docstring, the spec and the threat model to match, adjust `test_no_split_after_a_tilde_command` if needed, and test both forms in both origins.
+
+4. Lost refusals: document only, do not change the behaviour. When the string decodes but `env` is not established, the decoded argv is not assessed, so `A=1 env -S 'sudo -S true'` is `destructive` and not rejected, while `A=1 env sudo -S true` is rejected. Name this as a residual gap in the threat model.
+
+Settled, do not reopen: scripts on stdin and loader variables inside the string (iteration 2), and the four plan-review findings, which the revised brief answers. The slice is still one outcome, so no split.
+
+Not build work, follow-ups for the human: the direct form `/usr/bin/env -u X -u $Y printf x` has the same gap as point 1 on the base, and point 4 may deserve its own fix. #313 must merge before this one.

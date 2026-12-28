@@ -1,0 +1,25 @@
+Issue #295 restores the unreadable-code floor when the same assessed input can change the loader environment of the reviewed Bash launcher.
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | PASS | Both launch forms and origins have observable class, rejection, and reason requirements, with inherited session state tracked under #192 (`brief.md:10`, `docs/design/specs/policy-gate/v1.md:193`). |
+| C2 Reproduction (red pre-fix) | PASS | With the production patch stashed, the primary loader-write case returned `session-altering` where explicit confirmation was required (`tests/test_gate_bash_command_string.py:205`, `review-red.log:15`). |
+| C3 Change | NEEDS-HUMAN | Decide whether to extend the planned `printf -v` coverage to `%n` — format interpretation changes the confirmation level for additional inputs and already has a verified false positive (`brief.md:40`, `src/nl_shell/gate/parse.py:291`, `review-probes.log:10`). |
+| C4 Verification (red→green) | PASS | The exact pinned parser dependencies yielded 129 failures before the fix and 889 passes after it, with one skip in each run, matching the gate. The real nested walker work counter also passed (`review-red.log:787`, `review-green.log:14`, `gate-logs/C4-verify.log:7310`, `tests/test_gate_bash_command_string.py:288`). |
+| C5 Causal adequacy | NEEDS-HUMAN [impl] | Preserve the ordinary confirmation level when a quoted scalar prompt occupies exactly one argument — a loader-like second prompt became `destructive` in both forms and origins even though Bash writes only to the answer variable (`src/nl_shell/gate/parse.py:337`, `docs/design/architecture/08-crosscutting-concepts.md:89`, `review-probes.log:12`). |
+| T1 Structure | PASS | Loader names stay in the target policy, and a higher launcher floor preserves independent nested rejection and parse results (`targets/ubuntu-26.04/commands.toml:8`, `src/nl_shell/gate/__init__.py:197`, `tests/test_gate_bash_command_string.py:229`). |
+| T2 Shape | PASS | The threat model, spec, and architecture describe the changed confirmation boundary and inherited-environment exposure (`gate-logs/T2-threat-model.log:10`, `.oss-scanner/threat_model.md:244`, `docs/design/specs/policy-gate/v1.md:165`, `docs/design/architecture/08-crosscutting-concepts.md:74`). |
+| T3 Runtime | PASS | The frozen full suite reports 2,543 passed and 2 skipped. The local run hit the review sandbox's socket restrictions in reader and teacher tests (`gate-logs/T3-suite.log:57`, `review-suite.log:214`, `tests/test_reader.py:291`). |
+| T4 Contribution | N/A | The contribution artifacts are drafted after Check and the substantive audit runs at publish (`gate-logs/T4-contribution.log:10`). |
+| T5 Judgment | NEEDS-HUMAN | Confirm merged and rejected history for the final affected paths — the brief records the path search that found #293 and #294 and no closed-unmerged hits on its listed paths, while the one-commit target cannot corroborate that search or show coverage for the documentation and policy-schema test paths (`brief.md:23`, `tests/test_gate_commands.py:462`). |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Decide whether the explicit-confirmation boundary for typed and proposed commands is sufficient to close #295 with the remaining inherited-environment exposure tracked at the launcher decision under #192 (`brief.md:26`, `brief.md:68`, `docs/design/specs/policy-gate/v1.md:193`). |
+
+The quoted `read -p "$prompt" -p LD_REVIEW_MARKER answer` case was `mutating` before the patch and `destructive` after it, unrejected in both launch forms for both origins. With an ordinary variable in Bash 5.3.9, the quoted empty prompt occupied one argument and Bash wrote only `answer=response`. The unquoted control let the empty expansion disappear and wrote the marker. The previous repeated-`printf -v` preservation case stayed `mutating`. (`src/nl_shell/gate/parse.py:337`, `review-probes.log:2`, `review-probes.log:7`, `review-probes.log:9`, `review-probes.log:12`.)
+
+For the scope decision, Bash stops at the `\c` in `printf '%b%n' 'stop\c' REVIEW_MARKER`, leaving the marker unchanged. The public classifier with the equivalent loader-like operand moved from `mutating` to `destructive` in both forms and origins. (`src/nl_shell/gate/parse.py:301`, `review-probes.log:5`, `review-probes.log:10`, `review-probes.log:15`.)
+
+The local full suite finished with 2,490 passes, 3 skips, and 52 failures associated with socket permission errors. The isolated reader test reproduced the socket creation error, and the request to rerun it with socket access failed. The T3 verdict uses the frozen suite result. (`review-suite.log:38`, `review-suite.log:148`, `review-suite.log:214`, `gate-logs/T3-suite.log:57`.)
+
+The separate host-docs gate passed locally and in its frozen log. Six checker tests passed, the immutability check passed, 94 relative links resolved, and the 30-entry ADR index reported no problems. (`gate-logs/host-docs.log:18`, `gate-logs/host-docs.log:21`.)
+
+<!-- pdca:leaf-complete -->

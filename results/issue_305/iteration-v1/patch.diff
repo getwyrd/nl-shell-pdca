@@ -1,0 +1,313 @@
+diff --git a/src/nl_shell/gate/__init__.py b/src/nl_shell/gate/__init__.py
+index bb91cac..a4adf05 100644
+--- a/src/nl_shell/gate/__init__.py
++++ b/src/nl_shell/gate/__init__.py
+@@ -175,7 +175,9 @@ def _assess(
+     nested: bool = False,
+     cwd_unplaced: bool = False,
+     stdin_policy: dict | None = None,
++    fed: bool = False,
+ ) -> None:
++    # ``fed``: the shell that runs ``command`` starts with an established feed as its stdin.
+     # §1.1 characters. Quoted or not (stricter than the spec's "outside quotes").
+     if render.has_hidden(command):
+         if proposal:
+@@ -194,7 +196,7 @@ def _assess(
+     # clears it only for Bash. A loader variable written here may put unread code into it.
+     loader_written = parse.writes_variable(layer, policy.loader_variables)
+ 
+-    def assess_text(text: str, stdin_policy: dict | None) -> None:
++    def assess_text(text: str, stdin_policy: dict | None, fed: bool) -> None:
+         if loader_written:
+             # Still assess the text: its own raises and rejections stand beside the floor.
+             tally.raise_to("destructive", rules.OPAQUE)
+@@ -210,6 +212,7 @@ def _assess(
+             nested=True,
+             cwd_unplaced=layer.moves_cwd,
+             stdin_policy=stdin_policy,
++            fed=fed,
+         )
+ 
+     # §1.2, Rule 1.
+@@ -259,6 +262,7 @@ def _assess(
+             launch=launch,
+             nested=nested,
+             in_full=all_words,
++            fed=fed,
+         )
+         verdict = live.resolve(invocation, verdict)
+         tally.verdict(verdict)
+diff --git a/src/nl_shell/gate/rules.py b/src/nl_shell/gate/rules.py
+index 59ce355..31d5cc7 100644
+--- a/src/nl_shell/gate/rules.py
++++ b/src/nl_shell/gate/rules.py
+@@ -440,16 +440,42 @@ def _forwarded_argv(text, layer, slots):
+     return argv
+ 
+ 
+-def _stdin(inv):
++# The stdin of a command, as ``_stdin`` gives it: ``feed`` is an established pipe or here-feed.
++# ``inherited`` is the feed the shell itself started with. It is read like ``terminal``, the
++# walker's fact for it, so it never takes a finding away, and it is a feed for §5.
++_FEEDS = {"feed", "inherited"}
++_SHELL_STDIN = {"terminal", "inherited"}
++
++
++def _descriptor(redir):
++    return redir.descriptor or ("0" if redir.operator.startswith("<") else "1")
++
++
++def _keeps_stdin(inv):
++    """Whether its own redirects on fd 0, at least one, are all literal copies of 0 onto itself.
++    The walker reports such a stdin as unknown."""
++    own = [r for r in inv.redirects if _descriptor(r) == "0"]
++    return bool(own) and all(
++        r.operator in {"<&", ">&"} and r.target and r.target.literal and r.target.text == "0"
++        for r in own
++    )
++
++
++def _stdin(inv, fed=False):
++    """``fed``: the shell that runs ``inv`` started with an established feed as its stdin."""
+     # The walker supplies the final stdin and local redirects in source order.
+     # Replay descriptor copies solely to retain an established here-feed when the
+     # final stdin is unknown (e.g. a here-document with expanding contents).
+     if inv.stdin.kind in {"literal", "pipe"}:
+         return "feed"
++    if fed and inv.stdin.kind == "terminal":
++        return "inherited"
+     descriptors = {}
++    if fed and inv.stdin.kind == "unknown" and _keeps_stdin(inv):
++        descriptors["0"] = "feed"
+     for redir in inv.redirects:
+         op = redir.operator
+-        fd = redir.descriptor or ("0" if op.startswith("<") else "1")
++        fd = _descriptor(redir)
+         if redir.kind in {"heredoc_redirect", "herestring_redirect"}:
+             descriptors[fd] = "feed"
+         elif op in {">&", "<&"} and redir.target and redir.target.literal:
+@@ -520,8 +546,9 @@ class Launch:
+     """What the input establishes about a shell it starts. Absent when the input is
+     untrusted or defines a function."""
+ 
+-    # Assess a proven script, with the stdin policy when it came from fd 0.
+-    assess_text: Callable[[str, dict | None], None]
++    # Assess a proven script, with the stdin policy when it came from fd 0, and whether an
++    # established feed is the stdin of the shell that runs it.
++    assess_text: Callable[[str, dict | None, bool], None]
+     # Walk a script under the shared walker allowance.
+     read_text: Callable[[str], ShellLayer]
+     # The input may change what the loader puts into the shell, or which file a bare name
+@@ -739,8 +766,10 @@ class _Assessment:
+         head = self.lookup(fixed[0].text)
+         if head is not None and head.mode in _CODE_MODES:
+             return
+-        # The text's stdin is the terminal or not known: an outer feed is not carried in.
+-        stdin = stdin if stdin == "terminal" else "unknown"
++        # The shell's stdin, terminal or feed, is that of the command only if the walk of the
++        # text says that the command inherits it.
++        if stdin not in {"terminal", "feed"} or layer.invocations[0].stdin.kind != "terminal":
++            stdin = "unknown"
+         reserved = layer.invocations[0].time_reserved
+         dashes = [
+             i
+@@ -821,8 +850,9 @@ class _Assessment:
+         self.add(row.floor, row.reason, uncertain and elevates and self.proposal)
+         if (self.nested or self.forwarded) and row.attrs.get("operand_role") == "stored-code":
+             self.add("destructive", OPAQUE)
+-        if row.attrs.get("feed") and stdin == "feed":
+-            self.add("privileged", "forbidden stdin feed", True)
++        if row.attrs.get("feed") and stdin in _FEEDS:
++            # No later word changes which stdin this command gets.
++            self.settle("privileged", "forbidden stdin feed", True)
+         if row.mode == "find":
+             self.find_actions(row, words, stdin, elevated, launcher is not None and not elevated)
+             return
+@@ -979,7 +1009,7 @@ class _Assessment:
+                 self.command(args, stdin, elevated, reviewed=reviewed, splits=splits)
+             elif "query" not in active:
+                 self.default(
+-                    row.attrs["terminal" if stdin == "terminal" else "no_command"], elevated
++                    row.attrs["terminal" if stdin in _SHELL_STDIN else "no_command"], elevated
+                 )
+         elif row.mode == "subcommands":
+             if args:
+@@ -993,7 +1023,7 @@ class _Assessment:
+                     elif row.subs:
+                         self.add("destructive", "indeterminate subcommand")
+         elif row.mode in {"interpreter", "shell"}:
+-            if args or values or stdin != "terminal":
++            if args or values or stdin not in _SHELL_STDIN:
+                 self.code(args, stdin, elevated)
+             else:
+                 self.default(row.attrs["terminal"], elevated)
+@@ -1140,7 +1170,7 @@ class _Assessment:
+             text = words[-1].text
+         self.budget.spend(len(words))
+         self.add(row.floor, row.reason)
+-        self.launch.assess_text(text, spec)
++        self.launch.assess_text(text, spec, stdin in _FEEDS)
+         return True
+ 
+     def find_actions(self, row, args, stdin, elevated, reviewed=False):
+@@ -1293,6 +1323,7 @@ def classify(
+     launch: Launch | None = None,
+     nested: bool = False,
+     in_full: bool = False,
++    fed: bool = False,
+ ) -> Verdict:
+     script = _literal_stdin(invocation)
+     state = _Assessment(
+@@ -1309,10 +1340,10 @@ def classify(
+         launch is not None and launch.path_changed,
+         in_full,
+     )
+-    stdin = _stdin(invocation)
++    stdin = _stdin(invocation, fed)
+     reviewed = launch is not None and not invocation.assignments and not invocation.in_function
+     direct = reviewed and (
+-        script is not None or (stdin == "terminal" and not invocation.redirects)
++        script is not None or (stdin in _SHELL_STDIN and not invocation.redirects)
+     )
+     state.command(
+         invocation.words,
+diff --git a/tests/test_gate_bash_stdin.py b/tests/test_gate_bash_stdin.py
+index 3f01a45..9f5011c 100644
+--- a/tests/test_gate_bash_stdin.py
++++ b/tests/test_gate_bash_stdin.py
+@@ -220,3 +220,135 @@ def test_default_path_does_not_certify_an_env_chain(origin):
+     pair = classify(f"{string}; {here(script)}", origin)
+     assert (pair.cls, pair.rejected) == ("privileged", True)
+     assert pair.reasons == ("could not class", "command work budget exhausted")
++
++
++FEED = "forbidden stdin feed"
++
++
++def string(command):
++    return f"{LAUNCHER} -c {shlex.quote(command)}"
++
++
++def assert_fed(command, origin, *reasons):
++    result = classify(command, origin)
++    assert (result.cls, result.rejected) == ("privileged", True)
++    assert {FEED, "requests elevation", *reasons} <= set(result.reasons)
++
++
++@pytest.mark.parametrize(
++    "script",
++    [
++        "sudo ls",
++        "doas ls",
++        "pkexec ls",
++        "true; sudo ls",
++        "sudo ls | cat",
++        "(sudo ls)",
++        "if true; then sudo ls; fi",
++        "env sudo ls",
++        "sudo ls >/tmp/f",
++        "sudo ls <&0",
++        "sudo ls 0<&0 <&0",
++        "sudo ls 0>&0",
++        string("sudo ls"),
++        string("sudo ls <&0"),
++        string(string("sudo ls")),
++        here("sudo ls"),
++        # Forwarding and split strings reach the command with the same stdin.
++        "sh -c '$0 ls' sudo",
++        "env -S 'sudo ls'",
++    ],
++)
++def test_script_feed_reaches_elevation(script, origin):
++    assert_fed(here(script), origin, OPAQUE, "not allowlisted")
++
++
++def test_here_document_feed_reaches_elevation(origin):
++    assert_fed(f"{LAUNCHER} <<'EOF'\nsudo ls\nEOF", origin, OPAQUE, "not allowlisted")
++
++
++def test_stdin_script_inside_command_string(origin):
++    assert_fed(string(here("sudo ls")), origin, OPAQUE, "not allowlisted")
++
++
++@pytest.mark.parametrize("script", ["su", "sudo su", "sudo bash", string("sudo bash")])
++def test_inherited_feed_keeps_shell_opening(script, origin):
++    assert_fed(here(script), origin, OPAQUE, "opens a shell")
++
++
++@pytest.mark.parametrize(
++    "command",
++    [
++        "bash -c 'sudo /usr/bin/true \"$x\"' <<< y",
++        "bash -c 'sudo /usr/bin/true \"$x\"' <<< \"$y\"",
++        "echo y | bash -c 'sudo /usr/bin/true \"$x\"'",
++    ],
++)
++def test_feed_reaches_partially_read_text(command, origin):
++    assert_fed(command, origin, OPAQUE)
++
++
++def test_feed_reaches_elevation_before_an_options_marker(origin):
++    command = "bash -c 'sudo rm -- -f $x'"
++    assert FEED not in classify(command, origin).reasons
++    result = classify(f"{command} <<< y", origin)
++    assert (result.cls, result.rejected) == ("privileged", True)
++    assert {FEED, OPAQUE} <= set(result.reasons)
++
++
++@pytest.mark.parametrize(
++    "script",
++    [
++        "sudo ls </dev/null",
++        "sudo ls </tmp/f",
++        "sudo ls 0<&1",
++        "sudo ls <&-",
++        "sudo ls <&0 </dev/null",
++        "sudo ls </dev/null <&0",
++        "{ sudo ls; } </dev/null",
++        "sudo ls &",
++        string("sudo ls </dev/null"),
++    ],
++)
++def test_replaced_stdin_is_not_the_script_feed(script, origin):
++    result = classify(here(script), origin)
++    assert (result.cls, result.rejected) == ("privileged", False)
++    assert {OPAQUE, "requests elevation"} <= set(result.reasons)
++    assert FEED not in result.reasons
++
++
++def test_xargs_does_not_pass_the_script_feed_on(origin):
++    result = classify(here("xargs sudo ls"), origin)
++    assert (result.cls, result.rejected) == ("privileged", origin == "proposal")
++    assert ("unreadable elevated argv" in result.reasons) == (origin == "proposal")
++    assert FEED not in result.reasons
++
++
++@pytest.mark.parametrize("command", ["sudo ls", string("sudo ls")])
++def test_elevation_without_a_feed(command, origin):
++    result = classify(command, origin)
++    assert (result.cls, result.rejected) == ("privileged", False)
++    assert FEED not in result.reasons
++
++
++@pytest.mark.parametrize(
++    "command",
++    [
++        # In the root input a feed to the `-c` launcher leaves its operand unread.
++        f"{string('sudo ls')} <<< x",
++        f"{string('true')} <<< x",
++        # In a script the launcher may inherit the feed, but not redirect its own stdin.
++        here(f"{string('sudo ls')} </dev/null"),
++        here(string("true")),
++    ],
++)
++def test_command_string_launcher_with_a_feed(command, origin):
++    result = classify(command, origin)
++    assert (result.cls, result.rejected) == ("destructive", False)
++    assert OPAQUE in result.reasons
++    assert FEED not in result.reasons
++
++
++@pytest.mark.parametrize("script", ["echo x | sudo ls", "sudo ls <<< y"])
++def test_own_feed_in_script_is_rejected(script, origin):
++    assert_fed(here(script), origin, OPAQUE)

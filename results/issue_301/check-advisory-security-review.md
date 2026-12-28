@@ -1,0 +1,6 @@
+Attacker-reachable inputs touched are model-proposed Bash command text, its arguments and redirects, and the unresolved expansions in its `-c` operand. A text-only attacker can steer the model through untrusted context, and shell state can determine what those expansions would produce at runtime.
+
+- No security finding in this diff. At `src/nl_shell/gate/__init__.py:268`, decision B′ adds evidence after the ordinary gate verdict. I checked the argv proof at `src/nl_shell/gate/parse.py:441` and the complete-text and expanding-text paths at `src/nl_shell/gate/rules.py:718` and `src/nl_shell/gate/rules.py:769` for hidden arguments, incorrect option boundaries, loss of prior rejections, and shared-budget exhaustion.
+- The tests exercise both origins, including hidden arguments at `tests/test_gate_partial_evidence.py:800`, replacement of an apparent end-of-options marker at `tests/test_gate_partial_evidence.py:507`, preservation of prior rejections at `tests/test_gate_partial_evidence.py:854`, and search-budget exhaustion at `tests/test_gate_partial_evidence.py:1027`. The frozen C4 log records 1,075 passing tests with the patch and 708 failures with the fix reversed. The frozen T3 log records 6,925 passing tests and two skips.
+
+<!-- pdca:leaf-complete -->

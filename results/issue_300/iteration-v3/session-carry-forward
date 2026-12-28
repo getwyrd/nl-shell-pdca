@@ -1,0 +1,13 @@
+The adversary's High finding was reproduced at sign-off on the base and the patched tree. The rest of the approach held up: keep it.
+
+What is wrong: `sh -c '"$@"' <<<$ _ sudo -S true` is `mutating` and not rejected. On the base it is `privileged` and rejected. The grammar swallows the next word into the redirect, the walker publishes the redirect as `<<<$ _`, and `text_end` / `published_in_full` (`src/nl_shell/gate/parse.py`) accept that text as covered. The gate then takes `sudo` as the discarded slot; bash passes `_` as `$0` and runs `sudo`. `<<<\  _` and `<<<\<TAB> _` do the same, and so does `_ <<<$  sudo -S true` (two spaces), where the command itself is swallowed. `dash`, the clean launcher `-c` and `xargs` lose the class and the rejection; `find -exec` loses the rejection and the reasons. `sh -c '$0' <<<\  rm true` and `>/dev/null$\  _ sudo -S true` are hit too.
+
+What to change: count a redirect as covered only when its text is provably one operator and one bash word. Prefer an allowlist of plain or simply quoted targets over a list of bad spellings; anything else keeps the base verdict. A scratch prototype did this: a full match on each redirect's text (optional fd, operator, blanks, then a plain-character word, a '...' string, or a "..." string without `\`, `$` or a backquote), checked at the start of `text_end`. It restored the unreadable-code floor in every failing case tried, and the existing gate tests passed (3286 passed, 1 skipped). It is a pointer, not reviewed code.
+
+Tests to add, in both origins: `<<<$ _`, `<<<\  _`, `<<<\<TAB> _` and `_ <<<$  ` (command swallowed) before `sudo -S true` and `rm -r x`, through sh, dash, the clean launcher, find and xargs; also the `$0` form and the `>/dev/null$\  _` form above. Assert the floor and the unreadable-code reason, and every class, reason and rejection the base gives. Keep `<<< x` and `<<< 'a b'` as proven controls. Also compare the predicted command with what real shells run, using harmless `printf`, on random inputs that put blanks and escapes inside redirect text.
+
+Docs: make the coverage wording in spec §4.1 and `.oss-scanner/threat_model.md` match the fix; published redirect text is not a safe unit by itself.
+
+Optional: a bare `{}` as the discarded slot (`sh -c '"$@"' {} true`) stays opaque although it is one argument. That is only over-cautious; do not widen the proof for it if it adds risk.
+
+Out of scope (noted in SUMMARY section 10): the same swallowed word in direct commands, such as `<<<$ sudo true`. The walker pin stays at 0.2.1 (ADR-0029).

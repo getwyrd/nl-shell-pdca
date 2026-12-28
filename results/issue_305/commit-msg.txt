@@ -1,0 +1,21 @@
+fix(gate): Refuse a stdin feed that reaches sudo in a nested script
+
+The gate refuses text piped or redirected into sudo, but not when the
+command sat in a script that a shell itself read from a here-string or
+here-document. Bash hands that same feed on to the commands in the
+script, so sudo ls written that way only asked for confirmation. The
+same held for bash -c 'sudo ls $x' with a feed.
+
+In such text the gate now refuses an elevating or unreadable command,
+at any nesting depth and for typed input and proposals alike, unless it
+can prove that the command gets another stdin: its own redirect, a
+wrapper the target reviewed, or a command to which the name is only data,
+as in which sudo. Brace lists are expanded as bash does it, so that a
+list cannot hide the command or a find action.
+
+The gate errs towards refusing, so some harmless fed commands are now
+rejected too, such as sudo ls &. Putting </dev/null on the command itself
+avoids that for a redirectable command. Some ways of passing the feed on
+remain undetected; the spec and the threat model name them.
+
+Fixes #305

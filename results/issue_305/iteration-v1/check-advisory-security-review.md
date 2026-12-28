@@ -1,0 +1,7 @@
+Attacker-reachable inputs: model-proposed command text, including nested Bash scripts, redirects and arguments passed through wrappers. A text-only attacker can steer that text through material the model reads. Typed commands exercise the same gate.
+
+- NEEDS-HUMAN [impl] — Documentation conformance. `src/nl_shell/gate/rules.py:1343` now allows the reviewed nested `-c` launcher to inherit a feed when it has no redirects of its own. The model controls the launcher and its redirects. `tests/test_gate_bash_stdin.py:262` and `tests/test_gate_bash_stdin.py:341` exercise the two sides of this rule, but `docs/design/specs/policy-gate/v1.md:159` still states the ordinary-stdin requirement without the nested exception. The patch also omits the required updates to the feed rule at `docs/design/specs/policy-gate/v1.md:488`, the threat model at `.oss-scanner/threat_model.md:276` and the architecture at `docs/design/architecture/08-crosscutting-concepts.md:70`. Record when inheritance triggers the hard rejection and where a descriptor-0 self-copy can conservatively overstate what was inherited.
+
+No runtime security finding. Checked propagation through nested launchers, wrappers and partially read command strings, plus the controls for replaced stdin and wrappers that consume it. The tests exercise hostile command text and assert the hard refusal for both origins. Frozen C4 evidence shows 56 failures with the production fix reverted and all 217 tests passing with it. The frozen T3 suite reports 7,017 passed and two skipped.
+
+<!-- pdca:leaf-complete -->

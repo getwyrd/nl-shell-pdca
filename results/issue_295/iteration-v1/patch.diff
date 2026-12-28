@@ -1,0 +1,352 @@
+diff --git a/.oss-scanner/threat_model.md b/.oss-scanner/threat_model.md
+index 19a58bf..72e4549 100644
+--- a/.oss-scanner/threat_model.md
++++ b/.oss-scanner/threat_model.md
+@@ -241,6 +241,15 @@ Trusted:
+   `/usr/bin/env -i` and only `LC_MESSAGES=C` supplied. The nested verdict contributes its
+   class and rejections. An unproven execution context, unresolved stored code or a
+   walker finding that makes execution uncertain retains the unreadable-code floor.
++  `/usr/bin/env` itself starts under the calling shell's environment, so a dynamic-loader
++  variable (`LD_*`, `GLIBC_TUNABLES`; the target's `loader_variables`) can load code into it
++  before Bash starts. An input that writes or exports one, by assignment or as a literal name
++  operand of `export`, `declare`/`typeset`, `read`, `printf -v` or `getopts`, retains the
++  floor beside the nested verdict. Residual gap: the gate has no session state, so a loader
++  variable exported by an earlier command line or inherited at session start is not seen, and
++  the launcher then loses the floor although its environment is not verified. That needs the
++  live snapshot (#192) applied to the launch decision itself. It is latent while the shipped
++  CLI has no execution authority.
+   For the same launcher without `-c`, the gate assesses a proven final literal here-string
+   or fully quoted here-document using the shared budgets. Bash reads this script from
+   fd 0. A command that reads from it, aliases it or changes the locale can invalidate
+diff --git a/docs/design/architecture/08-crosscutting-concepts.md b/docs/design/architecture/08-crosscutting-concepts.md
+index 855bd49..a2636f0 100644
+--- a/docs/design/architecture/08-crosscutting-concepts.md
++++ b/docs/design/architecture/08-crosscutting-concepts.md
+@@ -71,6 +71,14 @@ make it at least mutating. A few things are rejected outright (sudo `-S`/`-p`/`-
+ into sudo, redirections to fd 3). The model's label can raise a class, never lower it.
+ Unparseable means at least mutating.
+ 
++Code the gate cannot read makes a command at least destructive. The gate reads the script
++given to a reviewed clean Bash launcher (`/usr/bin/env -i … /usr/bin/bash …`) instead, but
++only while the launch itself is established: when the same input writes or exports a variable
++the target's dynamic loader reads (`LD_*`, `GLIBC_TUNABLES` on `ubuntu-26.04`), other code can
++load into `env` first, and the command stays at least destructive. Loader variables left by an
++earlier command or inherited by the session are not visible to this check; that needs the live
++session snapshot (#192).
++
+ ### Confirm levels
+ 
+ What the user does to confirm depends on the class, so that confirming a destructive or
+diff --git a/docs/design/specs/policy-gate/v1.md b/docs/design/specs/policy-gate/v1.md
+index 8fc8c33..3858b79 100644
+--- a/docs/design/specs/policy-gate/v1.md
++++ b/docs/design/specs/policy-gate/v1.md
+@@ -162,6 +162,28 @@ retains the highest class and every rejection. The model label applies to the co
+ result. Syntax errors keep the ordinary typed or proposal parse handling. Other untrusted
+ parse findings and unresolved stored code keep the unreadable-code floor.
+ 
++`/usr/bin/env` itself starts under the calling shell's environment; `-i` clears that
++environment only for Bash. The selected target's `loader_variables` in `commands.toml` name
++the variables its dynamic loader reads (Ubuntu 26.04: `LD_*` and `GLIBC_TUNABLES`). When the
++input of the shell that starts the launcher, at any nesting level, writes or exports one of
++them, the launch is not established and the unreadable-code floor applies. This covers both
++the `-c` and the fd 0 form. The gate looks for:
++
++- an assignment the walker publishes under such a name, in any role;
++- such a name as a literal operand of `export`, `declare`/`typeset` or `read`, as the
++  `printf -v` destination (separate or attached) or as the `getopts` name, including behind
++  `builtin` or `command`.
++
++It does not track values, export status, scope or order. The operand is still assessed, and
++its classes and rejections stand beside the floor.
++
++This establishes only what the input itself shows. `classify` receives no session state, so a
++loader variable exported by an earlier command line, or inherited when the session started,
++is not seen and the launch still counts as established. The live snapshot (#192) MUST close
++this gap at the launch decision: §7 applies only to commands still `read-only`, which a
++launcher never is, and the §7.5 list and session baseline do not rule out every loader
++variable.
++
+ With the same clean launcher ending at `--norc`, Bash can instead take its script from
+ fd 0. The walker must establish the final bytes after a sequence of literal here-strings
+ or here-documents with fully single- or double-quoted `<<` delimiters on fd 0. The last
+diff --git a/src/nl_shell/gate/__init__.py b/src/nl_shell/gate/__init__.py
+index 99bc0a8..fb5e41a 100644
+--- a/src/nl_shell/gate/__init__.py
++++ b/src/nl_shell/gate/__init__.py
+@@ -190,7 +190,14 @@ def _assess(
+         # assess the supplied text for independent raises and hard rejections.
+         tally.raise_to("destructive", rules.OPAQUE)
+ 
++    # The launcher's first executable starts under this shell's environment: `env -i`
++    # clears it only for Bash. A loader variable written here may put unread code into it.
++    loader_written = parse.writes_variable(layer, policy.loader_variables)
++
+     def assess_text(text: str, stdin_policy: dict | None) -> None:
++        if loader_written:
++            # Still assess the text: its own raises and rejections stand beside the floor.
++            tally.raise_to("destructive", rules.OPAQUE)
+         # The launched Bash inherits this shell's cwd: an unplaced move here still
+         # leaves the nested operand's relative redirect targets unplaced (Rule 4).
+         _assess(
+diff --git a/src/nl_shell/gate/parse.py b/src/nl_shell/gate/parse.py
+index 9b05f3b..fcddbf2 100644
+--- a/src/nl_shell/gate/parse.py
++++ b/src/nl_shell/gate/parse.py
+@@ -273,6 +273,49 @@ def _cd_placed(invocation: Invocation, head: Word) -> bool:
+     return not operands or (len(operands) == 1 and _placed(operands[0]))
+ 
+ 
++# Builtins whose bare name operands bash writes or marks for export, with no `=` for the
++# walker to publish as an assignment. `printf` and `getopts` name one variable each.
++_NAME_WRITERS = ("export", "declare", "typeset", "read")
++
++
++def _written_names(invocation: Invocation) -> list[str]:
++    """The literal operands that may name a variable this command writes or exports. An
++    operand the walker cannot read already makes the tree untrusted."""
++    head = command_head(invocation)
++    if head is None or not head.literal:
++        return []
++    words = list(invocation.words)
++    operands = [w.text if w.literal else "" for w in words[words.index(head) + 1 :]]
++    if head.text in _NAME_WRITERS:
++        # Option values stay in: a prompt spelled like a variable only fails closed.
++        return operands
++    if head.text == "getopts":
++        if operands[:1] == ["--"]:
++            operands = operands[1:]
++        return operands[1:2]  # after the option string
++    names = []
++    if head.text == "printf":
++        # `-v` is the only option, and it can repeat.
++        while operands and operands[0].startswith("-v"):
++            attached = operands.pop(0)[2:]
++            names += [attached] if attached else operands[:1]
++            if not attached:
++                operands = operands[1:]
++    return names
++
++
++def writes_variable(layer: ShellLayer, patterns: frozenset[str]) -> bool:
++    """Whether the input itself writes or exports a variable one of ``patterns`` names (a
++    trailing ``*`` matches any suffix), anywhere in source order. Values, scope and export
++    status are not tracked."""
++    exact = {p for p in patterns if not p.endswith("*")}
++    prefixes = tuple(p[:-1] for p in patterns if p.endswith("*"))
++    names = [a.name for a in layer.assignments]
++    for invocation in layer.invocations:
++        names += _written_names(invocation)
++    return any(name in exact or name.startswith(prefixes) for name in names)
++
++
+ def _unplaced_targets(layer: ShellLayer, inherited: bool = False) -> None:
+     """Rule 4: reject accepted relative and ``~`` targets when the input itself can move
+     the cwd or ``HOME`` somewhere the gate cannot place (``cd "$d" && echo x >f``,
+diff --git a/src/nl_shell/gate/rules.py b/src/nl_shell/gate/rules.py
+index 5c00ac2..2fb7238 100644
+--- a/src/nl_shell/gate/rules.py
++++ b/src/nl_shell/gate/rules.py
+@@ -78,6 +78,7 @@ class Policy(NamedTuple):
+     dynamic: Rule
+     forbidden_names: frozenset[str]
+     system_dirs: frozenset[str]
++    loader_variables: frozenset[str]
+ 
+ 
+ def system_command_path(path: str, system_dirs: frozenset[str]) -> str | None:
+@@ -215,7 +216,7 @@ def _rule(data, system_dirs, parent_options=None):
+ @lru_cache(maxsize=8)
+ def _decode(contents):
+     doc = tomllib.loads(contents.decode())
+-    fields = {"version", "command", "dynamic", "forbidden_names", "system_dirs"}
++    fields = {"version", "command", "dynamic", "forbidden_names", "system_dirs", "loader_variables"}
+     if set(doc) != fields or doc["version"] != 1:
+         raise ValueError("invalid command-policy schema")
+     directories = frozenset(_strings(doc["system_dirs"]))
+@@ -224,6 +225,11 @@ def _decode(contents):
+         for path in directories
+     ):
+         raise ValueError("expected normalized absolute system directories")
++    loader_variables = frozenset(_strings(doc["loader_variables"]))
++    if not loader_variables or not all(
++        re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*\*?", name) for name in loader_variables
++    ):
++        raise ValueError("expected loader variable names")
+     rows = {}
+     for entry in doc["command"]:
+         entry = dict(entry)
+@@ -235,7 +241,9 @@ def _decode(contents):
+     dynamic = rows[doc["dynamic"]]
+     if not dynamic.attrs.get("feed") or dynamic.floor != "privileged":
+         raise ValueError("missing dynamic elevation semantics")
+-    return Policy(rows, dynamic, frozenset(_strings(doc["forbidden_names"])), directories)
++    return Policy(
++        rows, dynamic, frozenset(_strings(doc["forbidden_names"])), directories, loader_variables
++    )
+ 
+ 
+ def load(target_id: str | None) -> Policy:
+@@ -763,7 +771,17 @@ def classify(
+     nested: bool = False,
+ ) -> Verdict:
+     script = _literal_stdin(invocation)
+-    state = _Assessment(*policy, proposal, budget, assess_text, script, nested)
++    state = _Assessment(
++        policy.rows,
++        policy.dynamic,
++        policy.forbidden_names,
++        policy.system_dirs,
++        proposal,
++        budget,
++        assess_text,
++        script,
++        nested,
++    )
+     stdin = _stdin(invocation)
+     launcher = (
+         assess_text is not None
+diff --git a/targets/ubuntu-26.04/commands.toml b/targets/ubuntu-26.04/commands.toml
+index ba5ee98..bdf4954 100644
+--- a/targets/ubuntu-26.04/commands.toml
++++ b/targets/ubuntu-26.04/commands.toml
+@@ -3,6 +3,10 @@ version = 1
+ dynamic = "sudo"
+ forbidden_names = ["SUDO_ASKPASS", "SUDO_PROMPT"]
+ 
++# Variables glibc's dynamic loader reads before a program's own code runs (ld.so(8)).
++# A trailing * matches any suffix.
++loader_variables = ["GLIBC_TUNABLES", "LD_*"]
++
+ # Reviewed inventory parents and their merged-/usr aliases. Match exactly.
+ system_dirs = [
+     "/bin",
+diff --git a/tests/test_gate_bash_command_string.py b/tests/test_gate_bash_command_string.py
+index 2a75dc6..1de52a2 100644
+--- a/tests/test_gate_bash_command_string.py
++++ b/tests/test_gate_bash_command_string.py
+@@ -153,6 +153,94 @@ def test_elevated_opaque_payload_rejects_proposal():
+     assert OPAQUE in result.reasons
+ 
+ 
++NA = "not allowlisted"
++SESSION = "session builtin"
++LAUNCH_FORMS = [f"{LAUNCHER} -c 'true'", f"{LAUNCHER} <<< 'true'"]
++
++
++@pytest.mark.parametrize("origin", ["typed", "proposal"])
++@pytest.mark.parametrize("launch", LAUNCH_FORMS)
++@pytest.mark.parametrize(
++    ("before", "reasons"),
++    [
++        # Published as assignments.
++        ("export LD_LIBRARY_PATH=/x", {"assignment to LD_LIBRARY_PATH", SESSION, NA}),
++        ("LD_PRELOAD=/x", {"assignment to LD_PRELOAD", NA}),
++        ("typeset -x LD_AUDIT=/x", {"assignment to LD_AUDIT", "variable assignment", NA}),
++        ("export GLIBC_TUNABLES=x", {SESSION, NA}),
++        ("for LD_PRELOAD in /x; do :; done", {"assignment to LD_PRELOAD", NA}),
++        (": ${LD_PRELOAD:=/x}", {"assignment to LD_PRELOAD", NA}),
++        # Named by an operand only: no assignment record.
++        ("export LD_PRELOAD", {SESSION, NA}),
++        ("declare -x LD_PRELOAD", {NA}),
++        ("typeset -x LD_PRELOAD", {NA}),
++        ("read LD_PRELOAD", {NA}),
++        ("read -r a LD_PRELOAD", {NA}),
++        ("printf -v LD_PRELOAD x", {NA}),
++        ("printf -vLD_PRELOAD x", {NA}),
++        ("printf -v a -v LD_PRELOAD x", {NA}),
++        ("getopts a LD_PRELOAD", {NA}),
++        ("getopts -- a LD_PRELOAD", {NA}),
++        ("builtin read LD_PRELOAD", {SESSION, NA}),
++        ("command -p printf -v LD_PRELOAD x", {SESSION, NA}),
++        ("command builtin export LD_PRELOAD", {SESSION, NA}),
++    ],
++)
++def test_loader_variable_leaves_launch_unestablished(origin, launch, before, reasons):
++    # /usr/bin/env starts under the calling shell's environment: `-i` clears Bash's only.
++    result = classify(f"{before}; {launch}", origin)
++    assert (result.cls, result.rejected) == ("destructive", False)
++    assert reasons | {OPAQUE} <= set(result.reasons)
++
++
++@pytest.mark.parametrize("origin", ["typed", "proposal"])
++def test_nested_loader_variable_leaves_launch_unestablished(origin):
++    text = f"export LD_PRELOAD=/x; {command_string('true')}"
++    result = classify(command_string(text), origin)
++    assert (result.cls, result.rejected) == ("destructive", False)
++    assert {"assignment to LD_PRELOAD", SESSION, NA, OPAQUE} <= set(result.reasons)
++
++
++@pytest.mark.parametrize("origin", ["typed", "proposal"])
++@pytest.mark.parametrize("form", ["-c", "<<<"])
++def test_loader_floor_keeps_nested_results(origin, form):
++    launch = f"{LAUNCHER} {form} 'export SUDO_PROMPT=x'"
++    result = classify(f"export LD_LIBRARY_PATH=/x; {launch}", origin)
++    assert (result.cls, result.rejected) == ("destructive", True)
++    assert {"assignment to SUDO_PROMPT is rejected", OPAQUE} <= set(result.reasons)
++
++    # Red for `-c` only: a syntax error already keeps the floor on the stdin form.
++    parse_reason = next(r for r in classify("true &&", origin).reasons if "unparseable" in r)
++    result = classify(f"export LD_PRELOAD=/x; {LAUNCHER} {form} 'true &&'", origin)
++    assert (result.cls, result.rejected) == ("destructive", origin == "proposal")
++    assert {parse_reason, OPAQUE} <= set(result.reasons)
++
++
++@pytest.mark.parametrize("origin", ["typed", "proposal"])
++@pytest.mark.parametrize("launch", LAUNCH_FORMS)
++@pytest.mark.parametrize(
++    ("before", "expected"),
++    [
++        ("export FOO=x", ("session-altering", False, (SESSION, NA))),
++        ("export PATH=/tmp", ("session-altering", False, ("assignment to PATH", SESSION, NA))),
++        ("cd /tmp", ("mutating", False, (NA,))),
++        (
++            "sudo -S true",
++            ("privileged", True, ("requests elevation", "forbidden stdin option", NA)),
++        ),
++        # The name is data here: nothing writes the variable.
++        ("printf LD_PRELOAD", ("mutating", False, (NA,))),
++        ("printf -v a LD_PRELOAD", ("mutating", False, (NA,))),
++        ("getopts LD_PRELOAD a", ("mutating", False, (NA,))),
++        ("echo LD_PRELOAD=/x", ("mutating", False, (NA,))),
++        ("export LDFLAGS=x", ("session-altering", False, (SESSION, NA))),
++    ],
++)
++def test_other_input_keeps_established_launch(origin, launch, before, expected):
++    result = classify(f"{before}; {launch}", origin)
++    assert (result.cls, result.rejected, result.reasons) == expected
++
++
+ def assert_exhausted(command, reason):
+     result = classify(command)
+     assert (result.cls, result.rejected) == ("privileged", True)
+diff --git a/tests/test_gate_commands.py b/tests/test_gate_commands.py
+index 2e65e92..14c10bd 100644
+--- a/tests/test_gate_commands.py
++++ b/tests/test_gate_commands.py
+@@ -430,6 +430,9 @@ def test_unreadable_operand_keeps_child():
+         "bad-schema",
+         "relative-system-dir",
+         "unnormalized-system-dir",
++        "missing-loader-variables",
++        "empty-loader-variables",
++        "invalid-loader-variable",
+         "escape-file",
+         "escape-folder",
+         "traversal",
+@@ -456,6 +459,15 @@ def test_decision_c(bad, monkeypatch, tmp_path):
+     if bad in {"relative-system-dir", "unnormalized-system-dir"}:
+         spelling = "usr/bin" if bad == "relative-system-dir" else "/usr/../bin"
+         policy.write_text(POLICY.read_text().replace('"/bin",', f'"{spelling}",', 1))
++    if bad.endswith(("loader-variables", "loader-variable")):
++        reviewed = 'loader_variables = ["GLIBC_TUNABLES", "LD_*"]\n'
++        assert reviewed in POLICY.read_text()
++        spelling = {
++            "missing-loader-variables": "",
++            "empty-loader-variables": "loader_variables = []\n",
++            "invalid-loader-variable": 'loader_variables = ["*"]\n',
++        }[bad]
++        policy.write_text(POLICY.read_text().replace(reviewed, spelling, 1))
+     if bad == "escape-file":
+         policy.symlink_to(outside / "commands.toml")
+     if bad == "escape-folder":
