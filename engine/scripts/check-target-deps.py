@@ -1,11 +1,15 @@
-"""Doctor check: every dependency in nl-shell's pyproject.toml is installed in this .venv.
+"""Doctor check: every dependency in nl-shell's pyproject.toml is installed in the
+environment that runs this script.
 
 The twin of install-target-deps.sh: it reads the same list (runtime `dependencies` plus the
 `dev` extra) from the sibling checkout, so a dependency nl-shell adds is checked without
 editing pdca.toml. Exits 0 when each requirement is installed at a satisfying version;
 otherwise prints the unmet ones and exits 1.
 
-Usage: .venv/bin/python3 engine/scripts/check-target-deps.py [path/to/pyproject.toml]
+$PDCA_BASHWALKER, if set, replaces the bashwalker version nl-shell pins: the gates' environment
+may be ahead of that pin (lib/target-env.sh).
+
+Usage: <venv>/bin/python3 engine/scripts/check-target-deps.py [path/to/pyproject.toml]
 """
 
 from __future__ import annotations
@@ -34,6 +38,9 @@ def main(argv: list[str]) -> int:
     unmet = []
     for spec in wanted:
         req = Requirement(spec)
+        if req.name == "bashwalker" and os.environ.get("PDCA_BASHWALKER"):
+            spec = f"bashwalker=={os.environ['PDCA_BASHWALKER']}"
+            req = Requirement(spec)
         if req.marker is not None and not req.marker.evaluate():
             continue
         try:

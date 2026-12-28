@@ -295,9 +295,10 @@ extra_bootstrap = "./engine/scripts/install-target-deps.sh"
 # testing are reset on the next Do. "" ⇒ `nl-shell-pdca try` errors with a hint.
 [manual_test]
 # cmd = "python -m gramps"   # e.g. launch the app; a "./scripts/run-app.sh" wrapper also works
-# The patched REPL from the worktree's src/, on the instance venv (nl-shell's deps live
-# there). cwd is $PDCA_WORKTREE, so the venv is reached through $PDCA_BUNDLE.
-cmd = 'PYTHONPATH=src "$PDCA_BUNDLE/../../.venv/bin/python3" -m nl_shell'
+# The patched REPL from the worktree's src/, on the environment the gates use
+# (engine/scripts/lib/target-env.sh). cwd is $PDCA_WORKTREE, so it is
+# reached through $PDCA_BUNDLE.
+cmd = 'PYTHONPATH=src "$PDCA_BUNDLE/../../.venv-bashwalker-0.3.0/bin/python3" -m nl_shell'
 
 [tracker]
 system = "github"
@@ -910,15 +911,15 @@ level = "WARN"
 
 [[doctor.checks]]
 group = "engine"
-id = "pytest importable (.venv)"
-cmd = ".venv/bin/python3 -c 'import pytest'"
-hint = "make install — [install].extra_bootstrap installs nl-shell's deps + pytest into .venv"
+id = "pytest importable (gates)"
+cmd = ".venv-bashwalker-0.3.0/bin/python3 -c 'import pytest'"
+hint = "make install — [install].extra_bootstrap installs nl-shell's deps + pytest into the gates' environment"
 required = true
 
 [[doctor.checks]]
 group = "engine"
-id = "nl-shell runtime deps (.venv)"
-cmd = ".venv/bin/python3 engine/scripts/check-target-deps.py"
+id = "nl-shell runtime deps (gates)"
+cmd = "PDCA_BASHWALKER=0.3.0 .venv-bashwalker-0.3.0/bin/python3 engine/scripts/check-target-deps.py"
 hint = "make install — re-run it whenever nl-shell's pyproject.toml gains a dependency (checks every runtime + dev dependency listed there, with its version floor)"
 level = "WARN"
 
@@ -972,15 +973,15 @@ level = "WARN"
 [[doctor.checks]]
 group = "engine"
 id = "ptyprocess"
-cmd = ".venv/bin/python3 -c 'import ptyprocess'"
-hint = ".venv/bin/python3 -m pip install 'ptyprocess>=0.7' — nl-shell#10 (PTY session) adds it to pyproject.toml; make install picks it up once that merges"
+cmd = ".venv-bashwalker-0.3.0/bin/python3 -c 'import ptyprocess'"
+hint = ".venv/bin/python3 -m pip --python .venv-bashwalker-0.3.0/bin/python3 install 'ptyprocess>=0.7' — nl-shell#10 (PTY session) adds it to pyproject.toml; make install picks it up once that merges"
 level = "WARN"
 
 [[doctor.checks]]
 group = "engine"
 id = "pyyaml"
-cmd = ".venv/bin/python3 -c 'import yaml'"
-hint = ".venv/bin/python3 -m pip install 'PyYAML>=6' — nl-shell#143 (prompts YAML) adds it to pyproject.toml; make install picks it up once that merges"
+cmd = ".venv-bashwalker-0.3.0/bin/python3 -c 'import yaml'"
+hint = ".venv/bin/python3 -m pip --python .venv-bashwalker-0.3.0/bin/python3 install 'PyYAML>=6' — nl-shell#143 (prompts YAML) adds it to pyproject.toml; make install picks it up once that merges"
 level = "WARN"
 
 # The policy gate's parser (spec policy-gate/v1 §1.2): tree-sitter-bash, pinned in
@@ -988,27 +989,36 @@ level = "WARN"
 [[doctor.checks]]
 group = "engine"
 id = "tree-sitter-bash"
-cmd = ".venv/bin/python3 -c 'import tree_sitter, tree_sitter_bash; tree_sitter.Language(tree_sitter_bash.language())'"
-hint = ".venv/bin/python3 -m pip install 'tree-sitter>=0.25' 'tree-sitter-bash>=0.25' — nl-shell#12 adds them to pyproject.toml; make install picks them up once that merges"
+cmd = ".venv-bashwalker-0.3.0/bin/python3 -c 'import tree_sitter, tree_sitter_bash; tree_sitter.Language(tree_sitter_bash.language())'"
+hint = ".venv/bin/python3 -m pip --python .venv-bashwalker-0.3.0/bin/python3 install 'tree-sitter>=0.25' 'tree-sitter-bash>=0.25' — nl-shell#12 adds them to pyproject.toml; make install picks them up once that merges"
 level = "WARN"
 
-# The gate's walker at the version nl-shell#289 pins (ADR-0029). Once #289 merges,
-# `make install` installs it from nl-shell's pyproject.toml.
+# The gate's walker (ADR-0029). The version comes from engine/scripts/lib/target-env.sh and
+# is ahead of nl-shell's pin (0.2.1) until nl-shell#321 merges.
+[[doctor.checks]]
+group = "engine"
+id = "bashwalker-0.3.0"
+cmd = ".venv-bashwalker-0.3.0/bin/python3 -c 'import importlib.metadata as m; assert m.version(\"bashwalker\") == \"0.3.0\" and m.version(\"tree-sitter\") == \"0.27.0\"'"
+hint = ".venv/bin/python3 -m pip --python .venv-bashwalker-0.3.0/bin/python3 install 'bashwalker==0.3.0' 'tree-sitter==0.27.0' 'tree-sitter-bash==0.25.1'"
+level = "WARN"
+
+# The version nl-shell pins today, kept side by side in the instance's .venv. Earlier briefs
+# name this id.
 [[doctor.checks]]
 group = "engine"
 id = "bashwalker-0.2.1"
 cmd = ".venv/bin/python3 -c 'import importlib.metadata as m; assert m.version(\"bashwalker\") == \"0.2.1\" and m.version(\"tree-sitter\") == \"0.27.0\"'"
-hint = ".venv/bin/python3 -m pip install 'bashwalker==0.2.1' 'tree-sitter==0.27.0' 'tree-sitter-bash==0.25.1'"
+hint = ".venv/bin/python3 -m pip install 'bashwalker==0.2.1' 'tree-sitter==0.27.0' 'tree-sitter-bash==0.25.1' — drop this row once nl-shell#321 merges"
 level = "WARN"
 
-# The walk's work count (bashwalker#91, released in 0.2.1 and pinned by nl-shell#289):
+# The walk's work count (bashwalker#91, released in 0.2.1):
 # `Walk.work` lets the gate give one budget to an outer walk and every nested one.
 # Named by the #284 / #285 briefs. Probed with the C4 interpreter.
 [[doctor.checks]]
 group = "engine"
 id = "bashwalker-work-count"
-cmd = ".venv/bin/python3 -c 'import importlib.metadata as m, bashwalker as b; assert m.version(\"bashwalker\") == \"0.2.1\" and m.version(\"tree-sitter\") == \"0.27.0\"; w = b.walk(\":\").work; assert type(w) is int and w > 0, w'"
-hint = ".venv/bin/python3 -m pip install 'bashwalker==0.2.1' 'tree-sitter==0.27.0' 'tree-sitter-bash==0.25.1' — the nl-shell#289 pin; make install picks it up from nl-shell's pyproject.toml"
+cmd = ".venv-bashwalker-0.3.0/bin/python3 -c 'import importlib.metadata as m, bashwalker as b; assert m.version(\"bashwalker\") == \"0.3.0\" and m.version(\"tree-sitter\") == \"0.27.0\"; w = b.walk(\":\").work; assert type(w) is int and w > 0, w'"
+hint = ".venv/bin/python3 -m pip --python .venv-bashwalker-0.3.0/bin/python3 install 'bashwalker==0.3.0' 'tree-sitter==0.27.0' 'tree-sitter-bash==0.25.1' — or make install (engine/scripts/lib/target-env.sh)"
 level = "WARN"
 
 # Test-only oracle for the gate's differential parser test (spec policy-gate/v1,
@@ -1047,8 +1057,8 @@ level = "WARN"
 [[doctor.checks]]
 group = "engine"
 id = "pyyaml"
-cmd = ".venv/bin/python3 -c 'import yaml'"
-hint = ".venv/bin/python3 -m pip install 'PyYAML>=6' — nl-shell#16 (prompts YAML) adds it to pyproject.toml; make install picks it up once that merges"
+cmd = ".venv-bashwalker-0.3.0/bin/python3 -c 'import yaml'"
+hint = ".venv/bin/python3 -m pip --python .venv-bashwalker-0.3.0/bin/python3 install 'PyYAML>=6' — nl-shell#16 (prompts YAML) adds it to pyproject.toml; make install picks it up once that merges"
 level = "WARN"
 
 # The Unicode Character Database files the character-safety slice generates its vendored
