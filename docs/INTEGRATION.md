@@ -162,7 +162,11 @@ against nl-shell's `.oss-scanner/threat_model.md` (`agents/security-review.md`).
   the cycle produces the draft + the Do spec.
 - **Required project-specific frontmatter/sections:** a brief names its **milestone**
   and the ADRs it builds on. A brief touching the policy gate, PTY/sudo, taint, logging
-  or the installer names the threat-model inputs it affects. A change big enough for a
+  or the installer names the threat-model inputs it affects. A brief that touches a path
+  the T2 gate watches (the list in `engine/scripts/check-threat-model-touch.sh`) says in
+  its **Scope** which lines of `.oss-scanner/threat_model.md` the patch updates, or
+  "threat model: no change, because …". A brief that changes a spec does the same for
+  `docs/design/architecture/` (nl-shell `AGENTS.md`, "Docs currency"). A change big enough for a
   design proposal is written as an nl-shell proposal (`docs/design/proposals/`), not
   only as a PDCA design-proposal draft.
 
