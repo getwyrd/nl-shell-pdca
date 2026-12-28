@@ -244,3 +244,46 @@ Filed with the human's agreement, not applied in this session:
 - After pdca-harness#1306 lands and is re-rendered, plan advisories stop reporting a mismatch with an issue number that comes from the prompt.
 - After Codex is re-authenticated, `cyber_policy` failures should drop to 0. If they don't, reconsider which provider runs the security review.
 - After pdca-harness#1155 lands, gate slices name a corpus and need fewer rounds, and later spellings appear as filed follow-ups.
+
+# Act review — 2026-12-28 — cycles considered: issue_163, issue_164, issue_165, issue_170, issue_172, issue_173, issue_212, issue_213
+
+Reviewed the eight cycles completed since the 2026-12-25 review. issue_176 is planned but not built, so it is only used below as the first test of a delta.
+
+## What the cycles' records exposed
+
+- **A brief that doesn't name the threat model costs a rebuild.** Four briefs put a threat-model update in Scope (163, 173, 212, 213) and passed T2 in round 1. The other four (164, 165, 170, 172) got T2 `unverifiable` in round 1, and the auto-iterate rebuild was for that finding (§9 of each `iteration-v1/SUMMARY.md`). For 164, 170 and 172 it was the only reason; 165 also lacked an architecture update. In issue_170 the text added to the threat model was itself wrong, which cost a third build.
+- **Briefs for spec changes missed the architecture docs.** The plan advisory caught this on 164, 172 and 173, and Check caught it on 165. nl-shell `AGENTS.md` ("Docs currency") requires the update. Related upstream: [pdca-harness#1227](https://github.com/eduralph/pdca-harness/issues/1227), [#759](https://github.com/eduralph/pdca-harness/issues/759).
+- **The plan reviewer questioned a correct milestone** on 164, 165, 170 and 173. The maintainer had assigned M0 on 2026-12-09, but `notes.json` had no milestone field.
+- **Whether a new outright refusal fits within policy-gate v1** came up in §6 of both gate cycles (212, 213). The spec doesn't say. Routed below.
+- **Still recurring, already owned upstream (this instance is on v0.60.0):** slow convergence, with 5 builds for issue_212 and 4 for issue_163 ([#1155](https://github.com/eduralph/pdca-harness/issues/1155)); split advice from the round count alone, on a 6.6 KB patch in issue_170 ([#719](https://github.com/eduralph/pdca-harness/issues/719)); prior-art questions in every bundle ([#575](https://github.com/eduralph/pdca-harness/issues/575), closed for 0.61.0); items from earlier rounds repeated in §6 ([#642](https://github.com/eduralph/pdca-harness/issues/642), closed for 0.61.0).
+- **Earlier criteria.** All 24 reviewer runs and 24 security-review runs completed, with no provider refusal (12 last time). The records don't show why: the reviewer model changed on 2026-12-25, and whether Codex was re-authenticated is not recorded. pdca-harness#1306 is still open, so its effect can't be judged.
+
+## Process deltas
+
+Applied in this session with the human's agreement (working tree, not yet committed):
+
+- Ruleset: a brief that touches a path T2 watches says in Scope which threat-model lines the patch updates, or "threat model: no change, because …". A brief that changes a spec does the same for the architecture docs. (`docs/INTEGRATION.md` §6, "Required project-specific frontmatter/sections")
+- Plan source: fetch `milestone` with the tracker issue. (`pdca.toml`, `fields` of the `github` `[[plan.source]]`) Suggested upstream as the default: [pdca-harness#1309](https://github.com/eduralph/pdca-harness/issues/1309).
+
+## Follow-ups routed (not process deltas — work handed to an owner)
+
+- Another bug (nl-shell). Ctrl-C just after the model answers still ends the REPL (issue_170 §10). Filed [nl-shell#330](https://github.com/getwyrd/nl-shell/issues/330).
+- Another bug (nl-shell docs). Two pty-protocol v1 statements don't match the code (issue_163 and issue_173 §10). Filed [nl-shell#331](https://github.com/getwyrd/nl-shell/issues/331).
+- Design issue. Is a new outright refusal compatible within policy-gate v1? (issue_212 §10, issue_213 §6) Owner: human. Filed [nl-shell#332](https://github.com/getwyrd/nl-shell/issues/332).
+- Design issue. Is the wider `sudo` feed refusal worth its cost? (issue_212 §10) Owner: human. Filed [nl-shell#333](https://github.com/getwyrd/nl-shell/issues/333).
+- Another component (bashwalker), then nl-shell. bashwalker reports each command's stdin on lines with `exec`, and the gate then drops its own `exec` logic (issue_212 §10, the route the human chose). Filed [bashwalker#202](https://github.com/getwyrd/bashwalker/issues/202) and [nl-shell#334](https://github.com/getwyrd/nl-shell/issues/334).
+- Added to existing nl-shell issues: the `CHLD` trap variant on [#150](https://github.com/getwyrd/nl-shell/issues/150#issuecomment-8162074737) (issue_173 §10), and "#121 before live execution" on [#266](https://github.com/getwyrd/nl-shell/issues/266#issuecomment-8162075249) (issue_172 §10).
+- Added to existing pdca-harness issues: convergence counts on [#1155](https://github.com/eduralph/pdca-harness/issues/1155#issuecomment-8162073969) and split-advice cases on [#719](https://github.com/eduralph/pdca-harness/issues/719#issuecomment-8162074349).
+- Checked and already tracked: the issue_213 §10 follow-up is covered on [nl-shell#321](https://github.com/getwyrd/nl-shell/issues/321).
+- Open Act item. The issue_213 reviews mention further forms and withhold the details. Owner: human. Next step: check whether nl-shell#321 covers them all; if not, report privately under nl-shell `SECURITY.md`. Keep details out of this log.
+- Open Act item. issue_176's Scope names no threat-model change, although it touches a T2 path. Owner: human. Next step: settle that line in the brief before Do.
+- Open Act item, updated. bashwalker#143 is fixed and 0.3.0 is released. Owner: human. Next step: add a regression test for it with the pin move in nl-shell#321.
+- Open Act item. Record whether Codex was re-authenticated with the hardware key. Owner: human.
+- Carried over. No review re-run outside a bundle was needed this time, so nothing to file; keep watching. The briefs again declare one surface (`cli` or `data`) while changing code and spec, and no missed review was seen. Owner: Act.
+- Carried over, still open. nl-shell#198 should point to #204, not "child-1, child-2" (owner: human). Separating top-level from recursive work limits remains a design decision for the maintainer. nl-shell#303 and #304 are open.
+- Process-delta ledger (`process/act-ledger.json`): signals stay `open`. The architecture-update signal maps to the `docs/INTEGRATION.md` delta; mark it resolved once new briefs show it works. The two new-refusal and plan-advisory signals need no process delta.
+
+## How effectiveness will be judged
+
+- In the next 5 cycles whose brief is written after today, no round-1 rebuild should be caused only by a missing threat-model or architecture update. If a brief says "no change, because …" and Check still rebuilds for it, look at how the reviewer tags that finding.
+- Plan advisories on newly fetched issues should no longer report an assigned milestone as unconfirmed.
