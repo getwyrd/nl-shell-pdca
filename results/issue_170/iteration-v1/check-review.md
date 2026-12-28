@@ -1,0 +1,18 @@
+Issue #170 asks that Ctrl-C cancel a pending ordinary or staged model request, close its connection and leave the REPL ready for the next line.
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | NEEDS-HUMAN | Confirm whether merged or rejected work on `tests/test_teacher_client.py` affects the regression criteria — the brief records both history checks only for `src/nl_shell/repl.py`, and the local snapshot has one commit and no PR history (`brief.md:7`, `brief.md:17`). |
+| C2 Reproduction (red pre-fix) | PASS | Both request modes lost the session after one read while waiting for the client, matching the reported symptom in the frozen TCP run and my independent SIGINT probe (`gate-logs/C4-verify.log:96`, `gate-logs/C4-verify.log:216`, `gate-logs/C4-verify.log:416`). |
+| C3 Change | PASS | Ordinary and staged proposals share the affected wait, while prompt clearing, command submission and agent cleanup retain separate interrupt handling (`src/nl_shell/repl.py:217`, `:240–246`, `:365`, `:395–401`, `:460–464`). |
+| C4 Verification (red→green) | PASS | The frozen TCP run shows only the two cancellation cases failing without the fix and all 84 passing with it, including both two-second bounds (`gate-logs/C4-verify.log:13–15`, `gate-logs/C4-verify.log:420–424`, `tests/test_teacher_client.py:908–910`). |
+| C5 Causal adequacy | PASS | The client already abandons an interrupted exchange. Handling the escaping interrupt at the proposal wait preserves the session and prevents the cancelled turn reaching assessment or review (`src/nl_shell/teacher_client.py:548–550`, `src/nl_shell/repl.py:394–405`). |
+| T1 Structure | PASS | Both cases signal only after the server reads the body and restore the prior signal handler, keeping the regression independent of a live model and other tests (`tests/test_teacher_client.py:85–98`, `:837–845`, `:856–871`). |
+| T2 Shape | NEEDS-HUMAN | Decide whether cancellation needs a threat-model amendment — the path check flagged the REPL, but existing rules already preserve turn status on cancellation and require gating before execution (`gate-logs/T2-threat-model.log:10`, `.oss-scanner/threat_model.md:199–205`). |
+| T3 Runtime | PASS | The frozen suite recorded 7,791 passes, two skips and five forkpty warnings. All 48 REPL tests passed locally, including prompt Ctrl-C (`gate-logs/T3-suite.log:120–131`, `tests/test_repl.py:73–76`). |
+| T4 Contribution | N/A | The PR description is drafted after Check and the required contribution audit runs at publish. The separate docs checks passed again locally, including six tests, immutability, 94 links and 30 ADRs (`gate-logs/T4-contribution.log:10`, `gate-logs/host-docs.log:18–23`). |
+| T5 Judgment | PASS | Ordered request bodies, exact output and the sole gate call for the follow-up distinguish successful recovery from a misplaced signal, timeout or lost request (`tests/test_teacher_client.py:895–915`). |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Confirm that one “Model request cancelled.” line and an immediately usable prompt give enough feedback in both modes, even though the sent input can remain visible in `:context` (`brief.md:24–27`, `src/nl_shell/repl.py:393–401`). |
+
+**Independent replay.** The sandbox denied TCP socket creation and Unix socket traffic. I stashed only the production fix and sent real SIGINT during `TeacherClient.complete` with a stalled in-memory substitute for the HTTP exchange. Both modes raised after one read. After restoring the fix, both returned to the prompt in under 1 ms, displayed the follow-up proposal and exited with status 0 at EOF. Socket closure is supported by the frozen TCP run alone. The restored target diff matched `patch.diff` byte for byte.
+<!-- pdca:leaf-complete -->

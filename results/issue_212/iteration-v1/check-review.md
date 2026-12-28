@@ -1,0 +1,22 @@
+Review #212 — Keep the §5 refusal when a redirect on an elevating command or its group can preserve an incoming stdin feed, while preserving unrelated verdicts.
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | NEEDS-HUMAN | Decide whether new outright refusals belong in v1 — the compatibility clause explicitly covers class raises, and a refusal removes the option to confirm (`docs/design/specs/policy-gate/v1.md:45`, `docs/design/specs/policy-gate/v1.md:821`, `docs/design/adr/0013-policy-gate-v2.md:115`). |
+| C2 Reproduction (red pre-fix) | PASS | With production stashed, both origins accepted the piped `</dev/stdin` example without the feed reason. The same 62 tests failed as in the frozen run (`gate-logs/C4-verify.log:70`, `gate-logs/C4-verify.log:124`, `gate-logs/C4-verify.log:3279`). |
+| C3 Change | NEEDS-HUMAN | Confirm prior art for the remaining paths — `brief.md:22` records merged and closed work for parse.py and rules.py only. The seven-path history query returned only the synthetic base, so precedent for the entry point, tests and three docs remains unsettled (see `src/nl_shell/gate/__init__.py:263`, `tests/test_policy_gate.py:546` and T2). |
+| C4 Verification (red→green) | PASS | Restoring production yielded 287 passes with the pinned parser and walker. The 62 failures included 60 refusal cases, a budget assertion and one missing helper on the base (`pyproject.toml:20`, `gate-logs/C4-verify.log:15`, `gate-logs/C4-verify.log:3212`, `gate-logs/C4-verify.log:3275`). |
+| C5 Causal adequacy | NEEDS-HUMAN [impl] | Keep an unrelated fd 2 here-document from blocking confirmation — both origins now reject `sudo true 2<<E </dev/stdin\nhi\nE` even though Bash retained the original stdin. The feed check counts every descriptor (`src/nl_shell/gate/rules.py:585`, `docs/design/specs/policy-gate/v1.md:696`). |
+| T1 Structure | PASS | Both origins exercise the public Ubuntu classifier, with separate checks for walker facts, independent rejection reasons and unchanged controls (`tests/test_policy_gate.py:57`, `tests/test_policy_gate.py:546`, `tests/test_policy_gate.py:610`, `tests/test_policy_gate.py:644`). |
+| T2 Shape | PASS | Confirmed the threat model covers the changed policy and residual limits. The spec and architecture distinguish an ordinary file from retained stdin (`gate-logs/T2-threat-model.log:10`, `.oss-scanner/threat_model.md:283`, `docs/design/specs/policy-gate/v1.md:699`, `docs/design/architecture/08-crosscutting-concepts.md:74`). |
+| T3 Runtime | PASS | The frozen suite passed 7,886 tests with two skips (`gate-logs/T3-suite.log:131`). Locally 7,833 passed and three skipped. All 52 failures traced to denied socket operations in unrelated tests (`tests/test_reader.py:291`, `tests/test_teacher_client.py:161`, `tests/test_teacher_endpoint.py:193`). |
+| T4 Contribution | N/A | The PR description is drafted after Check. The contribution audit runs at publish (`gate-logs/T4-contribution.log:10`). The separate docs rerun passed six tests, immutability, 94 links and 30 ADRs (`gate-logs/host-docs.log:18`). |
+| T5 Judgment | NEEDS-HUMAN [impl] | Extend the no-feed budget control to comments — a pipe character in a comment alone changed a confirmable `cat` list into a privileged rejection for both origins (`src/nl_shell/gate/__init__.py:266`, `tests/test_policy_gate.py:651`, `docs/design/specs/policy-gate/v1.md:656`). |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Decide whether to extend the inherited-feed presumption to commands and groups on the line — it protects both origins when stdin is uncertain, with extra refusals and a smaller effective work allowance (`brief.md:11`, `docs/design/specs/policy-gate/v1.md:656`, `.oss-scanner/threat_model.md:289`). |
+
+### Reproduced regressions
+
+- **C5 · P2** — On the base, the fd 2 case above was privileged and confirmable. The patch adds `forbidden stdin feed`. With `cat` standing in for `sudo true` and a regular file on stdin, Bash read all 10,279 original bytes. With `</dev/stderr` instead, it read only `hi\n`. Pair these cases in the tests so the genuine feed stays refused (`tests/test_policy_gate.py:582`).
+- **T5 · P2** — Classify `"cat </dev/stdin" + "; ls" * 800 + " # |"` on Ubuntu 26.04, with both origins. The base returned `mutating`, confirmable. The patch returned `privileged`, rejected with `work budget exceeded`. Changing the comment to `# x` restored the base verdict. The second walk should spend the shared allowance when needed without counting comment text as a feed.
+
+<!-- pdca:leaf-complete -->

@@ -1,0 +1,16 @@
+fix(session): Treat a lone 0x9b as text in alternate-screen capture
+
+nl-shell leaves out of a command's result whatever is drawn on the alternate
+screen, as used by vim, less or htop. It also took a lone 0x9b byte for the
+8-bit CSI, which a UTF-8 terminal does not: it shows U+FFFD and stays where
+it is. Output could therefore fake a reset, so that capture resumed while the
+terminal was still on the alternate screen, or fake a set, so that output the
+user could see was missing from the result.
+
+Only ESC [ and U+009B (the bytes C2 9B) now introduce these sequences. The
+real terminal is assumed to decode UTF-8. On one that acts on a raw 0x9b,
+9B ?47h enters the alternate screen without stopping capture, and 9B ?47l
+leaves a screen entered with ESC [?47h without resuming it. The pty-protocol
+spec, the architecture notes and the threat model state this.
+
+Fixes #164

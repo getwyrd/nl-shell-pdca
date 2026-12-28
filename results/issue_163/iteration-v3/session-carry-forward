@@ -1,0 +1,9 @@
+The filter design is right, but its list has gaps, reproduced on the patched filter at sign-off. Close them and keep the rest of the patch.
+- Always remove DECCARA (`CSI … $ r`) and DECRARA (`CSI … $ t`), whatever their parameters: xterm's ctlseqs documents attribute 8 (conceal) for both. The existing `t` entry does not match `$t`.
+- Always remove XTTITLEPOS (`CSI # S`): xterm answers it.
+- Take private mode 2048 (in-band resize reports) out of `CSI ? … h`: terminals that have it may answer at once. Keep any other modes in the same sequence, and drop the sequence if none is left. This overrides the brief's "Kept" entry for private modes, for 2048 only.
+- Add all of these to the pty-protocol v1 §6.2 lists and to the tests, in the `ESC` and the UTF-8 C1 spelling, including 2048 combined with another mode.
+- Keep `CSI ? 1004 h`, the mouse modes and `CSI ? … c`, but name them as known limits in §6.2 and the threat model: they can make some terminals send input (1004 and mouse on a later user action; `CSI ? … c` perhaps on `st`, not tested).
+- Correct the §6.2 stall limit: if the queue overflowed earlier in the run, the terminal holds a prefix of what was queued, not of the whole filtered copy.
+- Check that the threat model's statement that #78's terminal-query condition "is met" is true after these changes.
+- Accepted, leave as they are: the `58;5;n` to `58:5:n` rewrite, dropping SGR parameters over 999, and removing `ESC k` titles and the other extra requests §6.2 lists.

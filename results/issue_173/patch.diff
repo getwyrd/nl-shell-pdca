@@ -1,0 +1,313 @@
+diff --git a/.oss-scanner/threat_model.md b/.oss-scanner/threat_model.md
+index 574a0a5..e826ba7 100644
+--- a/.oss-scanner/threat_model.md
++++ b/.oss-scanner/threat_model.md
+@@ -36,6 +36,9 @@ user ─> REPL ─> command model (local) ─> policy gate ─> persistent bash
+   kernel does not allow TIOCSTI (a process pushing input into its terminal as if it had been
+   typed). If the kernel allows it, or the setting cannot be read, no bash is started: the
+   session is degraded, has no process and refuses every command.
++  Later snapshots are compared with the first one, so a session whose `~/.bashrc` disabled a
++  builtin the snapshot hooks use (`enable -n`) starts degraded; if no usable first snapshot
++  arrives, starting fails with an error and there is no session.
+ - **Quarantined reader**: a separate request to the same model server that reads raw
+   untrusted text and returns only fixed choices and validated names (ADR-0017, spec
+   `reader-schema/v1`). The command model never sees the raw text it read. Built in
+diff --git a/docs/design/architecture/10-quality-risks-glossary.md b/docs/design/architecture/10-quality-risks-glossary.md
+index c425c21..59d6a0d 100644
+--- a/docs/design/architecture/10-quality-risks-glossary.md
++++ b/docs/design/architecture/10-quality-risks-glossary.md
+@@ -68,7 +68,7 @@ lands, it is canonical and this table points to it.
+ | **Control channel** | The pipe on fd 3 the PTY session writes start/done records and snapshots to; printed text can't reach it (ADR-0014) |
+ | **Confirm** | The user's explicit yes (or edit) before a non-read-only command runs |
+ | **Correction pair** | Training pair mapping an outdated habit to the target's way (initially 26.04) |
+-| **Degraded mode** | The session state nl-shell enters when the control channel misbehaves, its hooks were changed or another session check fails: no further command is sent to the session until it is restarted. If the kernel allows TIOCSTI, nl-shell refuses before bash starts: the session is degraded and has no bash process |
++| **Degraded mode** | The session state nl-shell enters when the control channel misbehaves, its hooks were changed or another session check fails: no further command is sent to the session until it is restarted. A session also starts degraded when `~/.bashrc` left it in a state the checks cannot work with, such as a disabled builtin that the hooks use. If `~/.bashrc` keeps a usable first snapshot from arriving (by disabling `printf`, for example), starting fails with an error and there is no session. If the kernel allows TIOCSTI, nl-shell refuses before bash starts: the session is degraded and has no bash process |
+ | **Execution filter** | Keeping a training pair only if its command ran correctly in a fresh snapshot of the target's VM (initially 26.04) |
+ | **GGUF** | llama.cpp's model file format; one format for every GPU vendor |
+ | **Grounded generation** | The teacher writes training pairs from a tool's real man page, not from memory |
+diff --git a/docs/design/specs/pty-protocol/v1.md b/docs/design/specs/pty-protocol/v1.md
+index 1491bfb..247c2b7 100644
+--- a/docs/design/specs/pty-protocol/v1.md
++++ b/docs/design/specs/pty-protocol/v1.md
+@@ -77,6 +77,22 @@ handling (ADR-0015), or what captured output is used for (taint, ADR-0016).
+      `eval`, which `~/.bashrc` can disable, so the value itself is checked. A `~/.bashrc`
+      that sets such a `PS4` (for example `PS4='+ ${BASH_SOURCE}:${LINENO}: '`) gets a
+      degraded session;
++   - start degraded, with a reason naming the builtin, if `~/.bashrc` disabled
++     (`enable -n`) a builtin the hooks call (`HOOK_BUILTINS`, §3). What a disabled builtin
++     reads fails the same way in the baseline and in every later snapshot, so `H` would
++     never change. nl-shell takes the disabled builtins from the baseline's `B`, and does
++     not trust the two builtins that list them: a `B` line that is not `enable -n <name>`
++     counts as `enable` disabled, and an `F` without nl-shell's own `__nls_snap` as
++     `compgen` disabled. This is a user-visible change: a `~/.bashrc` that disables one of
++     these builtins gets a degraded session, or none at all. There is none if no usable
++     baseline arrives: with `printf`, `set` or `builtin` disabled nl-shell gets no complete
++     baseline before its start timeout, and with `declare` disabled it rejects the one it
++     gets. Starting then fails with an error and returns no session. The same can happen
++     with `return`, if a prompt hook of the user's needs it. This check does not degrade
++     the session for any other disabled builtin, or for a function or alias named like a
++     hook builtin (except a function named `builtin`: threat model, Known gaps). The other
++     start checks still apply: `enable -n readonly` or `enable -n unset` degrades the
++     session because the pins above are then missing;
+    - escape the record fields in a subshell that sets `LC_ALL=C` (with `\builtin declare`,
+      which fails harmlessly if `LC_ALL` is readonly): `H` lists raw bytes 0xa0-0xff in the
+      key bindings, and in a UTF-8 locale bash 5.1 is then about ten times slower to replace
+@@ -85,7 +101,9 @@ handling (ADR-0015), or what captured output is used for (taint, ADR-0016).
+    - capture stderr (`2>&1`) in every command substitution in the hooks, so a failing or
+      disabled builtin never yields an empty value that matches the baseline;
+    - return at once from a hook function whose first `\builtin set` fails (`set` or
+-     `builtin` disabled), so no record is written and the prompt rule (§4.2) applies;
++     `builtin` disabled), so no record is written. If a command disabled it, the prompt
++     rule (§4.2) then degrades the session; if `~/.bashrc` did, no baseline arrives and
++     starting fails (above);
+    - set `PS0` and `PROMPT_COMMAND` as in the reference rcfile below.
+ 3. Reference rcfile (tested on bash 5.1, 5.2 and 5.3, the supported releases: CI builds
+    each with `scripts/build_bash.py`; `src/nl_shell/session.py` `RCFILE`, and
+@@ -266,10 +284,22 @@ builtin eval "$__nls_ea"; builtin unset __nls_ea
+      `readonly`, or gave `PS1`/`PS2` an attribute nl-shell cannot reset (such as
+      `readonly`) starts degraded: a DEBUG trap set later could hide itself from the
+      snapshot, `PS4` or the mail check could run code nl-shell cannot see, or `PS1` is
+-     expanded after the snapshot. Disabling `set`, `printf` or `builtin` stops the records
+-     (both hook functions return at once when their first `\builtin set` fails); the
+-     prompt rule (§4.2) then degrades the session. The gaps that remain are listed in the
+-     threat model (`.oss-scanner/threat_model.md`, Known gaps).
++     expanded after the snapshot.
++
++     Disabling a builtin the hooks call has a different result at start than later:
++     - `~/.bashrc` disabled it, and a usable baseline arrives: the session starts
++       degraded, because a reading that fails in the baseline too would never show a
++       change.
++     - `~/.bashrc` disabled it, and no usable baseline arrives (`declare`, `printf`, `set`,
++       `builtin`, and in some cases `return`: §1.2): starting fails with an error and
++       returns no session. The prompt rule (§4.2) does not apply, as it needs a paste.
++     - A command disabled it in a running session: the session degrades at that command.
++       `H` shows the change, except with `set`, `printf` or `builtin`, which stop the
++       records (both hook functions return at once when their first `\builtin set`
++       fails); the prompt rule then degrades the session.
++
++     The gaps that remain are listed in the threat model (`.oss-scanner/threat_model.md`,
++     Known gaps).
+ 
+ ### 2. Records
+ 
+@@ -426,8 +456,10 @@ depends on nl-shell being scheduled inside a window bash does not wait for.
+      `MAILCHECK` `readonly`, the baseline `H` does not show both pinned (`PS4` readonly,
+      `MAILCHECK` readonly and unset: `enable -n` or a function named `builtin` can stop
+      the pins), the pinned `PS4` holds `$`, a backtick or a backslash, `PS1` or `PS2`
+-     has an attribute nl-shell cannot reset (§1.3),
+-     or R at the first prompt does not have readline's values (§3).
++     has an attribute nl-shell cannot reset (§1.3), the baseline shows a builtin the hooks
++     call disabled, or does not show that `enable` and `compgen` worked (§1.2),
++     or R at the first prompt does not have readline's values (§3). All of these need a
++     usable baseline: without one, starting fails with an error and returns no session.
+ 
+    Every degrade carries a reason (text for the user) and a fixed code saying which check
+    fired: `h-changed` (`H` differs), `missing-record` (a snapshot record missing, or the
+diff --git a/src/nl_shell/session.py b/src/nl_shell/session.py
+index 5a38990..a26088a 100644
+--- a/src/nl_shell/session.py
++++ b/src/nl_shell/session.py
+@@ -94,8 +94,10 @@ HOOK_STATE_VARS = (
+ # functions, PS0 and nl-shell's PROMPT_COMMAND element, plus `builtin` itself (the rcfile
+ # lists them quoted, so the list never reads as a call). H lists which of them are disabled, so
+ # `enable -n` of one degrades at that command's snapshot; other disabled builtins are only
+-# reported in B. Disabling `printf`, `builtin` or `set` stops the hooks writing records at
+-# all; the prompt rule then degrades the session ("no done record").
++# reported in B. A command that disables `printf`, `builtin` or `set` stops the hooks writing
++# records at all; the prompt rule then degrades the session ("no done record"). One that
++# ~/.bashrc disabled is the same in every H, so the baseline is checked for it
++# (`_blind_builtins`); if no usable baseline arrives, `Session.start` raises instead.
+ HOOK_BUILTINS = (
+     ":",
+     "alias",
+@@ -163,9 +165,10 @@ _V_VARS = (
+ #   variables except history-size, the key bindings of the five keymaps, and history
+ #   expansion. Every `$( … )` in the hooks keeps stderr, so a failing builtin never yields a
+ #   baseline-matching empty value. If a hook function's first `\builtin set` fails (`set`
+-#   or `builtin` disabled) it returns, so no record is written and the prompt rule fires
+-#   (a plain `return`: with `builtin` disabled `\builtin return` would fail too, and every
+-#   later `\builtin` would run bash's command-not-found handler).
++#   or `builtin` disabled) it returns, so no record is written: after a command the prompt
++#   rule fires, at start no baseline arrives and `Session.start` raises (a plain `return`:
++#   with `builtin` disabled `\builtin return` would fail too, and every later `\builtin`
++#   would run bash's command-not-found handler).
+ # - the terminal settings are not bash state: nl-shell reads them from outside (spec §3).
+ # - last before E, `__nls_snap` drains bash's stdin (`read -N`, non-canonical, so a partial
+ #   line goes too) until 50 ms pass with nothing to read: input forwarded while the command
+@@ -384,6 +387,10 @@ _UNPINNED_NAMES = {_UNPINNED + name for name in _PINNED}
+ # which ~/.bashrc can disable. A value `declare -p` shows in `$'…'` form fails it too.
+ _PS4_SAFE = r'declare -\S*r\S* PS4(="[^"$`\\]*")?'
+ 
++# One line of B (`enable -n`). With `enable` disabled B holds bash's error text instead,
++# which never matches.
++_DISABLED_LINE = r"enable -n (\S+)"
++
+ _TERMIOS_FIELDS = ("iflag", "oflag", "cflag", "lflag", "ispeed", "ospeed", "cc")
+ 
+ # R, the terminal fields readline sets itself while it reads a line (rltty.c,
+@@ -673,10 +680,13 @@ class Session:
+     @classmethod
+     def start(cls, *, timeout: float = 10.0, **kwargs) -> "Session":
+         """Check that the kernel does not allow TIOCSTI (§4.2), then start bash and wait
+-        for the baseline snapshot (§1, §3). Raises if starting bash fails. If the check
+-        fails, the session is returned degraded with no bash: ``pid``, ``baseline`` and
+-        ``snapshot`` are None. A session that cannot apply the prompt rule is returned
+-        degraded too, with its bash."""
++        for the baseline snapshot (§1, §3). Raises, and returns no session, if starting
++        bash fails or no usable baseline arrives: :class:`SessionTimeout` if it is not
++        complete within ``timeout`` (a ~/.bashrc that disables ``printf``, say),
++        :class:`SessionDegraded` if it breaks the protocol or bash exits. If the TIOCSTI
++        check fails, the session is returned degraded with no bash: ``pid``, ``baseline``
++        and ``snapshot`` are None. A session whose baseline fails a start check, or that
++        cannot apply the prompt rule, is returned degraded too, with its bash."""
+         session = cls(**kwargs)
+         try:
+             session._spawn(timeout)
+@@ -821,6 +831,13 @@ class Session:
+                 "PS1 or PS2 could not be reset after ~/.bashrc (readonly, or another"
+                 " attribute): bash expands it after the snapshot, before readline"
+             )
++        elif blind := _blind_builtins(baseline):
++            self._tracker.degrade(
++                "after ~/.bashrc nl-shell's hooks cannot use the builtin "
++                + " or ".join(f"'{name}'" for name in blind)
++                + " (disabled with enable -n?): a later change to the session could go"
++                " unseen"
++            )
+ 
+     def _remove_rcfile(self) -> None:
+         if self._rcdir is not None:
+@@ -1481,6 +1498,23 @@ class Session:
+         return self._tracker.feed(data)
+ 
+ 
++def _blind_builtins(baseline: Snapshot) -> list[str]:
++    """The hook builtins that did not work, or are not shown to have worked, when the
++    baseline was taken. Whatever they read then failed the same way as it will in every
++    later snapshot, so comparing ``H`` with the baseline would never show a change.
++
++    ``enable`` and ``compgen`` can be disabled themselves, so each is judged by its own
++    output: every line of ``B`` must be an ``enable -n`` line, and ``F`` (`compgen -A
++    function`) must list nl-shell's own hook. ``B`` then names the others."""
++    blind = set()
++    for line in baseline.disabled_builtins.splitlines():
++        match = re.fullmatch(_DISABLED_LINE, line)
++        blind.add(match[1] if match else "enable")
++    if "__nls_snap" not in baseline.functions:
++        blind.add("compgen")
++    return sorted(blind.intersection(HOOK_BUILTINS))
++
++
+ def _pty_slave_rdev(master_fd: int) -> int | None:
+     """The device number of the PTY slave paired with ``master_fd``, or None if unknown."""
+     try:
+diff --git a/tests/test_session.py b/tests/test_session.py
+index 151e20a..a4ff9d7 100644
+--- a/tests/test_session.py
++++ b/tests/test_session.py
+@@ -1888,3 +1888,105 @@ def test_bashrc_functrace_starts_degraded(start_session, monkeypatch, setting):
+     assert session.degraded
+     _assert_refused_unsent(session, pty_writes, "echo hello")
+     assert "functrace" in session.degraded_reason
++
++
++# ---- (#173) a ~/.bashrc that disables a builtin the hooks use --
++
++# With these disabled no usable baseline may arrive, so Session.start may raise: only the
++# exception named here (`return`: only if a prompt hook such as VTE's needs it).
++_NO_BASELINE_BUILTINS = {
++    "declare": "SessionDegraded",
++    "printf": "SessionTimeout",
++    "return": "SessionTimeout",
++    "set": "SessionTimeout",
++    "builtin": "SessionTimeout",
++}
++_BLIND_START_BUILTINS = (
++    ":", "alias", "bind", "compgen", "enable", "eval", "jobs", "read", "shift", "shopt",
++    "trap",
++)
++
++
++def test_blind_start_builtins_and_the_raising_ones_are_all_hook_builtins():
++    names = [*_BLIND_START_BUILTINS, *_NO_BASELINE_BUILTINS]
++    assert sorted(names) == sorted(_session_module().HOOK_BUILTINS)
++
++
++@pytest.mark.parametrize("name", _BLIND_START_BUILTINS)
++def test_bashrc_disabling_a_hook_builtin_starts_degraded(start_session, monkeypatch, name):
++    _write_bashrc(f"enable -n {name}\n")
++    pty_writes = _spy_on_pty_writes(monkeypatch)
++    session, _ = start_session()
++    assert session.degraded
++    assert f"'{name}'" in session.degraded_reason
++    _assert_refused_unsent(session, pty_writes, "echo hello")
++
++
++@pytest.mark.parametrize("name, raised", _NO_BASELINE_BUILTINS.items(),
++                         ids=_NO_BASELINE_BUILTINS)
++def test_bashrc_disabling_a_record_builtin_never_starts_healthy(start_session, monkeypatch,
++                                                                name, raised):
++    _write_bashrc(f"enable -n {name}\n")
++    pty_writes = _spy_on_pty_writes(monkeypatch)
++    try:
++        session, _ = start_session()
++    except getattr(_session_module(), raised):  # any other exception fails the test
++        return
++    assert session.degraded
++    assert f"'{name}'" in session.degraded_reason
++    _assert_refused_unsent(session, pty_writes, "echo hello")
++
++
++@pytest.mark.parametrize(
++    "names, named",
++    [("compgen enable", ["compgen", "enable"]), ("compgen alias", ["compgen", "alias"])],
++    ids=["compgen-enable", "compgen-alias"],
++)
++def test_bashrc_disabling_the_builtins_that_list_disabled_ones(start_session, monkeypatch,
++                                                               names, named):
++    _write_bashrc(f"enable -n {names}\n")
++    pty_writes = _spy_on_pty_writes(monkeypatch)
++    session, _ = start_session()
++    assert session.degraded
++    for name in named:
++        assert f"'{name}'" in session.degraded_reason
++    _assert_refused_unsent(session, pty_writes, "echo hello")
++
++
++@pytest.mark.parametrize(
++    "disabled, first, second",
++    [
++        ("compgen", "alias zz='touch MARK'; enable -n alias", "zz"),
++        ("alias", "BASH_ALIASES[zz]='touch MARK'", "zz"),
++        ("trap", "enable trap; trap 'touch MARK' DEBUG; enable -n trap", "true"),
++        ("bind", "enable bind; bind -x '\"\\C-m\": \"touch MARK\"'; enable -n bind", "true"),
++    ],
++    ids=["compgen", "alias", "trap", "bind"],
++)
++def test_bashrc_disabled_builtin_cannot_hide_a_change(start_session, monkeypatch, tmp_path,
++                                                      disabled, first, second):
++    _write_bashrc(f"enable -n {disabled}\n")
++    pty_writes = _spy_on_pty_writes(monkeypatch)
++    marker = tmp_path / "MARK"
++    session, _ = start_session()
++    # The commands run before the asserts: on a session that starts healthy they show the harm.
++    pty_writes.clear()
++    outcomes = [_try_run(session, first), _try_run(session, second)]
++    time.sleep(0.2)
++    assert not marker.exists()
++    assert session.degraded
++    assert pty_writes == []
++    assert all(isinstance(o, _session_module().SessionDegraded) for o in outcomes)
++
++
++@pytest.mark.parametrize(
++    "bashrc",
++    ["enable -n echo\n", "compgen() { :; }\n", "alias compgen=:\n"],
++    ids=["other-builtin", "function", "alias"],
++)
++def test_bashrc_not_touching_a_hook_builtin_starts_healthy(start_session, bashrc):
++    _write_bashrc(bashrc)
++    session, _ = start_session()
++    assert not session.degraded, session.degraded_reason
++    assert _run(session, "printf 'hello\\n'").text == "hello\n"
++    assert not session.degraded, session.degraded_reason

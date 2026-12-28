@@ -1,0 +1,25 @@
+# Adversary review: issue 163 / filter-mirrored-output
+
+**Verdict:** I could not refute the fix within the brief's lists. The red→green proof holds. Three gaps between the brief's "Removed"/"Kept" lists and its invariant need a human decision.
+
+## Attempts that failed to refute
+
+- **Red→green evidence holds.** I re-ran `tests/test_session_terminal.py` on the target: 155 passed. On the unpatched base with the new test file, I ran a 22-test subset of the #163 tests, and 11 failed. The end-to-end tests fail there on the bytes themselves (for example `b'\x1b[36n|end'` instead of `b'6n|end'`), through a real bash and `Session.run`, so they exercise the production path. In the gate's "82 of 155 failed" (`gate-logs/C4-verify.log`), many failures are only `AttributeError: … no attribute 'OutputFilter'`. The count overstates the evidence, but the end-to-end reds are enough.
+- **The round 1 finding is fixed.** `_spelled` (`tests/test_session_terminal.py`) derives the C1 spelling of every `_REMOVED` and `_KEPT` entry, and asserts that no `ESC` is left. Both the end-to-end and the split tests use it.
+- **Splits and re-joining.** I fuzzed `OutputFilter` with 60,000 random inputs built from introducers, C1 bytes, ENQ, CAN, broken UTF-8 and runs around the 4096 bound. Split and whole feeds always gave the same result, and filtering the output again never changed it, so no removed sequence was assembled from the pieces.
+- **Queue and end of run.** I read `_queue`, `settle` and `end` (`src/nl_shell/session_terminal.py`) for a cut that lets later text complete a sequence, and for state carried into the next run. I found neither.
+
+## Findings
+
+- NEEDS-HUMAN [human] — **Some kept private modes make the terminal send input by themselves.** `src/nl_shell/session_terminal.py:186` (`_REMOVED_CSI`) has no entry for modes, and I confirmed that `ESC [?2048h` and `ESC [?1004h` pass unchanged. On terminals that implement mode 2048 (in-band resize), setting it is specified to send a size report at once, so `cat` of a hostile file gets bytes typed into the session. Mode 1004 does the same on the next focus change. The brief keeps all private modes, but its invariant also says output cannot "make the terminal send input back". Decide whether to remove 2048 or to accept it. The threat model's new Known gaps entry mentions modes left on only as a spoofing risk, not as a source of input. I had no such terminal to test on.
+- NEEDS-HUMAN [human] — **`CSI ? … c` is kept, and at least one terminal may answer it.** `src/nl_shell/session_terminal.py:187` treats it as Linux's cursor shape, and the `look-alikes` case at `tests/test_session_terminal.py:1103` pins `ESC [?0c` as kept. From memory of its source, suckless `st` ignores the `?` for final `c` and replies to `ESC [?0c` as to `ESC [0c`. I did not run `st`. The brief lists only the plain, `>` and `=` forms, so the builder followed it. Removing the form would cost the Linux console's cursor shape changes.
+- NEEDS-HUMAN [human] — **The attribute-rectangle sequence can carry an 8.** `ESC [1;1;24;80;8$r` (DECCARA, which applies SGR attributes to an area) passes unchanged, because `_reveal` (`src/nl_shell/session_terminal.py:220`) runs only for final `m`. On a terminal that accepts 8 there, this conceals text already on screen. Standard DECCARA lists only 0, 1, 4, 5 and 7; I have not confirmed a terminal that accepts 8. Decide whether to filter it or list it under "Not covered" in pty-protocol v1 §6.2.
+- NEEDS-HUMAN [human] — **`ESC k` removal goes beyond the brief and can hide visible text.** `src/nl_shell/session_terminal.py:179` treats `ESC k` as a string introducer. I confirmed that `ESC k rm -rf ~ ESC \` followed by `x` shows only `x`, and that a prompt after a bare `ESC k` is hidden until the 4096-byte bound or the end of the run. A terminal without this tmux/screen extension would show that text. The brief's "Removed" list does not name `ESC k`, and its "Kept" list is "everything that is not in the Removed list". The reason (a title change under tmux or screen) is sound and §6.2 documents it, so this is a scope decision, not a bug.
+- NEEDS-HUMAN [human] — **An underline colour containing an 8 is rewritten, not kept unchanged.** `ESC [58;5;8m` arrives as `ESC [58:5:8m` (`src/nl_shell/session_terminal.py:240`, pinned at `tests/test_session_terminal.py:1062`). The brief says an 8 that belongs to a colour is not conceal and that everything else is kept unchanged, though its examples cover only 38 and 48. A terminal that accepts only the semicolon form would lose the underline colour. §6.2 documents the rewrite and its reason (terminals that do not know 58 would read the 8 as conceal). Accept or reject the deviation.
+
+## Limits of this review
+
+- I tested the filter's bytes, not how real terminal emulators react to them. Claims above about specific terminals are marked where I could not check them.
+- I did not re-run the full suite; `gate-logs/T3-suite.log` reports 7915 passed, 2 skipped.
+
+<!-- pdca:leaf-complete -->

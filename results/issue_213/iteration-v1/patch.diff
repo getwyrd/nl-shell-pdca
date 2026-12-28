@@ -1,0 +1,213 @@
+diff --git a/.oss-scanner/threat_model.md b/.oss-scanner/threat_model.md
+index bc70fc9..b37653f 100644
+--- a/.oss-scanner/threat_model.md
++++ b/.oss-scanner/threat_model.md
+@@ -211,7 +211,9 @@ Trusted:
+   started on one line, unquoted extglob openers, bash 5.3 `${ ` / `${|`). The pinned
+   bashwalker also treats `coproc` and misread `[[ … ]]` and redirect forms as untrusted.
+   For an untrusted tree, a proposal is rejected, typed input is at least `mutating`
+-  ("unparseable"), every redirect except the §2 exempt forms, here-docs and parsed
++  ("unparseable") and is rejected too when the finding is a backtick substitution nested
++  in another one or a backtick in an unquoted here-doc body (#213; these two findings
++  only), every redirect except the §2 exempt forms, here-docs and parsed
+   here-strings is rejected, and no stdin fact is kept. (2) Every named node is walked
+   exactly once and every simple command gives one invocation, checked on every
+   classification; a node kind with no handler,
+diff --git a/docs/design/architecture/08-crosscutting-concepts.md b/docs/design/architecture/08-crosscutting-concepts.md
+index 5180271..bc93680 100644
+--- a/docs/design/architecture/08-crosscutting-concepts.md
++++ b/docs/design/architecture/08-crosscutting-concepts.md
+@@ -69,7 +69,10 @@ runs unconfirmed, every command word is resolved against the **live session snap
+ aliases are expanded, and a function, a non-system executable or changed session hooks
+ make it at least mutating. A few things are rejected outright (sudo `-S`/`-p`/`-A`, a pipe,
+ here-document or here-string into sudo, redirections to fd 3). The model's label can raise a
+-class, never lower it. Unparseable means at least mutating.
++class, never lower it. Unparseable means at least mutating, and a proposal is then rejected. Typed
++input is rejected too when bashwalker finds a backtick substitution nested in another one, or a
++backtick in an unquoted here-document body: bash runs the command inside, and the gate cannot show
++it. This also stops harmless input of these two forms. `$(…)` can be used instead.
+ 
+ A redirect on the `sudo` command, or on a group around it, ends the rejection of a pipe or
+ here-document only when it proves that `sudo` gets another stdin. `echo x | sudo tee f </dev/null`
+diff --git a/docs/design/specs/policy-gate/v1.md b/docs/design/specs/policy-gate/v1.md
+index 0dc91ae..d5bb0fe 100644
+--- a/docs/design/specs/policy-gate/v1.md
++++ b/docs/design/specs/policy-gate/v1.md
+@@ -64,7 +64,8 @@ class produced by any step:
+    versions pinned exactly in `pyproject.toml`). bashwalker reports the simple commands,
+    their words, redirects and stdin, and any input it cannot vouch for. Any `ERROR` or
+    `MISSING` node, or any input bashwalker marks untrusted ⇒ *unparseable* ⇒ at least
+-   `mutating`. Input bashwalker refuses to walk ⇒ gate failure.
++   `mutating`; an unparseable proposal is rejected, and so is typed input with one of the two
++   backtick findings in §5. Input bashwalker refuses to walk ⇒ gate failure.
+ 3. **Rejections** (§5) ⇒ rejected.
+ 4. **For every simple command**, including those inside pipelines, lists, subshells,
+    `if`/`while`/`for`/`case` bodies, functions being defined and command substitutions:
+@@ -720,6 +721,17 @@ cwd remains a §4 requirement awaiting path-sensitive redirect assessment.
+   (`echo x | bash -c 'sudo ls $y' </dev/stdin`).
+   Ordinary file input is permitted. An elevated invocation with indeterminate §5 options is rejected
+   for either origin;
++- typed input and proposals for which bashwalker reports one of these two findings: a backtick
++  substitution nested in another one (``echo `echo \`sudo id\`` ``), or a backtick in the body of
++  a here-document whose delimiter is not quoted. Bash runs the command between those backticks,
++  and the gate cannot show it. The rule applies to every text the gate assesses in full: the
++  input itself, and the script of the clean launcher (§4.1), given with `-c` or as literal stdin.
++  It covers these two findings only. Other unparseable typed input stays at least `mutating`,
++  and text the gate does not read, or reads only for decision B′, is not rejected by this rule.
++  The accepted cost is that harmless input is rejected as well, for example
++  ``echo `basename \`pwd\`` `` or a here-document with the text `` run `make` now ``, because the
++  gate cannot tell it from harmful input. The user can write `$(…)` instead, or quote the
++  here-document delimiter when nothing in the body is to be expanded;
+ - model proposals with forbidden characters (§1.1);
+ - model proposals with incompatible scripts within a dot/slash-delimited component of a
+   literal word **published by the pinned walker** in its word list, as a redirect target,
+diff --git a/src/nl_shell/gate/__init__.py b/src/nl_shell/gate/__init__.py
+index 238ad6d..b0497ec 100644
+--- a/src/nl_shell/gate/__init__.py
++++ b/src/nl_shell/gate/__init__.py
+@@ -70,6 +70,15 @@ _SESSION_NAMES = frozenset(
+ _SESSION_PREFIXES = ("LD_", "SUDO_", "PYTHON", "PERL5", "GIT_")
+ _SUDO_REJECTED = ("SUDO_PROMPT", "SUDO_ASKPASS")  # §5
+ 
++# §5: bashwalker's words for the two forms whose inner command bash runs and the gate cannot
++# show. They are rejected for typed input too; a confirm would not name that command.
++_HIDDEN_BACKTICKS = frozenset(
++    (
++        "backtick substitution nested in a backtick substitution",
++        "backtick in an unquoted here-doc body",
++    )
++)
++
+ 
+ @dataclass(frozen=True)
+ class Result:
+@@ -229,6 +238,8 @@ def _assess(
+     for feature in layer.untrusted:
+         if proposal:
+             tally.reject(f"unparseable proposal: {feature}")
++        elif feature in _HIDDEN_BACKTICKS:
++            tally.reject(f"unparseable: {feature}")
+         else:
+             tally.raise_to("mutating", f"unparseable: {feature}")
+         if nested and feature not in {"syntax error", "missing token"}:
+diff --git a/tests/test_policy_gate.py b/tests/test_policy_gate.py
+index 43512ae..640079c 100644
+--- a/tests/test_policy_gate.py
++++ b/tests/test_policy_gate.py
+@@ -329,6 +329,116 @@ def test_rule1_untrusted_redirects():
+     assert {i.stdin.kind for i in layer.invocations} == {"unknown"}
+ 
+ 
++# The two findings that reject typed input as well as proposals (#213), as bashwalker words them.
++# The rule covers these two and no other way to write a backtick.
++NESTED_BACKTICKS = "backtick substitution nested in a backtick substitution"
++HEREDOC_BACKTICK = "backtick in an unquoted here-doc body"
++CLEAN_BASH = "/usr/bin/env -i LC_MESSAGES=C /usr/bin/bash --noprofile --norc"
++OPAQUE = "runs code the gate cannot read"
++
++
++@pytest.mark.parametrize("origin", ["typed", "proposal"])
++@pytest.mark.parametrize(
++    "command,cls,finding",
++    [
++        (r"echo `echo \`sudo id\``", "mutating", NESTED_BACKTICKS),
++        (r'echo "`echo \`sudo id\``"', "mutating", NESTED_BACKTICKS),
++        (r"x=`echo \`sudo id\``", "mutating", NESTED_BACKTICKS),
++        (r"echo $(echo `echo \`sudo id\``)", "mutating", NESTED_BACKTICKS),
++        (r"cat <<<`echo \`sudo id\``", "mutating", NESTED_BACKTICKS),
++        (r"echo `echo \`echo hi >&3\``", "mutating", NESTED_BACKTICKS),
++        ("cat <<E\n`sudo id >&3`\nE", "mutating", HEREDOC_BACKTICK),
++        ("cat <<E\n`echo hi >&3`\nE", "mutating", HEREDOC_BACKTICK),
++        ("cat <<-E\n\t`sudo id`\n\tE", "mutating", HEREDOC_BACKTICK),
++        ("cat <<E | wc -l\n`sudo id`\nE", "mutating", HEREDOC_BACKTICK),
++        ("echo $(cat <<E\n`sudo id`\nE\n)", "mutating", HEREDOC_BACKTICK),
++        ("while read a; do echo $a; done <<E\n`sudo id`\nE", "mutating", HEREDOC_BACKTICK),
++        ("f() { cat <<E\n`sudo id`\nE\n}", "session-altering", HEREDOC_BACKTICK),
++        # Harmless, and rejected too: the gate cannot tell them from the ones above.
++        (r"echo `basename \`pwd\``", "mutating", NESTED_BACKTICKS),
++        ("cat <<E\n`date`\nE", "mutating", HEREDOC_BACKTICK),
++        ("cat <<E\nrun `make` now\nE", "mutating", HEREDOC_BACKTICK),
++        # The script of the clean launcher, which the gate reads: with `-c`, then as stdin.
++        (CLEAN_BASH + r" -c 'echo `echo \`sudo id\``'", "destructive", NESTED_BACKTICKS),
++        (CLEAN_BASH + " -c 'cat <<E\n`sudo id >&3`\nE'", "destructive", HEREDOC_BACKTICK),
++        (CLEAN_BASH + r" <<< 'echo `echo \`sudo id\``'", "destructive", NESTED_BACKTICKS),
++        (CLEAN_BASH + " <<'E'\necho `echo \\`sudo id\\``\nE", "destructive", NESTED_BACKTICKS),
++        (CLEAN_BASH + " <<'E'\ncat <<F\n`sudo id`\nF\nE", "destructive", HEREDOC_BACKTICK),
++    ],
++)
++def test_hidden_backticks_are_rejected_for_both_origins(command, cls, finding, origin):
++    result = classify(command, origin)
++    assert (result.cls, result.rejected) == (cls, True), result
++    prefix = "unparseable proposal" if origin == "proposal" else "unparseable"
++    assert f"{prefix}: {finding}" in result.reasons, result
++
++
++@pytest.mark.parametrize("origin", ["typed", "proposal"])
++@pytest.mark.parametrize(
++    "command,cls,reasons",
++    [
++        # One level of backticks, or `$(…)`.
++        ("echo `date`", "mutating", (NA,)),
++        ("echo $(id) `pwd`", "mutating", (NA,)),
++        ("echo $(echo $(date))", "mutating", (NA,)),
++        ("cat <<E\n$(date)\nE", "mutating", (NA,)),
++        # Backticks that are only text.
++        ("cat <<'E'\n`date`\nE", "mutating", (NA,)),
++        (r"echo '`echo \`x\``'", "mutating", (NA,)),
++        (r"ls # `echo \`x\``", "mutating", (NA,)),
++        # Other findings about backticks: the gate already shows the inner command.
++        (
++            "echo `id` `sudo id`",
++            "privileged",
++            (
++                "unparseable: backtick substitutions the parser merged into one",
++                "command word is not a literal: id` `sudo",
++                "unreadable command word",
++                "requests elevation",
++                NA,
++            ),
++        ),
++        (
++            r"echo `echo \$(sudo id)`",
++            "privileged",
++            (
++                "unparseable: backslash bash removes in a backtick substitution before parsing it",
++                "unparseable: syntax error",
++                "requests elevation",
++                NA,
++            ),
++        ),
++        # Other unparseable input: typed, it can still be confirmed.
++        ("if true; then", "mutating", ("unparseable: missing token", NA)),
++        (
++            "echo a\\\nb",
++            "mutating",
++            (
++                "unparseable: backslash-newline",
++                "unparseable: arithmetic on a value the walker cannot prove is a number",
++                NA,
++            ),
++        ),
++        ("ls ?(a)", "mutating", ("unparseable: syntax error", "unparseable: extglob pattern", NA)),
++        ("cat <<-E\n\tx\nE", "mutating", ("unparseable: here-doc with <<-", NA)),
++        # A script the gate reads, without a backtick.
++        (CLEAN_BASH + " <<'E'\necho hi\nE", "destructive", (OPAQUE, NA)),
++        # Text the gate does not read, and partial evidence, which adds nothing from text it
++        # does not trust.
++        (r"bash -c 'echo `echo \`sudo id\``'", "destructive", (NA, OPAQUE)),
++        (r"bash -c 'echo `echo \`sudo id\`` $x'", "destructive", (NA, OPAQUE)),
++        ("bash -c 'cat <<F\n`sudo id`\nF\nsudo -S $x'", "destructive", (NA, OPAQUE)),
++    ],
++)
++def test_other_backticks_and_unparseable_input_keep_their_verdict(command, cls, reasons, origin):
++    rejected = False
++    if origin == "proposal":
++        rejected = any(reason.startswith("unparseable: ") for reason in reasons)
++        reasons = tuple(r.replace("unparseable: ", "unparseable proposal: ") for r in reasons)
++    result = classify(command, origin)
++    assert (result.cls, result.rejected, result.reasons) == (cls, rejected, reasons), result
++
++
+ # --- Rule 2 --------------------------------------------------------------------------
+ 
+ 

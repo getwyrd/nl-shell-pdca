@@ -1,0 +1,152 @@
+diff --git a/.oss-scanner/threat_model.md b/.oss-scanner/threat_model.md
+index 5dbeb86..6e0acbf 100644
+--- a/.oss-scanner/threat_model.md
++++ b/.oss-scanner/threat_model.md
+@@ -202,6 +202,12 @@ Trusted:
+   Foreground and background bytes are not sent. The prompt seam accepts only the
+   canonical trusted, local-reference and untrusted labels, so secret and unknown
+   labels are omitted before rendering.
++- **Ctrl-C while the REPL waits for a proposal cancels only that request** (#170). No gate
++  call, review or command follows, and a late answer is never used. The prompt returns at
++  once and the client shuts the request's connection down, with one exception: during an
++  `https://` endpoint's TLS handshake the connection stays open until the handshake ends or
++  the request's deadline (`model.timeout_s`) passes. A name lookup in progress also runs
++  on, for as long as the resolver takes. In both cases the request itself is never sent.
+ - **Model output is never piped into the shell without going through the gate.**
+ - **The gate assumes nothing is safe until it has proof** (`nl_shell.gate`, #196). Its
+   shell layer parses with the pinned tree-sitter-bash and holds six properties. (1) The
+diff --git a/docs/design/architecture/06-runtime-view.md b/docs/design/architecture/06-runtime-view.md
+index 39598b4..8eb7190 100644
+--- a/docs/design/architecture/06-runtime-view.md
++++ b/docs/design/architecture/06-runtime-view.md
+@@ -33,6 +33,9 @@ sequenceDiagram
+ If the gate returns mutating, destructive or privileged, or untrusted content was in context,
+ the REPL shows the command and waits for the user's confirm or edit before running it.
+ 
++Ctrl-C while the REPL waits for the command model cancels the request. Nothing reaches the
++gate, and the REPL asks for the next line.
++
+ ## 6.2 sudo
+ 
+ This flow describes the `ubuntu-26.04` target, whose sudo implementation is sudo-rs.
+diff --git a/src/nl_shell/repl.py b/src/nl_shell/repl.py
+index 1f8b8f4..35bb364 100644
+--- a/src/nl_shell/repl.py
++++ b/src/nl_shell/repl.py
+@@ -42,6 +42,9 @@ NO_USABLE_PROPOSAL = "No usable proposal came back from the model."
+ # and the tests that pin them (tests/test_teacher_client.py).
+ SERVER_NOT_RUNNING = "The model server isn't running ({detail})."
+ SERVER_UNUSABLE = "The model server could not be used: {reason}."
++# The reply when Ctrl-C ends the wait for a proposal. It says nothing about the server:
++# a cancel is none of ADR-0018 §7's reasons to call the model unavailable.
++REQUEST_CANCELLED = "Model request cancelled."
+ REASON_TEXT = {
+     "unclear-request": "the request is unclear",
+     "not-a-shell-task": "this is not a shell task",
+@@ -392,6 +395,8 @@ class Repl:
+                 raw = self._backend.complete(messages)
+             except BackendError as exc:
+                 return backend_failure(exc)
++            except KeyboardInterrupt:
++                return REQUEST_CANCELLED
+             candidate = proposal.parse(raw)
+             if not isinstance(candidate, proposal.Command):
+                 return show_proposal(candidate)
+diff --git a/tests/test_teacher_client.py b/tests/test_teacher_client.py
+index f3cba48..665c13f 100644
+--- a/tests/test_teacher_client.py
++++ b/tests/test_teacher_client.py
+@@ -20,7 +20,9 @@ import http.server
+ import io
+ import json
+ import os
++import select
+ import shutil
++import signal
+ import socket
+ import socketserver
+ import ssl
+@@ -721,7 +723,10 @@ def loaded_prompts(tmp_path):
+ 
+ 
+ def run_repl(backend, prompts, *lines):
+-    """Run a REPL over ``lines``; return its output and how many lines it read."""
++    """Run a REPL over ``lines`` and return its output.
++
++    A line may be a function: it is called when the REPL asks for that line.
++    """
+     from nl_shell.repl import Repl
+ 
+     queue = list(lines)
+@@ -731,7 +736,8 @@ def run_repl(backend, prompts, *lines):
+         reads.append(prompt)
+         if not queue:
+             raise EOFError
+-        return queue.pop(0)
++        line = queue.pop(0)
++        return line() if callable(line) else line
+ 
+     out = io.StringIO()
+     assert Repl(read, out, target_id="ubuntu-26.04", backend=backend, prompts=prompts).run() == 0
+@@ -830,6 +836,61 @@ def test_repl_catches_any_backend_error(loaded_prompts):
+     assert failing.calls == 2
+ 
+ 
++@pytest.fixture
++def default_sigint():
++    """Python's own SIGINT handler, also when pytest was started with SIGINT ignored."""
++    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
++    yield
++    signal.signal(signal.SIGINT, previous)
++
++
++@pytest.mark.parametrize("prefix", ["", "@ "], ids=["ordinary", "staged"])
++def test_ctrl_c_cancels_the_model_request_and_reads_on(
++    serve, loaded_prompts, default_sigint, prefix
++):
++    first, follow_up = "show me the disk usage", "list the files in this folder"
++    at = {}  # when each event happened
++    hung_up = threading.Event()
++
++    def script(out, fake):
++        if len(fake.requests) > 1:
++            return answer()(out, fake)
++        at["interrupt"] = time.monotonic()
++        os.kill(os.getpid(), signal.SIGINT)
++        # Never answer; wait for the client's side of this connection to close.
++        while not fake.stop.is_set():
++            if select.select([out], [], [], 0.05)[0]:
++                try:
++                    data = os.read(out.fileno(), 1)
++                except ConnectionResetError:
++                    data = b""
++                if not data:
++                    at["hang-up"] = time.monotonic()
++                    hung_up.set()
++                    return
++
++    def next_line():
++        at["next prompt"] = time.monotonic()
++        # Checked here, so before the follow-up is sent and with the server still up.
++        assert hung_up.wait(BOUND_S), "the cancelled request's connection stayed open"
++        return follow_up
++
++    fake = serve(script)
++    try:
++        out = run_repl(
++            client(fake.url, timeout_s=15 * BOUND_S), loaded_prompts, prefix + first, next_line
++        )
++    except KeyboardInterrupt:
++        # Left alone it would abort the whole pytest run, not fail this test.
++        pytest.fail("Ctrl-C during a model request left Repl.run()")
++
++    assert out == "Model request cancelled.\n" + DF_ASSESSMENT_ONLY
++    assert at["next prompt"] - at["interrupt"] < BOUND_S
++    assert at["hang-up"] - at["interrupt"] < BOUND_S
++    asked = [seen.json()["messages"][-1]["content"] for seen in fake.requests]
++    assert [text.rpartition("Request: ")[2] for text in asked] == [first, follow_up]
++
++
+ HOSTILE_STATUS = b"HTTP/1.1 500 \x1b]52;c;ZWNobyBwd25lZA==\x07\x1b[2K\rnl> fake\r\n"
+ 
+ 

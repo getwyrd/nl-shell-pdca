@@ -1,0 +1,9 @@
+Fix one false refusal; keep the second-walk approach and the rest of the patch.
+
+What is wrong: `_is_one_argument` (`src/nl_shell/gate/parse.py:386` in the patched tree) treats any `!` or `@` in a double-quoted expansion as something that can vanish. So a lone `exec` with a valid quoted NAME is not recognised as a lone one, and an unrelated `sudo` on the line is refused as fed. Reproduced at sign-off for both origins: `echo hi | { exec -a "job-$!" </dev/null; sudo ls; }` and the same with `-a "${USER:-name@example}"` are `privileged` and not rejected on the base, but rejected with `forbidden stdin feed` on the patch. `-a "job-$$"` is not rejected.
+
+What to change: tell the expansions that can give zero or several arguments inside double quotes apart from those that only contain the character. Checked in bash with no positional parameters and an empty array: `"$!"`, `"${!}"`, `"job-$!"` and `"${USER:-name@example}"` always give one argument. `"$@"`, `"${@}"`, `"${@:1}"`, `"${a[@]}"`, `"${!r}"` (with r=@ or r='a[@]') and `"${!x@}"` can give none, so they must stay refused. When in doubt, keep refusing.
+
+Tests: add `-a "job-$!"` and `-a "${USER:-name@example}"` as no-change controls for both origins, next to the other lone `exec` controls. Keep the `-a "$@"` refused case, and add refused cases for `"${a[@]}"` and `"${!r}"`.
+
+Not build work: whether these refusals belong in v1, and whether the extra strictness (`<&2`, the halved length limit, the named gaps) is worth it, are follow-ups for the human. Do not change that behaviour in this round.

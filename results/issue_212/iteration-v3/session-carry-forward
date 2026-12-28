@@ -1,0 +1,7 @@
+Fix one bug before this is accepted; keep the second-walk approach and the rest of the patch.
+
+What is wrong: `_exec_of_command` (`src/nl_shell/gate/parse.py:382-391` in the patched tree) only checks that `exec` is not the last word. A lone `exec` with options but no command is therefore taken for `exec COMMAND`, and an unrelated `sudo` on the line is refused as fed. Reproduced at sign-off for both origins: `echo hi | { exec -- </etc/hostname; sudo ls; }`, and the same with `exec -c` and `exec -a x`, are `privileged` and not rejected on the base, but rejected with `forbidden stdin feed` on the patch. In real bash the next command reads /etc/hostname, not the pipe. The plain `exec </etc/hostname` form is not rejected. This contradicts the function's docstring and the new §5 text in `docs/design/specs/policy-gate/v1.md` about a lone `exec` with redirects.
+
+What to change: account for `exec`'s own options (`-c`, `-l`, `-a NAME`, `--`, and combined forms) before deciding that a command follows. A lone `exec` with options must get the same verdict as a plain lone `exec`.
+
+Tests: add the three forms above as no-change controls for both origins. `echo hi | exec -a x sudo ls </dev/stdin` must stay refused; add refused cases for `exec -c sudo ...` and `exec -- sudo ...` too.
