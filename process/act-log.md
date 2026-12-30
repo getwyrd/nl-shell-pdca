@@ -332,3 +332,18 @@ No delta or follow-up for auto-iterate: the human is already reworking it.
 
 - The next slice that needs the VM, GPU or network should have its captures in the bundle before Do, and no round should end on "the sandbox can't reach it".
 - The 2026-12-28 criteria still apply. Judge the threat-model and architecture one after two more newly written briefs.
+
+## Addendum — 2026-12-30 — issue_11 (not a completed cycle)
+
+Raised by the human after the review. issue_11 was in the same flow run but never completed, so the entry above does not mention it.
+
+- **What happened.** The driver started the builder 25 times on issue_11 (`results/issue_11/loop-telemetry.json`), between 2026-12-29 and 2026-12-30. No attempt left a patch in the bundle. The brief opens with a hold: "Do not start Do until #20's approved filtering rules are on the build base and a maintainer resolves the conflicting cwd trust rules" (`results/issue_11/brief.md:3`).
+- **Why it repeated.** The hold is prose, and the driver acts only on fields such as `Depends on`. The PR for #20's rules (getwyrd/nl-shell#269, ADR-0030) merged on 2026-12-07 and its bundle is COMPLETE, so the dependency edge no longer held issue_11, although the #20 issue itself is still open. The builder stopped at the hold, the bundle stayed PLANNED, and the next pass started it again. Several of the builder's closing messages said that a rerun would stop at the same point.
+- **What it exposed.** A brief can wait for a human decision in a way the driver cannot see, and a build that stops without a patch is retried with nothing changed.
+
+Open items (no process delta decided yet):
+
+- Owner: human. Decide which cwd trust rule holds, ADR-0016's or issue #11's, and settle the ADR-0030 gaps in [nl-shell#273](https://github.com/getwyrd/nl-shell/issues/273). Then re-plan issue_11 and remove the hold. Consider a separate issue for the ADR-0030 secret filter. Leave issue_11 out of flow runs until then.
+- Next Act review: decide whether pdca-harness needs an issue for a hold the driver can read, and for not restarting a builder that stopped without a patch on an unchanged brief. No such issue was found in a brief title search on 2026-12-30.
+
+Judge it by this: no later flow run starts a builder on a brief that is waiting for a human decision.
