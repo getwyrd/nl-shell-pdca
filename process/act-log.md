@@ -287,3 +287,48 @@ Applied in this session with the human's agreement (working tree, not yet commit
 
 - In the next 5 cycles whose brief is written after today, no round-1 rebuild should be caused only by a missing threat-model or architecture update. If a brief says "no change, because …" and Check still rebuilds for it, look at how the reviewer tags that finding.
 - Plan advisories on newly fetched issues should no longer report an assigned milestone as unconfirmed.
+
+# Act review — 2026-12-29 — cycles considered: issue_321, issue_171, issue_176, issue_198, issue_24, issue_338, issue_339
+
+Reviewed the seven cycles completed since the 2026-12-28 review.
+
+## What the cycles' records exposed
+
+- **A dependency can be present on the host and out of reach for Do.** issue_24 needed captures from the reference VM. The doctor row (`pdca.toml:936`) passes on the host, but the builder reported in rounds 1 to 3 that its sandbox could not reach libvirt. Both auto-iterate rebuilds still ran, and round 2's patch was empty. The bundle was finished once the captures were put in it. issue_80 had a similar mismatch with GitHub access. `dependency_halt` would not have helped: it runs the same host check and would have refuted the builder's correct claim.
+- **Two overlapping pairs were not declared.** issue_24 and issue_198 both changed `docs/design/architecture/05-building-block-view.md`; issue_339 and issue_198 both changed `src/nl_shell/gate/rules.py`. Owned by [pdca-harness#869](https://github.com/eduralph/pdca-harness/issues/869).
+- **Reviewer C4 rows that ask for a human decision went to the builder** in rounds 1 and 2 of issue_171 and issue_338, never as the only reason. Owned by [#691](https://github.com/eduralph/pdca-harness/issues/691).
+- **Slow convergence.** The seven took 3 to 5 builds each. issue_176 took 5, because its brief promised something the protocol can't deliver, until a re-plan narrowed it. Owned by [#1155](https://github.com/eduralph/pdca-harness/issues/1155).
+- **Still recurring, already owned upstream:** the size backstop (six of the seven final summaries, [#719](https://github.com/eduralph/pdca-harness/issues/719)) and prior-art questions ([#575](https://github.com/eduralph/pdca-harness/issues/575), closed for 0.61.0; this instance is on v0.60.0).
+- **The 2026-12-28 deltas.** No round-1 rebuild was caused only by a missing threat-model or architecture update. Only three of these briefs (171, 338, 339) were newly written after that review, so the 5-cycle criterion stays open. The milestone is now fetched. The advisory on issue_339 questioned M0 correctly, because that issue had no milestone.
+
+## Process deltas
+
+Applied in this session with the human's agreement:
+
+- Ruleset: if Do needs output from the VM, GPU or network, the operator captures it into the bundle before Do starts, and the brief names those files. A passing doctor row only shows that the host has the environment. (`docs/INTEGRATION.md:249-252`, rule nl-shell-pdca-C7, step 1)
+
+No delta or follow-up for auto-iterate: the human is already reworking it.
+
+## Follow-ups routed (not process deltas — work handed to an owner)
+
+- Added to existing nl-shell issues: what issue_198 leaves for the installed policy, on [#12](https://github.com/getwyrd/nl-shell/issues/12#issuecomment-8213899788); the sudo-rs prompt wrapping and erase sequences from issue_24, on [#13](https://github.com/getwyrd/nl-shell/issues/13#issuecomment-8213900223).
+- Added to existing pdca-harness issues: the two undeclared overlaps on [#869](https://github.com/eduralph/pdca-harness/issues/869#issuecomment-8213900638) and the build counts on [#1155](https://github.com/eduralph/pdca-harness/issues/1155#issuecomment-8213900985).
+- Filed on 2026-12-30, with the human's agreement:
+  - [nl-shell#350](https://github.com/getwyrd/nl-shell/issues/350), bug: the teacher client accepts a negative chunk size, so one read can exceed its byte limit (`src/nl_shell/teacher_client.py:639`; issue_171 §10; reproduced on `main` at 2ea4d5e: a read of 800 returned 32,718 bytes).
+  - [nl-shell#351](https://github.com/getwyrd/nl-shell/issues/351), bug: an over-limit `Content-Length` is shown uncut in the error (`src/nl_shell/teacher_client.py:616-620`; issue_171 §10; reproduced on `main`: a 4,349-character message).
+  - [nl-shell#352](https://github.com/getwyrd/nl-shell/issues/352), enhancement: `rules.load` reads `target.toml` and `commands.toml` with no size limit on every `classify` call (issue_198 §10; read in the code on `main`).
+  - [nl-shell#353](https://github.com/getwyrd/nl-shell/issues/353), bug, PR #345: an unfinished record on fd 3 shows the prompt hook's text (issue_176 §10; 3 of 3 runs at sign-off, not repeated here).
+  - [nl-shell#355](https://github.com/getwyrd/nl-shell/issues/355), bug, PR #349: a literal `@` in a quoted substitution causes a false refusal (`_one_argument` in `rules.py`; issue_339 §10; reproduced on the PR branch at 56f06f5 with bashwalker 0.3.0).
+  - [nl-shell#354](https://github.com/getwyrd/nl-shell/issues/354), bug, PR #349: a directory change by `env -C` or `find -execdir` in front of a shell opener is not seen (issue_339 §10; reproduced on the PR branch; not a regression). The human agreed to file it publicly.
+  - [pdca-harness#1321](https://github.com/eduralph/pdca-harness/issues/1321): dependency probes, and `dependency_halt`, check the host and not the sandbox of the leaf that needs the dependency.
+- Checked and already tracked: the issue_321 §10 follow-ups are [bashwalker#203](https://github.com/getwyrd/bashwalker/issues/203), [nl-shell#335](https://github.com/getwyrd/nl-shell/issues/335) and [#336](https://github.com/getwyrd/nl-shell/issues/336).
+- Corrected on the draft PRs on 2026-12-30, at the human's request: [#344](https://github.com/getwyrd/nl-shell/pull/344) links nl-shell#350 and #351 in the threat model (1759aca); [#346](https://github.com/getwyrd/nl-shell/pull/346) says that only the allowlist step skips `target.toml`, in policy-gate v1 §6 and the test comment (8af221c); [#347](https://github.com/getwyrd/nl-shell/pull/347) notes the colour codes left out of the `pkexec` quote (ce8ca24). These commits came after sign-off, so the bundles' `patch.diff` files don't contain them.
+- Open Act item. Owner: human. PRs #346 and #349 conflict, so whichever merges second needs a rebase and a new test run.
+- Closed carry-over: which parent nl-shell#198 depends on no longer matters. #204 is merged, and issue_198 was built on it.
+- Carried over, not re-examined unless noted: the withheld gate forms (now nl-shell#336), whether Codex was re-authenticated, separating top-level from recursive work limits, the single declared surface, and nl-shell#303 and #304 (both still open).
+- Process-delta ledger (`process/act-ledger.json`): every signal stays `open`. The reference-VM signal maps to the C7 delta above; mark it resolved once a VM slice shows that it works.
+
+## How effectiveness will be judged
+
+- The next slice that needs the VM, GPU or network should have its captures in the bundle before Do, and no round should end on "the sandbox can't reach it".
+- The 2026-12-28 criteria still apply. Judge the threat-model and architecture one after two more newly written briefs.
