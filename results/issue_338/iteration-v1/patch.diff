@@ -1,0 +1,205 @@
+diff --git a/AGENTS.md b/AGENTS.md
+index dd4d091..98c15d2 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -24,6 +24,8 @@ agent-specific discipline.
+   conventional-prefix subject (`fix:`, `feat:`, `docs:`, `ci:`, `chore:`) and a
+   body that explains the why.
+ - Keep the test suite green (the command is in [CONTRIBUTING.md](CONTRIBUTING.md)).
++- Put draft and scratch tests under `tests/`, or load the suite's `tests/conftest.py`: a
++  test outside it runs with your real `HOME`, history, XDG directories and `sudo`.
+ 
+ ## Workflows
+ 
+diff --git a/tests/conftest.py b/tests/conftest.py
+index dd87d96..c5f269e 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -27,6 +27,8 @@ import stat
+ 
+ import pytest
+ 
++import suite_home
++
+ pytest_plugins = ["pytester"]
+ 
+ ENV_FOR_MARKER = {
+@@ -57,6 +59,7 @@ def isolated_environment(request, tmp_path_factory, monkeypatch):
+     """A temporary HOME and history for every test; guarded privilege commands."""
+     home = tmp_path_factory.mktemp("home")
+     monkeypatch.setenv("HOME", str(home))
++    monkeypatch.setattr(suite_home, "active_home", str(home))
+     monkeypatch.setenv("HISTFILE", str(home / ".bash_history"))
+     for var, sub in (("XDG_CONFIG_HOME", ".config"), ("XDG_DATA_HOME", ".local/share"),
+                      ("XDG_STATE_HOME", ".local/state"), ("XDG_CACHE_HOME", ".cache")):
+diff --git a/tests/suite_home.py b/tests/suite_home.py
+new file mode 100644
+index 0000000..88c31f3
+--- /dev/null
++++ b/tests/suite_home.py
+@@ -0,0 +1,25 @@
++"""The suite's temporary home, and the one helper that writes a ``.bashrc`` into it (#338).
++
++This is a module of its own, not part of ``conftest.py``: a test outside ``tests/`` can
++import the helper without the suite's fixtures, and there ``conftest`` may be another file.
++"""
++
++from __future__ import annotations
++
++import os
++
++# The HOME that conftest.py's ``isolated_environment`` made for the running test. None
++# whenever that fixture is not active.
++active_home: str | None = None
++
++
++def write_bashrc(text: str) -> None:
++    """Write ``$HOME/.bashrc``, only if HOME is the home the suite made for this test."""
++    home = os.environ.get("HOME")
++    if active_home is None or home != active_home:
++        raise RuntimeError(
++            f"refusing to write .bashrc: HOME ({home!r}) is not the suite's temporary home; "
++            "put the test under tests/, or load tests/conftest.py"
++        )
++    with open(os.path.join(active_home, ".bashrc"), "w", encoding="utf-8") as fh:
++        fh.write(text)
+diff --git a/tests/test_isolation.py b/tests/test_isolation.py
+index 99740c1..7de1cbb 100644
+--- a/tests/test_isolation.py
++++ b/tests/test_isolation.py
+@@ -1,6 +1,8 @@
++import importlib
+ import os
+ import shutil
+ import subprocess
++import sys
+ from pathlib import Path
+ 
+ import pytest
+@@ -58,3 +60,75 @@ def test_environment_markers_skip_unless_enabled(pytester, monkeypatch, marker,
+ 
+     monkeypatch.setenv(env, "1")
+     pytester.runpytest("-p", "no:cacheprovider").assert_outcomes(passed=1)
++
++
++# ---- the ~/.bashrc helper refuses every home but the suite's own (#338) --
++
++BASHRC_HELPER_MODULES = ("test_session", "test_session_terminal")
++NOT_THE_SUITE_HOME = "is not the suite's temporary home"
++
++
++def _make_home(path, bashrc):
++    """A directory that is not the suite's home, with ``bashrc`` in it unless None."""
++    path.mkdir()
++    if bashrc is not None:
++        (path / ".bashrc").write_bytes(bashrc)
++    return path
++
++
++def _bashrc_bytes(home):
++    path = home / ".bashrc"
++    return path.read_bytes() if os.path.lexists(path) else None
++
++
++@pytest.mark.parametrize("bashrc", [b"original\n", None], ids=["bashrc", "no-bashrc"])
++@pytest.mark.parametrize("conftest", [None, "UNRELATED = True\n"],
++                         ids=["no-conftest", "unrelated-conftest"])
++def test_bashrc_helper_refuses_outside_the_suite(tmp_path, conftest, bashrc):
++    home = _make_home(tmp_path / "home", bashrc)
++    scratch = tmp_path / "scratch"
++    scratch.mkdir()
++    if conftest is not None:
++        (scratch / "conftest.py").write_text(conftest)
++    (scratch / "test_scratch.py").write_text("".join(
++        f"from {module} import _write_bashrc as write_{module}\n"
++        for module in BASHRC_HELPER_MODULES
++    ) + "".join(
++        f"\n\ndef test_through_{module}():\n    write_{module}('PS1=X\\n')\n"
++        for module in BASHRC_HELPER_MODULES
++    ))
++
++    tests = Path(__file__).resolve().parent
++    env = {k: v for k, v in os.environ.items() if k not in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS")}
++    env["HOME"] = str(home)
++    env["PYTHONPATH"] = os.pathsep.join((str(tests.parent / "src"), str(tests)))
++    result = subprocess.run(
++        [sys.executable, "-m", "pytest", "-q", "--tb=line", "-p", "no:cacheprovider",
++         "-c", os.devnull, f"--rootdir={scratch}", str(scratch / "test_scratch.py")],
++        cwd=scratch, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
++        timeout=60)
++
++    assert _bashrc_bytes(home) == bashrc
++    output = result.stdout + result.stderr
++    # 1: tests ran and failed. A collection error exits with 2.
++    assert result.returncode == pytest.ExitCode.TESTS_FAILED, output
++    assert "2 failed in " in result.stdout, output
++    assert result.stdout.count(NOT_THE_SUITE_HOME) >= 2, output
++
++
++@pytest.mark.parametrize("bashrc", [b"original\n", None], ids=["bashrc", "no-bashrc"])
++@pytest.mark.parametrize("module", BASHRC_HELPER_MODULES)
++def test_bashrc_helper_refuses_a_home_the_fixture_did_not_make(
++        tmp_path, monkeypatch, module, bashrc):
++    write_bashrc = importlib.import_module(module)._write_bashrc
++    home = _make_home(tmp_path / "home", bashrc)
++    monkeypatch.setenv("HOME", str(home))
++    with pytest.raises(RuntimeError, match=NOT_THE_SUITE_HOME):
++        write_bashrc("PS1=X\n")
++    assert _bashrc_bytes(home) == bashrc
++
++
++@pytest.mark.parametrize("module", BASHRC_HELPER_MODULES)
++def test_bashrc_helper_writes_the_suite_home(module):
++    importlib.import_module(module)._write_bashrc("PS1=X\n")
++    assert _bashrc_bytes(Path(os.environ["HOME"])) == b"PS1=X\n"
+diff --git a/tests/test_session.py b/tests/test_session.py
+index a4ff9d7..2b12752 100644
+--- a/tests/test_session.py
++++ b/tests/test_session.py
+@@ -18,6 +18,8 @@ import time
+ 
+ import pytest
+ 
++from suite_home import write_bashrc as _write_bashrc
++
+ START_TIMEOUT = 5.0  # starting bash and reading its baseline snapshot
+ RUN_TIMEOUT = 5.0  # one command
+ 
+@@ -131,12 +133,6 @@ def _pairs(records: list[bytes]) -> tuple[int, int]:
+     return len(starts), dones
+ 
+ 
+-def _write_bashrc(text: str) -> None:
+-    home = os.environ["HOME"]  # the suite's temporary HOME (tests/conftest.py)
+-    with open(os.path.join(home, ".bashrc"), "w", encoding="utf-8") as fh:
+-        fh.write(text)
+-
+-
+ def _assert_refused_unsent(session, writes, command, marker=None):
+     """``command`` raises SessionDegraded and nothing reaches the PTY."""
+     session_mod = _session_module()
+diff --git a/tests/test_session_terminal.py b/tests/test_session_terminal.py
+index 44892a1..5de2bfd 100644
+--- a/tests/test_session_terminal.py
++++ b/tests/test_session_terminal.py
+@@ -26,6 +26,8 @@ import weakref
+ 
+ import pytest
+ 
++from suite_home import write_bashrc as _write_bashrc
++
+ START_TIMEOUT = 5.0
+ RUN_TIMEOUT = 10.0
+ 
+@@ -160,11 +162,6 @@ def stand_in():
+         terminal.close()
+ 
+ 
+-def _write_bashrc(text: str) -> None:
+-    with open(os.path.join(os.environ["HOME"], ".bashrc"), "w", encoding="utf-8") as fh:
+-        fh.write(text)
+-
+-
+ def _run(session, command, terminal, timeout=RUN_TIMEOUT):
+     return session.run(command, timeout=timeout, terminal=terminal)
+ 

@@ -1,0 +1,19 @@
+Gate: judge the stdin of shells that programs open on their own
+
+unshare, chroot, nsenter, setarch, script and others open a shell when they
+get no command, and at and batch queue text for one. That shell reads its
+script from stdin, but the gate treated such a command as an ordinary
+unknown one. So `unshare <<<'sudo -i'` or `at now <<<'sudo rm -rf /'` was
+only "mutating" and was not rejected.
+
+The gate now treats that input as code. Stdin that is not the terminal is at
+least "destructive". The literal text of a here-string or here-document is
+also assessed like a script, so elevation and removal in it show, and an
+elevating script is rejected. A visible command that takes the input itself,
+such as `chroot "$dir" tee f`, keeps the floor but its text is not judged.
+
+The programs and their options are listed in the new `opens_shell` table of
+commands.toml. An entry only adds to a verdict. Behind sudo, opening such a
+shell at the terminal is now rejected for model proposals, like `sudo bash`.
+
+Fixes #339

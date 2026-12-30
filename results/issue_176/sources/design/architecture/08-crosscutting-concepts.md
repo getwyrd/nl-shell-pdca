@@ -69,7 +69,21 @@ runs unconfirmed, every command word is resolved against the **live session snap
 aliases are expanded, and a function, a non-system executable or changed session hooks
 make it at least mutating. A few things are rejected outright (sudo `-S`/`-p`/`-A`, a pipe,
 here-document or here-string into sudo, redirections to fd 3). The model's label can raise a
-class, never lower it. Unparseable means at least mutating.
+class, never lower it. Unparseable means at least mutating, and a proposal is then rejected.
+
+Four kinds of unparseable input are rejected when typed as well: a backtick substitution nested in
+another one, a backtick in the body of an unquoted here-document, an expansion in text the parser
+did not read (`echo ${x#$(sudo id)}`), and a lone `$` that the parser joined to the word after it
+(`<<<$ sudo true`). Bash may run a command there that the gate does not show. The gate rejects for
+the finding alone, so it also rejects harmless input, such as backticks that are only text, two
+backtick substitutions side by side, `echo "$USER $(date)"`, or a pasted prompt (`$ ls`). The spec
+gives examples of that cost and what to write instead (§5). No other kind of unparseable input is
+rejected for that alone when typed.
+
+A redirect on the `sudo` command, or on a group around it, ends the rejection of a pipe or
+here-document only when it proves that `sudo` gets another stdin. `echo x | sudo tee f </dev/null`
+gets one. `echo x | sudo tee f </dev/stdin` still reads the pipe, so the gate rejects it. To find
+the pipe behind such a redirect, the gate has bashwalker walk the line a second time without it.
 
 A script that a shell reads from a here-string or here-document is also the stdin of the commands in
 it. Where the gate reads such a script, it rejects a `sudo` in it unless it can prove that `sudo` gets
@@ -138,7 +152,13 @@ Confirm-UI vectors (#74):
 
 While any command runs, keystrokes go to the PTY unread and unlogged, and output is
 mirrored and captured (ADR-0014). Capture pauses while a program uses the alternate
-screen, so `vim`, `less` and `htop` need no special mode.
+screen, so `vim`, `less` and `htop` need no special mode. The mirrored copy always goes
+through the output filter, for full-screen programs too: it takes out clipboard, title and
+other control strings, requests the terminal would answer, window operations, printing and
+concealed text, and keeps colours, cursor movement and modes (all but in-band resize
+reports, which a terminal may answer at once). A program that asks the terminal a question
+therefore gets no answer. The capture stays raw. Both rules assume that the real terminal
+decodes UTF-8: a lone byte `0x9b` is text to it, not a control (pty-protocol v1 §6.2).
 
 **Sudo passthrough** (ADR-0015) additionally stops capture and strips the prompt line. It
 starts only when the gate classed the running command privileged *and* the session's own

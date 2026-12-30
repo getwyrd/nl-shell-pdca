@@ -1,0 +1,23 @@
+Issue #171 asks the threat model to describe what the local model client and dev teacher can receive, expose on the terminal, and keep the REPL waiting for.
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | NEEDS-HUMAN | Confirm the path history rules out duplicate or rejected work — the scope is testable by comparison, and the brief records merged history and closed PR #227, but the supplied repository has one base commit and no PR history (`brief.md:7-8`, `brief.md:19`). |
+| C2 Reproduction (red pre-fix) | PASS | With the patch stashed, item 11 described only plaintext and the document omitted certificate checks, the byte cap and HTTP redirects despite the existing client behavior (`patch.diff:30-32`, `src/nl_shell/teacher_client.py:444-449`, `src/nl_shell/teacher_client.py:604-622`). |
+| C3 Change | PASS | The restored diff matches the bundle exactly and stays within the threat model. The two open limits sit beside the guarantees they qualify, leaving reporting rules and severity unchanged (`.oss-scanner/threat_model.md:260-275`, `brief.md:14`). |
+| C4 Verification (red→green) | NEEDS-HUMAN | Decide whether the source comparison and required claim-to-test table substantiate the prose — the docs-only gate exited 77, and the table is withheld from this review (`gate-logs/C4-verify.log:7-10`, `brief.md:7-8`). |
+| C5 Causal adequacy | PASS | Reviewers can now trace which caller exposes server errors and distinguish the shipped CLI from the session-only loop and reader, closing the missing trust-boundary description (`.oss-scanner/threat_model.md:92-104`, `src/nl_shell/cli.py:99-104`, `src/nl_shell/cli.py:119-121`, `src/nl_shell/reader.py:244-253`). |
+| T1 Structure | N/A | The brief excludes code and tests, so there is no new test structure to assess (`brief.md:14-17`). |
+| T2 Shape | PASS | Only the threat model changed. The path check found no security-relevant source change requiring a companion update (`patch.diff:1-4`, `gate-logs/T2-threat-model.log:10`). |
+| T3 Runtime | PASS | The frozen patched suite reports 8,463 passed, 2 skipped and 5 warnings. I independently reran 81 passing cases, with full collection and socket tests limited by the review host (`gate-logs/T3-suite.log:129-140`, `tests/test_teacher_client.py:163`). |
+| T4 Contribution | N/A | The PR description is drafted later, so publish must rerun the contribution audit. The separate host docs checks passed independently (`gate-logs/T4-contribution.log:10`, `gate-logs/host-docs.log:18-23`). |
+| T5 Judgment | NEEDS-HUMAN [impl] | Remove the assurance that the server cannot tell who is asking — the absence of client credentials gives no anonymity guarantee, and identifying request text reaches the server verbatim (`.oss-scanner/threat_model.md:114-117`, `src/nl_shell/prompts.py:198-202`, `src/nl_shell/teacher_client.py:502-506`). |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Decide whether reviewers can use these boundaries to recognize regressions while keeping the unfinished server isolation and known lookup and short-body limits visible (`.oss-scanner/threat_model.md:251-282`, `.oss-scanner/threat_model.md:517-520`). |
+
+### Evidence for sign-off
+
+- **Item 11.** I built a request with the shipped Ubuntu prompt and the example “My name is Alex Example. Show my disk usage.” The final user message retained the name and request. The existing request test checks complete message delivery and the absence of an authorization header (`tests/test_teacher_client.py:229-240`). Ending the sentence after “other credential” would accurately describe that evidence.
+- **Client behavior.** With in-memory HTTP responses, the client accepted a valid 65,536-byte body, rejected an oversized body after 65,537 bytes, read 800 bytes for a 500 and zero for a 307. It also accepted a complete reply eight bytes short of its declared length, consistent with #175 (`src/nl_shell/teacher_client.py:604-647`). A 200-character excerpt expanded to 203 characters after escaping (`src/nl_shell/teacher_client.py:140-147`).
+- **Rerun limits.** Full local collection stopped at the missing `bashwalker` import (`src/nl_shell/gate/rules.py:16`). The sandbox denied socket creation before the redirect test could start either server (`tests/test_teacher_client.py:296-310`). The focused rerun covered reader errors, late answers and stalled lookups (`tests/test_reader.py:178-187`, `tests/test_teacher_client.py:419-435`, `tests/test_teacher_client.py:632-644`). The host docs rerun passed six tests and immutability, with zero broken links across 94 links and zero problems across 30 ADRs.
+
+<!-- pdca:leaf-complete -->

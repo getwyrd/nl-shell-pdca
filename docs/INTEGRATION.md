@@ -246,7 +246,10 @@ markers (`sudo`, `vm`, `gpu`, `teacher`) and are skipped outside their environme
 For those slices:
 1. **Plan:** the brief's `External dependencies` field declares the environment as
    `reference-vm` or `gpu-16gb` (with `no-check: …` if the doctor can't detect it), and
-   names the marked tests.
+   names the marked tests. If Do needs output from the VM, GPU or network, the operator
+   captures it into the bundle before Do starts, and the brief names those files. A passing
+   doctor row only shows that the host has the environment, not that the Do sandbox can
+   reach it.
 2. **Do:** the builder writes and runs the tests that *can* run (pure logic, fakes such as
    nl-shell's fake `sudo`). It never sets `NL_SHELL_TEST_VM=1` on the host.
 3. **Check:** T3 and T4 still gate. C4 may be `PDCA-UNVERIFIABLE` only if the bundle

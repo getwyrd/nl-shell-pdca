@@ -1,0 +1,18 @@
+Keep the approach of iteration 3 (`opens_shell`, `possible_shell`, `command_starts`, `shell_behind`). One narrow round for the points below; do not widen it. "Must be raised" and "Must not change" of the brief still hold. All results below were reproduced at sign-off on the base and on the patch.
+
+1. Ordinary commands are refused, also when typed. After a word that is not literal the gate reads the feed as a script, although a command that is not a shell is visible. All of these are `mutating` and not rejected on the base:
+   - `nsenter -t "$pid" -n nft -f - <<'EOF'` with an nft table as text: now `privileged`, rejected for both origins. The text does not mention sudo.
+   - `chroot "$MNT" cat > out.txt <<'EOF'` with the text `foo > bar`: now rejected for both origins.
+   - `chroot "$MNT" tee /etc/motd <<'EOF'` with the text `Don't use this host (see wiki)`: now rejected as a proposal.
+   - `nsenter -t "$pid" -n tee f <<<'sudo ls'` and `chroot "$dir" ls <<<'sudo x'`: now `privileged`, rejected for both origins.
+   Wanted: when each word before the command that is not literal is surely one argument (quoted, as `"$pid"`), and the visible command is not a shell, not an opener and not a wrapper that hides its command, keep the `destructive` floor with OPAQUE but do not assess the text of the feed. So it adds no class, reason or rejection. Rejections of the base stay (`chroot "$dir" grep sudo <<<'run sudo ls'` is rejected there). `chroot "$dir" <<<'sudo -i'` and `chroot "$dir" bash <<<'sudo -i'` must not get a lower verdict than in iteration 3. Test these commands for both origins, and say in the spec what is given up (a quoted value that is itself an option).
+
+2. A proven listing mode is lost. `at -l -q "$q" <<<'sudo ls'` and `at -q "$q" -l <<<'sudo ls'` are `privileged` and rejected, and `at -q "$q" -l -f job </dev/null` is `destructive`; the base gives `mutating`, not rejected, only "not allowlisted". `possible_shell` finds that no script is read, but `open_shell` then still adds the floor and reads the feed. Return that result to the caller. Test both orders of `-l` and `-q "$q"`, with a literal feed and with a file redirect, for both origins.
+
+3. `shell_behind` drops an elevation that it found. `unshare env -S 'sudo -s' <<<'rm -rf /'`, `setarch x86_64 env -S 'sudo -s' <<<'rm -rf /'`, `runuser -u bob -- env -S 'sudo -s' <<<'rm -rf /'` and `unshare -r env -S 'sudo -i'` stay `mutating`, not rejected, because only `trial.shell_seen` lets the reasons of the trial through. Merge the verdict of the trial also when it shows elevation or a rejection, without a change to the "Must not change" list. Add these forms to the tests, and correct the spec sentence "Any other command of its own changes nothing".
+
+4. `capsh --shell=PATH` replaces `/bin/bash`. `capsh --shell=/usr/bin/sudo -- -i` is judged as `bash -i` and stays `mutating`. Use a literal value as the command word, and the floor when it is not literal. Correct the `capsh` row of the review table in policy-gate v1.
+
+5. Documentation only: `at -f job now <<<'sudo -i'`, where `job` is a symlink to `/dev/stdin`, keeps the floor but is not rejected, because the gate judges the path as text and does not look at the disk. That is accepted. Name it under "Open gaps" in policy-gate v1 and in the residual gaps of the threat model.
+
+The size backstop suggested `iterate-plan`. The human chose `iterate-do`: this is one outcome, and what remains is small.

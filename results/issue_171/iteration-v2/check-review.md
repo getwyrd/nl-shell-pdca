@@ -1,0 +1,24 @@
+Issue #171 updates the threat model so reviewers can assess what the model client sends, how server replies reach the terminal, and which transport and resource limits apply today.
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | PASS | The ten claims have observable counterparts in the client and its callers. The brief records path-specific merged history and the closed, unmerged work, including #227’s workflow-only scope (`brief.md:19`, `brief.md:28-54`). |
+| C2 Reproduction (red pre-fix) | PASS | With the patch stashed, item 11 described only plaintext and the model omitted certificate checks, the body cap and HTTP redirect refusal despite all three being active (`patch.diff:32-33`, `src/nl_shell/teacher_client.py:444-449`, `src/nl_shell/teacher_client.py:607-621`). |
+| C3 Change | PASS | The restored diff matches the bundle exactly. Only the threat model changes, and #175 and #174 remain beside the limits they qualify, leaving reviewer exclusions intact (`.oss-scanner/threat_model.md:269-277`, `.oss-scanner/threat_model.md:546`). |
+| C4 Verification (red→green) | NEEDS-HUMAN | Decide whether the claim-by-claim source and test references in the withheld build notes support sign-off. The comparison reproduced the documentation gap, but exit 77 means no test establishes the prose’s accuracy (`brief.md:7-8`, `gate-logs/C4-verify.log:7-10`). |
+| C5 Causal adequacy | PASS | Reviewers can now distinguish server text displayed to users from parsed model output and discarded reader errors, and see that socket permissions are still a design goal (`.oss-scanner/threat_model.md:92-105`, `.oss-scanner/threat_model.md:520-523`, `src/nl_shell/repl.py:395-400`, `src/nl_shell/reader.py:248-253`). |
+| T1 Structure | N/A | This change introduces no tests. The brief explicitly excludes a test that would pass on keywords alone (`brief.md:8`, `brief.md:14-17`). |
+| T2 Shape | PASS | The file list agrees with the scanner’s finding that no security-relevant source path changed. This check covers path selection only (`patch.diff:1`, `gate-logs/T2-threat-model.log:7-10`). |
+| T3 Runtime | PASS | The frozen patched suite recorded 8,463 passes, 2 skips and 5 warnings. I reran 86 tests successfully. Missing `bashwalker` and sandbox socket restrictions prevented a full local repeat (`gate-logs/T3-suite.log:129-140`, `pyproject.toml:20`). |
+| T4 Contribution | N/A | The PR description is drafted later, so publish must rerun the contribution audit. The separate host docs checks passed independently, including six checker tests, immutability, 94 links and 30 ADRs (`gate-logs/T4-contribution.log:8-10`, `gate-logs/host-docs.log:18-23`). |
+| T5 Judgment | PASS | The revised disclosure makes no anonymity promise and distinguishes prior proposal status from a fresh agent goal. The transmitted messages and the reset test support both corrections (`.oss-scanner/threat_model.md:115-122`, `src/nl_shell/teacher_client.py:502-506`, `tests/test_agent_loop.py:194-198`). |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Decide whether reviewers can use this wording to recognize a regression while still reporting the outstanding short-body and resolver-thread issues. Both exceptions occurred in local checks (`.oss-scanner/threat_model.md:253-285`, `brief.md:43-48`). |
+
+### Independent checks
+
+- The disposable target contained one base commit. The prior-art record comes from `brief.md:19`. The base itself confirmed that the earlier Ctrl-C entry covered cancellation but left out the other client guarantees. After stash pop, `git diff --check` passed and the diff matched `patch.diff` byte for byte.
+- Using in-memory HTTP responses, I saw a valid 65,536-byte body accepted, an undeclared oversized response rejected after 65,537 bytes, a 500 response read up to 800 bytes, and a 307 refused before any body read. Two separately escaped excerpts produced a 432-character error without a line break (`src/nl_shell/teacher_client.py:140-147`, `src/nl_shell/teacher_client.py:604-647`).
+- A valid completion two bytes shorter than its declared length was accepted. With a deliberately delayed resolver, two calls timed out while both workers remained waiting. I released and joined both workers. These checks reproduce the documented limits of the guarantees (`src/nl_shell/teacher_client.py:454-456`, `src/nl_shell/teacher_client.py:538-550`, `src/nl_shell/teacher_client.py:639-641`).
+- Endpoint selection refused a configured loopback URL without the flag. Unset, empty and relative runtime directories all produced `ServerNotRunning`. The shipped CLI supplies no execution authority, and the agent loop initializes its own state on each goal (`src/nl_shell/teacher_client.py:197-199`, `src/nl_shell/teacher_client.py:230-236`, `src/nl_shell/cli.py:119-121`, `src/nl_shell/repl.py:483-493`).
+
+<!-- pdca:leaf-complete -->

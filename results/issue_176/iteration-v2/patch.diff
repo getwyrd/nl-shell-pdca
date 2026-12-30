@@ -1,0 +1,849 @@
+diff --git a/.oss-scanner/threat_model.md b/.oss-scanner/threat_model.md
+index 6f8c8a8..5a71ffd 100644
+--- a/.oss-scanner/threat_model.md
++++ b/.oss-scanner/threat_model.md
+@@ -180,6 +180,9 @@ Trusted:
+   or restart, so a setting that root changes while bash runs is not seen until the next
+   restart.
+ - **Completion and exit codes can't be forged by output** (control channel, ADR-0014).
++  A command can read the end-of-output marker and print it. That does not end the copy to
++  the real terminal; only the `D` record does (spec `pty-protocol/v1` §6.2), within the
++  limits listed under Known gaps (#176). The marker bounds the capture only.
+ - **Output rendering is filtered everywhere**: the mirrored PTY output, `:context` and
+   `:history` must not let printed text write the clipboard (OSC 52) or spoof nl-shell's
+   own UI. Full-screen programs keep their escape sequences, but not those. Built for the
+@@ -568,6 +571,21 @@ bug only if nl-shell's use of it is what makes it exploitable). The training pip
+     nl-shell's own screen or hide what was printed, by erasing, cursor movement or equal
+     foreground and background colours, and a mode a program leaves on (mouse, alternate
+     screen) stays on. This is an open risk against "spoof nl-shell's own UI" above.
++  - **Output the PTY delivers very late is not shown** (#176). After `E` nl-shell reads the
++    PTY until nothing arrives for 10 ms; after 50 ms it takes only what is already there,
++    and this read takes at most 256 KiB. Output of the command that arrives later is not
++    copied to the real terminal, and `CommandResult.mirror_dropped` does not say so.
++  - **A prompt hook that prints the end-of-output marker is shown up to it** (#176). `D`
++    has no position in the PTY stream, so text a `PROMPT_COMMAND` from `~/.bashrc` prints
++    before such a marker looks like the command's. It is extra text, not hidden text.
++  - **A command that keeps `D` from arriving gets the prompt hook's text shown** (#176, as
++    #135). If it redirects fd 3 while a job holds the control channel open, or spoils the
++    record without breaking the channel, nl-shell takes it as still running. The hook's text
++    and the prompt are then copied to the real terminal until the session degrades, about
++    1 s after bash is back at its prompt. It is extra text, not hidden text.
++  - **A printed end-of-output marker ends the capture early** (#176). The copy goes on, but
++    `CommandResult.output` stops there with `output_truncated` False, so the result and the
++    state block can lack output the user saw.
+   - **The §6 mirror filter keeps sequences that can make a terminal send input** (#163).
+     Printed text can switch on focus reports (`ESC [?1004h`), the mouse modes and the DEC
+     locator, the first two of which full-screen programs use. The terminal then types a
+diff --git a/docs/design/architecture/08-crosscutting-concepts.md b/docs/design/architecture/08-crosscutting-concepts.md
+index 9503c86..4b42164 100644
+--- a/docs/design/architecture/08-crosscutting-concepts.md
++++ b/docs/design/architecture/08-crosscutting-concepts.md
+@@ -157,8 +157,14 @@ through the output filter, for full-screen programs too: it takes out clipboard,
+ other control strings, requests the terminal would answer, window operations, printing and
+ concealed text, and keeps colours, cursor movement and modes (all but in-band resize
+ reports, which a terminal may answer at once). A program that asks the terminal a question
+-therefore gets no answer. The capture stays raw. Both rules assume that the real terminal
+-decodes UTF-8: a lone byte `0x9b` is text to it, not a control (pty-protocol v1 §6.2).
++therefore gets no answer. The capture stays raw. The copy covers all the command writes
++before its done record, including its last output read just after that record. A command can
++print the end-of-output marker: that ends the capture, not the copy. What the user's prompt
++hook prints after the done record is not copied. If nl-shell cannot tell the two apart
++because the real marker never reached the PTY, it drops the text and says so in the result;
++pty-protocol v1 §6.2 has the rule and its limits. The filter and the capture both assume
++that the real terminal decodes UTF-8: a lone byte `0x9b` is text to it, not a control (same
++section).
+ 
+ **Sudo passthrough** (ADR-0015) additionally stops capture and strips the prompt line. It
+ starts only when the gate classed the running command privileged *and* the session's own
+diff --git a/docs/design/specs/pty-protocol/v1.md b/docs/design/specs/pty-protocol/v1.md
+index 9128ef1..7bde39e 100644
+--- a/docs/design/specs/pty-protocol/v1.md
++++ b/docs/design/specs/pty-protocol/v1.md
+@@ -231,7 +231,9 @@ builtin eval "$__nls_ea"; builtin unset __nls_ea
+    `@NLS_END@` is replaced by a random token at every start: `__nls_done` prints that OSC
+    sequence on the PTY before it writes `D` and before the user's `PROMPT_COMMAND` runs,
+    and a command's output is what follows readline's end of the paste (`ESC [?2004l`) and
+-   precedes that marker. Just before that marker `__nls_done` runs `jobs -n`, which prints
++   precedes that marker. The marker bounds the capture only: a command can read it from
++   `__nls_done` and print it, so it does not end the copy to the real terminal (§6.2).
++   Just before that marker `__nls_done` runs `jobs -n`, which prints
+    the notices of jobs that changed state since bash last reported them: bash 5.3 prints
+    them before `PROMPT_COMMAND` runs, but bash 5.2 prints them after it, past the marker,
+    where they would be lost. The hooks are safe under `set -u` and `set -e`.
+@@ -527,11 +529,47 @@ depends on nl-shell being scheduled inside a window bash does not wait for.
+      stops reading does not stop `D`, `E` or a timeout. What it does not take is queued,
+      up to 1 MiB, and the rest of the copy (not of the capture) is dropped; at the end of
+      the run the queue is written for at most 1 s, while the terminal keeps taking it.
+-     The result says when some of the copy was dropped (`CommandResult.mirror_dropped`).
++     The result says when some of the copy was, or may have been, dropped
++     (`CommandResult.mirror_dropped`).
+      nl-shell MUST NOT set `O_NONBLOCK` on the real terminal's fds: the flag belongs to
+      the open file description, which the login shell and its jobs share. It writes the
+      copy through a description of its own (the terminal opened again by name).
+ 
++   **How far the copy goes.** The copy starts after readline's end of the paste and covers
++   everything the command writes before its `D` record. An end-of-output marker (§1.3) MUST
++   NOT end it, since the command can print one. Bash writes the command's output, the real
++   marker, `D`, and only then the output of the user's `PROMPT_COMMAND`. So nl-shell checks
++   the control channel after each read of the PTY. From then on the hook may have run if `D`
++   was there, or if the channel broke (it closed, or a record was malformed or out of
++   order), since `D` can then no longer be recognised. The bytes read are treated like this:
++   - text before the first marker, and text after a marker that was read before that point,
++     is the command's and is copied at once;
++   - text after a marker that was read from that point on is held. Text before the **last**
++     marker read up to the end of the run is the command's and is copied (nl-shell may do so
++     as soon as a later marker arrives). At most 256 KiB is held; if a marker follows text
++     that did not fit, `mirror_dropped` is true;
++   - after `E`, or when the session degrades after `D` or because the channel broke,
++     nl-shell reads what the PTY still holds, because the command's last output may be
++     unread behind a marker it printed. This last read stops when nothing arrives for
++     10 ms; after 50 ms it takes only what is already there; it takes at most 256 KiB (the
++     wait for a first marker after `E` comes before it and is not counted);
++   - what follows the last marker, or all of that last read if there is no marker, is the
++     prompt hook's or the prompt, and is dropped. Two exceptions: if bash's fd 1 is not the
++     terminal at `E`, or can't be read (§3, outside checks), the real marker may be missing
++     from the PTY and the text may be the command's, so `mirror_dropped` is true; if bash
++     exited before `D`, no hook ran, so the text is the command's and is copied.
++
++   Limits of this rule (`D` carries no position in the PTY stream):
++   - a prompt hook that prints the marker itself gets its text up to that marker shown;
++     this is extra text, not hidden text;
++   - a command can keep `D` from arriving without breaking the channel (fd 3 redirected
++     while a job holds the channel open, or `D` joined to a record of an unknown type).
++     nl-shell then takes it as still running, so the hook's text and the prompt are shown
++     until the session degrades (§4.2); this too is extra text;
++   - text of the command that the PTY delivers after that last bounded read is not shown,
++     and `mirror_dropped` does not say so;
++   - a printed marker still ends the capture early, and `output_truncated` does not say so.
++
+    **Output filter.** The copy MUST NOT send the real terminal a complete sequence from the
+    first list, however the output is split across reads, queued or dropped. The filter does
+    not detect programs and stays on while the alternate screen is in use. It changes only
+@@ -616,7 +654,9 @@ depends on nl-shell being scheduled inside a window bash does not wait for.
+    the PTY, can keep writing while prompt_toolkit owns the terminal. Its output could cover
+    the confirm or imitate a confirm or a sudo prompt, so:
+    - Between a done record and the next start record (prompt_toolkit owns the terminal),
+-     bytes read from the PTY MUST NOT reach the screen directly. nl-shell buffers them, up
++     bytes read from the PTY MUST NOT reach the screen directly. One exception: the
++     command's own last output, read between `D` and the end of the run, is copied as §6.2
++     says (before prompt_toolkit has the terminal back). nl-shell buffers the others, up
+      to 64 KiB, dropping the oldest bytes beyond that and saying how many were dropped.
+      It keeps reading the PTY by itself while no command runs, so a background job that
+      writes more than the PTY holds is not stalled. Without parsing the stream for prompts
+@@ -625,7 +665,8 @@ depends on nl-shell being scheduled inside a window bash does not wait for.
+      bash may first wait with a timeout before it writes the prompt; plus at most 50 ms for
+      the prompt still on its way through the PTY) up to the next paste; bytes before that are the
+      prompt and the prompt hook's output and are dropped. Known limit: a background byte
+-     written in that window, or while bash never waits on the terminal, is dropped too.
++     written in that window, or while bash never waits on the terminal, is dropped too; so
++     is one taken by the last read of a run with a terminal (§6.2, normally 10 ms).
+    - The buffer is shown above the prompt, through the same output filter as mirrored
+      output, under a line `[background output]`, when the user is not in a confirm and not
+      editing a line, or on `:jobs`.
+@@ -674,8 +715,9 @@ The session tests for #10 (#101, #102, #120, #121) MUST cover at least these vec
+ `tests/test_session.py` checks vectors 1–8, 9 typed raw, 10 and 12 against a real bash
+ (5.1, 5.2 and 5.3, each in CI), and that a job notice lands in the next command's output
+ (§4.1). `tests/test_session_terminal.py` checks vector 10 with Ctrl-C typed on the
+-terminal, vector 11 with `printf` instead of `less`, and the output filter's lists and
+-limits (§6). It checks vector 15 at
++terminal, vector 11 with `printf` instead of `less`, the output filter's lists and
++limits (§6), and that a printed end-of-output marker does not end the copy (§6.2). It
++checks vector 15 at
+ session level (the background job finishes while the session is idle; the buffer holds the
+ last 64 KiB and the dropped count), and only the buffering part of 13 and 14: the text is
+ held back from the screen and is handed over under `[background output]`. The
+diff --git a/src/nl_shell/session.py b/src/nl_shell/session.py
+index a26088a..2f31b4d 100644
+--- a/src/nl_shell/session.py
++++ b/src/nl_shell/session.py
+@@ -135,7 +135,8 @@ _V_VARS = (
+ #   the marker), prints the end-of-output marker, writes D and runs the user's
+ #   PROMPT_COMMAND elements; then `__nls_snap` sets PS1/PS2 (plain or exported ones only;
+ #   others show in H), writes the snapshot and E, and sets PS1/PS2 again. Output is what lies
+-#   between readline's end of the paste and that marker.
++#   between readline's end of the paste and that marker. A command can print the marker too:
++#   that ends the capture, not the copy to the real terminal (`_Output`).
+ # - only builtins and parameter expansion (no `PATH` lookup). Each `$( … )` is parsed
+ #   again when it runs, so `__nls_snap` turns `expand_aliases` off first (back on after E
+ #   if it was on) and PS0/PROMPT_COMMAND quote their command words (`\builtin`).
+@@ -345,6 +346,17 @@ PROMPT_GRACE = 1.0
+ # Bound on waiting for the prompt before a paste, or for the end marker after E.
+ _SETTLE = 3.0
+ 
++# With a terminal, the PTY is read once more at the end of the run, because the marker
++# already seen may be one the command printed and the command's last output may still be
++# unread (§6.2): until nothing comes for _TAIL_QUIET s. After _TAIL_MAX s only what is there
++# already is read.
++_TAIL_QUIET = 0.01
++_TAIL_MAX = 0.05
++# At most this much is read then, and at most this much text is held until a later marker
++# shows whose it is. After D the command's own bytes come first and always fit: what a PTY
++# holds unread is far less (Linux limits a tty's buffer to 64 KiB).
++_TAIL_LIMIT = 256 * 1024
++
+ # System call numbers for reading `/proc/<pid>/syscall`. readline waits for a line in
+ # `pselect6` with nfds 1 (fd 0 only); the `read` builtin reads fd 0 with `read`.
+ _SYSCALLS = {
+@@ -458,8 +470,9 @@ class CommandResult:
+     before: Snapshot  # the snapshot bash reported last before this command was pasted
+     # Real-terminal input reached the command (§6.1); output after it is not captured.
+     input_forwarded: bool = False
+-    # Some of the output was captured but never reached the real terminal: the copy was
+-    # dropped because the terminal did not take it (§6.2).
++    # Some of the output never reached the real terminal, or may not have: the terminal did
++    # not take the copy, or text was dropped that nl-shell cannot tell from the prompt
++    # hook's, as the real end marker did not reach the PTY (§6.2).
+     mirror_dropped: bool = False
+ 
+     @property
+@@ -469,10 +482,16 @@ class CommandResult:
+ 
+ 
+ class _Output:
+-    """The command's share of the PTY stream, bounded: after readline's end of the paste,
+-    before the end marker. Later bytes are dropped. Markers may be split across reads.
+-    With a ``sink`` (the terminal side of §6), that share is passed to ``sink.mirror`` as
+-    it arrives and only what ``sink.capture`` returns is kept."""
++    """The command's share of the PTY stream, for the capture and for the copy.
++
++    The capture (``data``, bounded) is what lies after readline's end of the paste and
++    before the first end marker. Markers may be split across reads.
++
++    With a ``sink`` (the terminal side of §6), the command's share is also passed to
++    ``sink.mirror`` as it arrives, and the capture keeps only what ``sink.capture``
++    returns. The copy does not end at a marker, which the command can print itself (§6.2):
++    text after one is the command's if it was read while the command surely ran. Text read
++    later is held until another marker follows it; :meth:`finish` settles the rest."""
+ 
+     def __init__(self, limit: int, end: bytes, sink=None) -> None:
+         self.limit = limit
+@@ -482,21 +501,27 @@ class _Output:
+         self.truncated = False
+         self._accepted = False
+         self._ended = False
++        self._delimited = False
+         self._skip_cr = False
+         self._pending = b""  # bytes that may be the start of a marker split across reads
++        self._held = bytearray()  # copy only: read after a marker, maybe the hook's
++        self._held_cut = False  # some of the held text did not fit
+ 
+     @property
+     def ended(self) -> bool:
+-        """The end marker was seen: nothing more is the command's."""
++        """An end marker was seen: nothing more is captured."""
+         return self._ended
+ 
+     @property
+     def delimited(self) -> bool:
+-        """Both markers were seen, in order, so ``data`` is exactly the command's output."""
+-        return self._accepted and self._ended
+-
+-    def feed(self, chunk: bytes) -> None:
+-        if self._ended:
++        """Both markers were seen, in order, so ``data`` is what lies between them."""
++        return self._delimited
++
++    def feed(self, chunk: bytes, over: bool) -> None:
++        """Take one read of the PTY. ``over``: when the control channel was checked after
++        that read, ``D`` was there, or the channel had broken (a command can close or spoil
++        it). Then the prompt hook may have run, and text after a marker may be the hook's."""
++        if self._ended and self.sink is None:
+             return
+         buf = self._pending + chunk
+         self._pending = b""
+@@ -504,8 +529,9 @@ class _Output:
+             pos = buf.find(_LINE_ACCEPTED)
+             end = buf.find(self.end)
+             if end >= 0 and (pos < 0 or end < pos):
+-                self._ended = True  # the command ended before readline ended the paste
+-                return
++                # The command ended before readline ended the paste, or a background job
++                # printed the marker: no capture, but the copy still starts at the paste.
++                self._ended = True
+             if pos < 0:
+                 self._pending = buf[-(max(len(_LINE_ACCEPTED), len(self.end)) - 1) :]
+                 return
+@@ -517,18 +543,63 @@ class _Output:
+             self._skip_cr = False
+             if buf[:1] == b"\r":
+                 buf = buf[1:]
+-        pos = buf.find(self.end)
+-        if pos >= 0:
+-            self._ended = True
++        if not self._ended:
++            pos = buf.find(self.end)
++            if pos < 0:
++                # Hold back only what may be the start of the marker, so a program's prompt
++                # that ends a read ("Name: ") reaches the real terminal at once.
++                keep = _marker_start(buf, self.end)
++                self._append(buf[: len(buf) - keep])
++                self._pending = buf[len(buf) - keep :]
++                return
++            self._ended = self._delimited = True
+             self._append(buf[:pos])
+             if self.sink is not None:
+                 self._keep(self.sink.flush())
++            buf = buf[pos:]  # the filter takes the marker out, as a terminal would read it
++        if self.sink is not None and buf:
++            self._copy_after_marker(buf, over)
++
++    def _copy_after_marker(self, data: bytes, over: bool) -> None:
++        """Copy ``data``, which starts with a marker or follows one."""
++        if not over:
++            self.sink.mirror(data)  # the marker was not the real one: the command runs on
+             return
+-        # Hold back only what may be the start of the marker, so a program's prompt that
+-        # ends a read ("Name: ") reaches the real terminal at once.
+-        keep = _marker_start(buf, self.end)
+-        self._append(buf[: len(buf) - keep])
+-        self._pending = buf[len(buf) - keep :]
++        # A marker may start in the text already held.
++        start = max(len(self._held) - len(self.end) + 1, 0)
++        self._held += data
++        pos = self._held.rfind(self.end, start)
++        if pos >= 0:
++            # Whatever comes later, this is before the last marker, so it is shown.
++            self._show_held(pos + len(self.end))
++        if len(self._held) > _TAIL_LIMIT:
++            # Keep the oldest text, and the end in case a marker starts there.
++            tail = len(self.end) - 1
++            del self._held[_TAIL_LIMIT - tail : -tail]
++            self._held_cut = True
++
++    def _show_held(self, size: int) -> None:
++        self.sink.mirror(bytes(self._held[:size]))
++        del self._held[:size]
++        if self._held_cut:
++            self._held_cut = False
++            self.sink.mirror_dropped = True
++
++    def finish(self, tail: bytes, marked: bool, no_hook: bool) -> None:
++        """End the copy. ``tail`` is what the PTY still held at the end of the run. Text
++        after the last marker is the prompt hook's and the prompt, and is dropped, but:
++        with ``no_hook`` (bash exited before ``D``, so its hook never ran) it is the
++        command's and is shown; if not ``marked`` (the real marker may not have reached the
++        PTY) it may be the command's, so ``mirror_dropped`` says that text was dropped."""
++        if no_hook or self._ended or self.end in self._pending + tail:
++            self.feed(tail, True)
++            if no_hook:
++                self._show_held(len(self._held))
++            tail = bytes(self._held)
++            self._held.clear()
++        # else: no marker at all, so nothing tells the command's text from the hook's.
++        if tail and not marked:
++            self.sink.mirror_dropped = True
+ 
+     def _append(self, data: bytes) -> None:
+         if self.sink is not None and data:
+@@ -1032,10 +1103,11 @@ class Session:
+         output = _Output(self.max_output, self._end, owner)
+         done: Done | None = None
+         finished: Snapshot | None = None
++        lost = False  # the control channel broke: a D may have been written unread
+         waiting_since: float | None = None  # bash has been reading the terminal since
+ 
+         def control() -> None:
+-            nonlocal done, finished
++            nonlocal done, finished, lost
+             for kind, value in self._read_control():
+                 if kind == "D" and done is None:
+                     done = value  # type: ignore[assignment]
+@@ -1043,14 +1115,7 @@ class Session:
+                         owner.stop()  # §6.1: forwarding ends at D
+                 elif kind == "E":
+                     finished = value  # type: ignore[assignment]
+-                    # Before the output: with fd 1 redirected the end marker never
+-                    # reaches the terminal.
+-                    if not self._tracker.degraded:
+-                        self._check_fds_after_e()
+-                    if self._tracker.started and not self._tracker.degraded:
+-                        self._await_output_end(output)
+-            if finished is not None:
+-                self._drain_control()  # a record after E degrades, checked below
++            lost = lost or self._tracker.degraded
+ 
+         def forwarding_over() -> bool:
+             """Read the control channel now, before a write to the PTY: True from D on."""
+@@ -1072,13 +1137,27 @@ class Session:
+                 ready, writable, _ = select.select(
+                     watch + owner.read_fds(), owner.write_fds(), [], _POLL
+                 )
+-            if fd in ready:
+-                output.feed(self._read_pty())
++            chunk = self._read_pty() if fd in ready else b""
+             if self._ctl_open and self._ctl in ready:
+                 control()
++            if owner is not None and chunk:
++                # Bash writes D before its prompt hook prints anything, so if `chunk` holds
++                # text of the hook, D is readable now, or the command broke the channel
++                # before (§6.2). One read takes every record the channel holds; if it was
++                # closed after them, only a second read shows that.
++                for _ in range(2):
++                    if self._ctl_open and _select([self._ctl], 0):
++                        control()
++            if chunk:
++                output.feed(chunk, done is not None or lost)
+             if owner is not None and finished is None and not self._tracker.degraded:
+                 owner.pump(ready, writable, forwarding_over)
+ 
++            if finished is not None or self._tracker.degraded:
++                self._end_output(output, done, owner, lost)
++            if finished is not None:
++                self._drain_control()  # a record after E degrades, checked below
++
+             if self._tracker.degraded:
+                 result = None
+                 snapshot = self._tracker.snapshot
+@@ -1119,8 +1198,24 @@ class Session:
+                 self._tracker.degrade("no done record within the caller's timeout")
+                 raise SessionTimeout(f"command did not finish within {timeout} s")
+ 
++    def _end_output(self, output: _Output, done: Done | None, owner, lost: bool) -> None:
++        """At the end of the run: read the rest of the command's output. ``lost``: the
++        control channel broke. With neither ``done`` nor that (a stopped bash, say) the
++        command has not ended, and nothing more is read."""
++        snapshot = self._tracker.snapshot
++        reported = done is not None and snapshot is not None and snapshot.seq == done.seq
++        marked = False
++        # Before the output: with fd 1 redirected the end marker never reaches the terminal.
++        if reported and (owner is not None or not self._tracker.degraded):
++            marked = self._check_fds_after_e()
++        if reported and self._tracker.started and not self._tracker.degraded:
++            self._await_output_end(output)
++        if owner is not None and (done is not None or lost):
++            tail, exited = self._read_tail()
++            output.finish(tail, marked, no_hook=exited and done is None)
++
+     def _await_output_end(self, output: _Output) -> None:
+-        """After ``E``: read the PTY up to the end marker; degrade if the output can't be
++        """After ``E``: read the PTY up to an end marker; degrade if the output can't be
+         delimited (reporting partial output for a command that ran would lie)."""
+         assert self._proc is not None
+         deadline = time.monotonic() + _SETTLE
+@@ -1128,7 +1223,7 @@ class Session:
+             if time.monotonic() > deadline:
+                 break
+             if _select([self._proc.fd], _POLL):
+-                output.feed(self._read_pty())
++                output.feed(self._read_pty(), True)
+         if self._tracker.degraded:
+             return
+         if not output.delimited:
+@@ -1137,6 +1232,23 @@ class Session:
+                 " bracketed paste, or the end marker before D never reached the terminal)"
+             )
+ 
++    def _read_tail(self) -> tuple[bytes, bool]:
++        """What the PTY still holds at the end of the run, for the copy, and whether bash
++        turned out to have exited. The marker seen so far may be one the command printed,
++        with its last output unread behind it. Bounded in time and size (``_TAIL_QUIET``)."""
++        assert self._proc is not None
++        tail = bytearray()
++        deadline = time.monotonic() + _TAIL_MAX
++        while len(tail) < _TAIL_LIMIT:
++            wait = min(_TAIL_QUIET, max(deadline - time.monotonic(), 0))
++            if not _select([self._proc.fd], wait):
++                break
++            chunk = self._read_pty(_TAIL_LIMIT - len(tail))
++            if not chunk:
++                return bytes(tail), True
++            tail += chunk
++        return bytes(tail), False
++
+     def _result(
+         self, done: Done, snapshot: Snapshot, before: Snapshot, output: _Output, owner=None
+     ) -> CommandResult:
+@@ -1314,15 +1426,17 @@ class Session:
+         if fds is not None:
+             self._fds_match(fds)
+ 
+-    def _check_fds_after_e(self) -> None:
+-        """At E: bash's fds 0-2 must be what they were at the first prompt. bash writes E
++    def _check_fds_after_e(self) -> bool:
++        """At E: bash's fds 0-2 must be what they were at the first prompt. True if fd 1
++        is, so the real end marker, printed just before, reached the PTY. bash writes E
+         with ``printf 'E\\n' >&3``, so for a moment after E arrives its fd 1 can still be
+         the control pipe, until bash undoes that redirect. A reading that differs is
+         therefore taken again once bash is back at its prompt (readline waiting for a
+         line, so the redirect is undone), or after the prompt wait runs out."""
++        assert self._fds is not None
+         fds = self._read_fds()
+         if fds is None or fds == self._fds:
+-            return
++            return fds is not None
+         deadline = time.monotonic() + _SETTLE
+         while True:
+             try:
+@@ -1330,13 +1444,17 @@ class Session:
+                     break
+             except _ProcUnreadable as exc:
+                 self._tracker.degrade(str(exc), "missing-record")
+-                return
++                return False
+             if self._check_stopped():
+-                return
++                return False
+             if time.monotonic() > deadline:
+                 break  # e.g. fd 0 redirected: bash never waits on the terminal again
+             time.sleep(0.002)
+-        self._check_fds()
++        fds = self._read_fds()
++        if fds is None:
++            return False
++        self._fds_match(fds)
++        return fds[1] == self._fds[1]
+ 
+     def _read_termios(self) -> list | None:
+         """The PTY's terminal settings, read through the master (Linux returns the
+@@ -1444,10 +1562,10 @@ class Session:
+ 
+     # ----- helpers --
+ 
+-    def _read_pty(self) -> bytes:
++    def _read_pty(self, size: int = 65536) -> bytes:
+         assert self._proc is not None
+         try:
+-            chunk = os.read(self._proc.fd, 65536)
++            chunk = os.read(self._proc.fd, min(size, 65536))
+         except OSError:
+             chunk = b""  # EIO: bash has exited and the slave side is gone
+         if not chunk:
+diff --git a/src/nl_shell/session_terminal.py b/src/nl_shell/session_terminal.py
+index 4bc0c18..38300a7 100644
+--- a/src/nl_shell/session_terminal.py
++++ b/src/nl_shell/session_terminal.py
+@@ -475,9 +475,9 @@ class Terminal:
+ class _Ownership:
+     """The terminal side of one ``Session.run``. The session's loop drives it: it calls
+     :meth:`begin` before the paste, :meth:`read_fds` / :meth:`write_fds` /
+-    :meth:`pump` at each turn of its loop, :meth:`stop` at the ``D`` record, passes every
+-    byte of the command's output through :meth:`mirror` and :meth:`capture`, and calls
+-    :meth:`end` on every way out."""
++    :meth:`pump` at each turn of its loop, :meth:`stop` at the ``D`` record, passes the
++    command's output through :meth:`mirror`, and through :meth:`capture` up to the first
++    end-of-output marker (§6.2), and calls :meth:`end` on every way out."""
+ 
+     def __init__(self, terminal: Terminal, master_fd: int) -> None:
+         self._terminal = terminal
+diff --git a/tests/test_session_terminal.py b/tests/test_session_terminal.py
+index 44892a1..9b6bd75 100644
+--- a/tests/test_session_terminal.py
++++ b/tests/test_session_terminal.py
+@@ -1659,3 +1659,317 @@ def test_nothing_held_is_kept_when_the_terminal_goes_away(stand_in):
+     found: list[str] = []
+     _holds(owned, (b"31;47;1", "31;47;1"), set(), "owned", found)
+     assert found == [], found
++
++
++# ---- the copy does not end at a printed end-of-output marker (#176) --
++
++# What a command needs to print the session's own marker, read from the prompt hook.
++_READ_MARKER = "t=$(declare -f __nls_done | grep -o '7700;[0-9a-f]*'); "
++_FORGE = r"""printf '\033]%s\007' "$t"; """
++_HOOK = "PROMPT_COMMAND='echo HOOK-TEXT'\n"
++_forge = pytest.mark.parametrize(
++    "forge", ["", _READ_MARKER + _FORGE], ids=["plain", "marker"])
++_times = pytest.mark.parametrize("times", [1, 2], ids=["once", "twice"])
++
++
++def test_the_helper_prints_the_real_marker(start_session, tmp_path):
++    session = start_session()
++    session.run(_READ_MARKER + "{ " + _FORGE + "} > printed", timeout=RUN_TIMEOUT)
++    assert (tmp_path / "printed").read_bytes() == session._end
++
++
++def _next_command_is_complete(session, screen) -> None:
++    assert not session.degraded, session.degraded_reason
++    seen = len(screen.screen())
++    result = _run(session, "printf 'n%s\\n' 1 2 3", _terminal_module().Terminal(screen.fd))
++    assert result.text == "n1\nn2\nn3\n"
++    assert screen.wait_for_screen(b"n3\r\n")[seen:] == b"n1\r\nn2\r\nn3\r\n"
++
++
++@_times
++def test_text_after_a_printed_marker_reaches_the_terminal(start_session, stand_in, times):
++    _write_bashrc(_HOOK)
++    session = start_session()
++    screen = stand_in()
++    result = _run(
++        session,
++        # The sleep has nl-shell read AFTER well before D; LAST comes right before it.
++        _READ_MARKER + "printf 'before\\n'; " + _FORGE * times
++        + "printf 'AFTER\\n'; sleep 0.2; " + _FORGE + "printf LAST",
++        _terminal_module().Terminal(screen.fd))
++    assert result.ran and result.status == 0
++    assert not result.mirror_dropped
++    # Exactly the command's text: no marker, nothing of the prompt hook, no prompt.
++    screen.wait_for_screen(b"LAST")
++    assert screen.screen() == b"before\r\nAFTER\r\nLAST"
++    _next_command_is_complete(session, screen)
++
++
++@_times
++def test_a_question_after_a_printed_marker_shows_while_the_command_waits(
++        start_session, stand_in, times):
++    session = start_session()
++    screen = stand_in()
++
++    def answer() -> None:
++        screen.wait_for_screen(b"Really? ")  # nothing has been typed yet
++        screen.type(b"yes\n")
++
++    typed = _Later(0.0, answer)
++    result = _run(
++        session,
++        _READ_MARKER + _FORGE * times + "read -r -t 5 -p 'Really? ' a; [ \"$a\" = yes ]",
++        _terminal_module().Terminal(screen.fd))
++    typed.join()
++    assert result.status == 0, "the question was not shown in time"
++    assert result.input_forwarded and not result.mirror_dropped
++    _next_command_is_complete(session, screen)
++
++
++def _hold_the_pty_until_e(monkeypatch, forged: bytes | None):
++    """Control the order of the reads: the PTY is read up to and including ``forged`` (not
++    at all if None), then not until ``E`` has been handled. Returns the ``on_record`` for
++    the session and the event that starts the hold, to be set once the session is up."""
++    session_mod = _session_module()
++    real = session_mod.Session._read_pty
++    active, ended = threading.Event(), threading.Event()
++    seen = bytearray()
++
++    def read_pty(self, *size):
++        if active.is_set() and not ended.is_set():
++            if forged is None or forged in seen:
++                time.sleep(0.001)
++                return b""
++            chunk = real(self, *size)
++            seen.extend(chunk)
++            return chunk
++        return real(self, *size)
++
++    def on_record(line: bytes) -> None:
++        if active.is_set() and line == b"E\n":
++            ended.set()
++
++    monkeypatch.setattr(session_mod.Session, "_read_pty", read_pty)
++    return on_record, active
++
++
++@_times
++@pytest.mark.parametrize("change", ["", "PROMPT_COMMAND=:; "], ids=["healthy", "degraded"])
++def test_text_read_after_the_end_record_reaches_the_terminal(
++        start_session, stand_in, monkeypatch, times, change):
++    # D carries no position in the PTY stream: the command's last output can still be
++    # unread when E is handled, behind a marker that was already consumed.
++    _write_bashrc(_HOOK)
++    on_record, active = _hold_the_pty_until_e(monkeypatch, b"FORGED\r\n")  # not the echo
++    session = start_session(on_record=on_record)
++    screen = stand_in()
++    command = (
++        change + _READ_MARKER + "printf 'before\\n'; " + _FORGE * times
++        + "printf 'FORGED\\n'; sleep 0.3; printf 'AFTER\\n'"
++    )
++    active.set()
++    terminal = _terminal_module().Terminal(screen.fd)
++    if change:  # the command's own snapshot degrades the session (H)
++        with pytest.raises(_session_module().SessionDegraded) as caught:
++            _run(session, command, terminal)
++        result = caught.value.result
++    else:
++        result = _run(session, command, terminal)
++    assert result.ran and result.status == 0
++    assert not result.mirror_dropped
++    screen.wait_for_screen(b"AFTER\r\n")
++    assert screen.screen() == b"before\r\nFORGED\r\nAFTER\r\n"
++    if not change:
++        _next_command_is_complete(session, screen)
++
++
++def test_all_output_read_after_the_end_record_is_shown_without_the_hook(
++        start_session, stand_in, monkeypatch):
++    _write_bashrc(_HOOK)
++    on_record, active = _hold_the_pty_until_e(monkeypatch, None)
++    session = start_session(on_record=on_record)
++    screen = stand_in()
++    active.set()
++    result = _run(session, _READ_MARKER + "printf 'a\\n'; " + _FORGE + "printf 'b\\n'; "
++                  + _FORGE + "printf 'c\\n'", _terminal_module().Terminal(screen.fd))
++    assert not result.mirror_dropped
++    screen.wait_for_screen(b"c\r\n")
++    assert screen.screen() == b"a\r\nb\r\nc\r\n"
++    _next_command_is_complete(session, screen)
++
++
++def _read_the_pty_late(monkeypatch) -> None:
++    """nl-shell sees PTY bytes waiting but reads them only after the command and the prompt
++    hook are done, so one read holds the text of both."""
++    session_mod = _session_module()
++    real = session_mod.Session._read_pty
++
++    def read_pty(self, *size):
++        time.sleep(0.15)
++        return real(self, *size)
++
++    monkeypatch.setattr(session_mod.Session, "_read_pty", read_pty)
++
++
++def _whole_screen(screen) -> bytes:
++    """All that nl-shell wrote: what comes before a byte written after it."""
++    os.write(screen.fd, b"\x00")
++    return screen.wait_for_screen(b"\x00")[:-1]
++
++
++@_forge
++def test_the_hook_is_not_shown_when_a_read_of_the_pty_is_late(
++        start_session, stand_in, monkeypatch, forge):
++    _write_bashrc(_HOOK)
++    session = start_session()
++    screen = stand_in()
++    _read_the_pty_late(monkeypatch)
++    result = _run(session, forge + "printf 'mine\\n'", _terminal_module().Terminal(screen.fd))
++    assert not result.mirror_dropped
++    _next_command_is_complete(session, screen)
++    assert screen.screen() == b"mine\r\nn1\r\nn2\r\nn3\r\n"
++
++
++@_forge
++@pytest.mark.parametrize("spoil", ["echo junk >&3", "exec 3>&-"], ids=["spoiled", "closed"])
++def test_the_hook_is_not_shown_when_the_command_breaks_the_control_channel(
++        start_session, stand_in, monkeypatch, forge, spoil):
++    # No D is ever read then, but the prompt hook and the prompt still write to the PTY.
++    _write_bashrc(_HOOK)
++    session = start_session()
++    screen = stand_in()
++    _read_the_pty_late(monkeypatch)
++    with pytest.raises(_session_module().SessionDegraded, match="control"):
++        _run(session, forge + f"printf 'mine\\n'; {spoil}",
++             _terminal_module().Terminal(screen.fd))
++    assert _whole_screen(screen) == b"mine\r\n"
++
++
++def test_text_after_a_marker_is_shown_when_the_shell_exits(
++        start_session, stand_in, monkeypatch):
++    # The control channel closes without a D here too, but no prompt hook ran.
++    _write_bashrc(_HOOK)
++    session = start_session()
++    screen = stand_in()
++    _read_the_pty_late(monkeypatch)
++    with pytest.raises(_session_module().SessionDegraded):
++        _run(session, _READ_MARKER + _FORGE + "printf 'AFTER\\n'; exit",
++             _terminal_module().Terminal(screen.fd))
++    assert _whole_screen(screen) == b"AFTER\r\nexit\r\n"
++
++
++@_forge
++def test_text_dropped_because_the_real_marker_is_missing_is_reported(
++        start_session, stand_in, monkeypatch, forge):
++    # With fd 1 elsewhere the real marker never reaches the PTY, so nothing tells the
++    # command's last output from the prompt hook's.
++    on_record, active = _hold_the_pty_until_e(monkeypatch, None)
++    session = start_session(on_record=on_record)
++    screen = stand_in()
++    active.set()
++    with pytest.raises(_session_module().SessionDegraded, match="fd 1") as caught:
++        _run(session, forge + "exec >/dev/null; printf 'AFTER\\n' >&2",
++             _terminal_module().Terminal(screen.fd))
++    assert caught.value.result.mirror_dropped
++    assert _whole_screen(screen) == b""
++
++
++def test_a_marker_from_a_background_job_does_not_hide_the_next_command(
++        start_session, stand_in, monkeypatch):
++    # The marker is the same for the whole session, so a job left behind can print it
++    # between the paste and readline's end of the paste. Put it exactly there.
++    session_mod = _session_module()
++    real = session_mod.Session._read_pty
++    session = start_session()
++    screen = stand_in()
++    marker = [b""]
++
++    def read_pty(self, *size):
++        first, marker[0] = marker[0], b""
++        return first + real(self, *size)
++
++    real_sent = session._tracker.command_sent
++
++    def sent() -> None:
++        real_sent()
++        marker[0] = session._end
++
++    monkeypatch.setattr(session_mod.Session, "_read_pty", read_pty)
++    monkeypatch.setattr(session._tracker, "command_sent", sent)
++    typed = _Later(0.0, lambda: (screen.wait_for_screen(b"Really? "), screen.type(b"y\n")))
++    # The capture could not be delimited, so the session degrades, as before.
++    with pytest.raises(session_mod.SessionDegraded, match="delimited") as caught:
++        _run(session, "read -r -t 5 -p 'Really? ' a; [ \"$a\" = y ]",
++             _terminal_module().Terminal(screen.fd))
++    typed.join()
++    assert caught.value.result is None or caught.value.result.status == 0
++
++
++def test_a_command_that_prints_no_marker_is_captured_and_shown_as_before(
++        start_session, stand_in):
++    _write_bashrc(_HOOK)
++    session = start_session()
++    screen = stand_in()
++    # Part of the marker is ordinary output for the capture.
++    command = r"printf 'one\n\033[31mtwo\033[0m\n\033]7700;0\007three\n\033]7700;'"
++    expected = b"one\r\n\x1b[31mtwo\x1b[0m\r\n\x1b]7700;0\x07three\r\n\x1b]7700;"
++    result = _run(session, command, _terminal_module().Terminal(screen.fd))
++    assert result.output == expected
++    assert not result.output_truncated and not result.mirror_dropped
++    screen.wait_for_screen(b"three\r\n")
++    assert screen.screen() == b"one\r\n\x1b[31mtwo\x1b[0m\r\nthree\r\n"
++    assert session.run(command, timeout=RUN_TIMEOUT).output == expected
++    _next_command_is_complete(session, screen)
++
++
++@_forge
++def test_a_flood_from_the_prompt_hook_is_not_shown(start_session, stand_in, forge):
++    # More than is held after a marker, in a hook that takes a while.
++    _write_bashrc("PROMPT_COMMAND='printf \"HOOK%.0s\" {1..100000}'\n")
++    session = start_session()
++    screen = stand_in()
++    result = _run(session, forge + "printf 'mine\\n'", _terminal_module().Terminal(screen.fd))
++    assert not result.mirror_dropped
++    _next_command_is_complete(session, screen)
++    assert screen.screen() == b"mine\r\nn1\r\nn2\r\nn3\r\n"
++
++
++def test_held_text_is_bounded_and_a_cut_is_reported(owner):
++    # Text after a marker waits for the next one, which shows it is the command's.
++    session_mod = _session_module()
++    end = session_mod._end_marker("0" * 32)
++    limit = session_mod._TAIL_LIMIT
++    output = session_mod._Output(1000, end, owner)
++    output.feed(session_mod._LINE_ACCEPTED + b"\rmine" + end, True)
++    for _ in range(limit // 65536 + 2):
++        output.feed(b"x" * 65536, True)
++        assert len(output._held) <= limit
++    assert not owner.mirror_dropped
++    output.feed(end[:7], True)  # the marker is found across reads and across the cut
++    output.feed(end[7:] + b"hook", True)
++    assert owner.mirror_dropped
++    assert output._held == b"hook"
++    assert output.data == b"mine"
++
++
++def test_the_last_read_of_a_run_stops_at_its_limit(start_session, monkeypatch):
++    # More is waiting than may be read, and no read ends exactly at the limit.
++    session_mod = _session_module()
++    session = start_session()
++    session._stop_background()
++    session._drain_pty()
++    slave = os.open(f"/proc/{session.pid}/fd/0", os.O_WRONLY | os.O_NOCTTY)
++    try:
++        for _ in range(3):
++            os.write(slave, b"x" * 3000)
++    finally:
++        os.close(slave)
++    monkeypatch.setattr(session_mod, "_TAIL_LIMIT", 7000)
++    for name in ("_TAIL_QUIET", "_TAIL_MAX"):  # only the limit may end the read
++        monkeypatch.setattr(session_mod, name, 5.0)
++    tail, exited = session._read_tail()
++    assert (len(tail), exited) == (7000, False)
++    left = b""
++    while len(left) < 2000 and session_mod._select([session._proc.fd], 1.0):
++        left += session._read_pty()
++    assert left == b"x" * 2000  # still there for the reader thread

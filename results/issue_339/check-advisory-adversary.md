@@ -1,0 +1,20 @@
+# Adversarial review: issue 339, iteration 4
+
+Evidence basis: I re-ran the bundle test on an export of the base (`HEAD`) and on the patched target, in a fresh venv with the pinned parser versions. Base: 594 failed, 263 passed. Patched: 857 passed, 10 skipped (the `reference_host` audits). This matches `gate-logs/C4-verify.log`. The full suite result is taken from `gate-logs/T3-suite.log`; I did not re-run it.
+
+Limit: the sandbox's permission check refused my batch of extra classifier probes, so I ran none. Both findings below come from **reading the code** and were not executed.
+
+- NEEDS-HUMAN [impl] — `src/nl_shell/gate/rules.py:1212` (`self.moves_cwd |= …`): a working directory changed by a wrapper *in front of* the opener is lost. Only an opener's own facts, or another opener behind it (`:1417`), set `moves_cwd`. The `env` row accepts `-C`/`--chdir` (`targets/ubuntu-26.04/commands.toml:346`) but gives it no effect, and `find -execdir` (`:379`) sets nothing either. Concrete case: `env -C /dev unshare <<<'echo x > sda'`. The opened shell starts in `/dev` and writes `/dev/sda`, but the script is assessed with `cwd_unplaced` false (`src/nl_shell/gate/__init__.py:315`). By reading, the result is `destructive` and not rejected. The equivalent `unshare -w /dev <<<'echo x > sda'` must be rejected (`tests/test_gate_opened_shell_stdin.py:473`). `find /dev -maxdepth 0 -execdir unshare \; <<<…` and `unshare env -C /dev unshare <<<…` have the same shape. The base does not reject these either, so this is a missed case and not a regression. It does fall under the rubric's "Path resolution" class, and `docs/design/specs/policy-gate/v1.md:411` describes only the opener's own options. Fix: treat a directory-changing wrapper option as moving the shell and add these forms to the test at `:473`, or name the gap in the spec and the threat model.
+- Minor, no action required from a human — `src/nl_shell/gate/rules.py:1293` (`names_shell`): behind a quoted word and a wrapper without a row, only mode `shell` rows and openers with `command = true` count. So `chroot "$d" ionice script <<<'sudo -i'`, and the same with `ionice newgrp` or `ionice runuser - bob`, should show only the floor, although a shell reads the feed. `chroot "$d" ionice bash <<<'sudo -i'` is rejected. The choice looks deliberate, because `chroot "$d" tee script` must stay unassessed (`tests/test_gate_opened_shell_stdin.py:178`), and `docs/design/specs/policy-gate/v1.md:466` hints at it. The gap lists (`v1.md:521-523`, `.oss-scanner/threat_model.md:495`) name only "a shell without a row". One more clause there would make them complete.
+
+Attempted to refute by reading; could not:
+
+- **Tests bypass production or are tautological.** They call the public `gate.classify`, import inside the functions, compare exact class, rejection and reasons for the "must not change" list, and go red on the base.
+- **Sign-off point 1 (visible command).** `shows_command` (`rules.py:1260`) needs every earlier word to be one argument and rejects shells, openers and hidden commands. The five commands from the sign-off are tested in both origins.
+- **Sign-off point 2 (listing mode).** `open_shell` now returns when `reads_no_script` proves the mode (`rules.py:1196`). Both orders are tested with a literal feed and a file redirect.
+- **Sign-off point 3 (dropped elevation).** `refusal_seen` lets the trial's verdict through (`rules.py:1411`). I looked for an elevation hidden by the reset in `unknown` (`:996`) and found none: a split string beside a non-literal word is not decoded and keeps the floor, and visible words are still judged by the opener's own `conservative` pass (`:1148`).
+- **Sign-off point 4 (`capsh --shell`).** The last value wins, and a value that is not literal gives the floor (`rules.py:520`). The review table is updated.
+- **Sign-off point 5 (symlinked job file).** Named in both `v1.md` and the threat model.
+- **The patch lowers a base verdict.** `open_shell` runs after the unchanged row or no-row assessment and only calls `add` (`rules.py:1169`). I found no path that removes a finding.
+
+<!-- pdca:leaf-complete -->
