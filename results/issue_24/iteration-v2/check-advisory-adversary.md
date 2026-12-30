@@ -1,0 +1,14 @@
+# Adversarial review: issue 24 / ubuntu-26-04-sudo-pty-vectors
+
+**Verdict: refuted. This round contains no change.** `patch.diff` is 0 bytes, so there is no fix or red→green proof to attack. The target worktree has no tracked modifications, and its HEAD equals `origin/main` (`2ea4d5e`).
+
+- NEEDS-HUMAN [human] — None of the three deliverables exists: `targets/ubuntu-26.04/sudo-pty-vectors.toml:1`, `docs/research/sudo-rs-ubuntu-26.04.md:1` and `tests/test_sudo_pty_vectors.py:1` are all absent at `$PDCA_TARGET`. Running `python3 -m pytest -q tests/test_sudo_pty_vectors.py` there gives "file or directory not found". The success criterion is wholly unmet: 0 of 13 required case IDs are shipped, and the prompt strings that `docs/design/adr/0015-sudo-handling-v2.md:81-83` expects from #24 are still missing. Decision needed: confirm whether the builder can reach a disposable Ubuntu 26.04 guest before another rebuild. The brief says Plan could not confirm access and that an operator must provide it. A missing guest is the likely cause of the empty patch, but I cannot confirm that because `build-notes.md` is withheld. If the guest is unreachable, iterating cannot succeed honestly, since the brief forbids substituting prompt strings from documentation.
+- The C4 red→green claim has no evidence. `gate-logs/C4-verify.log:10` reads "PDCA-UNVERIFIABLE: bundle has no patch.diff" (exit 77). This is not a missing toolchain: pytest runs here, but there is no test to run. Neither leg was executed.
+- The T3 pass must not be read as fixing the round 1 failure. `gate-logs/T3-suite.log` (8463 passed, 2 skipped) ran on a worktree identical to `origin/main`, without `tests/test_sudo_pty_vectors.py`. It shows only that the base is green. The carry-forward item, a red suite with the round 1 patch applied, is untested.
+- The T2 pass is also vacuous: `gate-logs/T2-threat-model.log:10` says "no patch.diff, nothing to check". T4-contribution checks only the PR text, so its pass does not show that anything the text describes exists.
+- The gating `host-docs` failure is a consequence of the empty patch, not a documentation defect. Its 6 checker tests pass, then `git apply` stops with "No valid patches in input" on both attempts (`gate-logs/host-docs.log`). The immutability, link and ADR index checks never ran, so they are unknown, not failed.
+- The guest evidence that Check must verify cannot be checked. There is no corpus or findings file to compare with captures, so the digest recomputation and the `sudo-default` and `sudo-option-over-env` spot checks could not start. The brief makes missing evidence for these block acceptance even if C4 passes.
+
+Not attempted, for lack of a change: corpus schema and hex edge cases, whether the test can fail, and prompt or credential exposure in captures. The absence of findings on these is not a clean result.
+
+<!-- pdca:leaf-complete -->

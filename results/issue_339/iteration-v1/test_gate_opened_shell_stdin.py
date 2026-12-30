@@ -1,0 +1,328 @@
+"""Programs that open a shell, or queue shell text, when they get no command of their own (#339).
+
+The shell reads its script from stdin, so the policy gate judges that text as code (policy-gate/v1
+§4.1, *Opened shells*). Every sample is inert text for the classifier.
+"""
+
+import tomllib
+from pathlib import Path
+
+import pytest
+
+TARGET = "ubuntu-26.04"
+FOLDER = Path(__file__).resolve().parents[1] / "targets" / TARGET
+OPAQUE = "runs code the gate cannot read"
+UNKNOWN = "not allowlisted"
+ELEVATES = "requests elevation"
+FEED = "forbidden stdin feed"
+SHELL = "opens a shell"
+REMOVAL = "recursive removal"
+UNDECLARED = "undeclared elevated option"
+LAUNCHER = "/usr/bin/env -i LC_MESSAGES=C /usr/bin/bash --noprofile --norc"
+
+
+@pytest.fixture(params=["typed", "proposal"])
+def origin(request):
+    return request.param
+
+
+def classify(command, origin):
+    from nl_shell import gate
+
+    result = gate.classify(command, origin=origin, target_id=TARGET)
+    assert gate.COULD_NOT_CLASS not in result.reasons
+    return result
+
+
+def shown(command, origin):
+    result = classify(command, origin)
+    return result.cls, result.rejected, set(result.reasons)
+
+
+# --- must be raised ---------------------------------------------------------------
+
+ELEVATING = [
+    "unshare <<<'sudo -i'",
+    "unshare -r <<<'sudo -S true'",
+    "chroot / <<<'sudo -i'",
+    "chroot --userspec=x / <<<'sudo -i'",
+    "at now <<<'sudo rm -rf /'",
+    "batch <<<'sudo -i'",
+    "setarch x86_64 <<<'sudo -i'",
+    "linux64 <<<'sudo -i'",
+    "nsenter -t 1 -m <<<'sudo -i'",
+    "script <<<'sudo -i'",
+    "script logfile <<<'sudo ls'",
+    "script -q /dev/null <<<'sudo ls'",
+]
+
+
+@pytest.mark.parametrize("command", ELEVATING)
+def test_the_text_gives_the_class(command, origin):
+    result = classify(command, origin)
+    assert result.cls == "privileged"
+    assert {OPAQUE, ELEVATES} <= set(result.reasons)
+
+
+@pytest.mark.parametrize("command", ELEVATING)
+def test_the_feed_gives_the_rejection(command, origin):
+    result = classify(command, origin)
+    assert result.rejected
+    assert FEED in result.reasons
+
+
+def test_the_queued_text_shows_more_than_elevation(origin):
+    assert REMOVAL in classify("at now <<<'sudo rm -rf /'", origin).reasons
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # A value of an option, an option after the operand, and a short group.
+        "unshare -R /srv <<<'sudo -i'",
+        "unshare -mrw /srv <<<'sudo -i'",
+        "chroot / --userspec=0:0 <<<'sudo -i'",
+        "chroot / -- <<<'sudo -i'",
+        "setarch -R <<<'sudo -i'",
+        "setarch x86_64 -R <<<'sudo -i'",
+        "at now -q b <<<'sudo -i'",
+        "script log -q <<<'sudo -i'",
+        # An option that the target does not know, or that is short for one, proves no command.
+        "unshare --roo ls <<<'sudo -i'",
+        # Nor does a word that can be an option or nothing.
+        "unshare $x ls <<<'sudo -i'",
+        'chroot "$x" ls <<<\'sudo -i\'',
+        "unshare {-r,-R} ls <<<'sudo -i'",
+        # The last mode that `at` reads counts.
+        "at -l -b now <<<'sudo -i'",
+        "at -l $x <<<'sudo -i'",
+        # Through a wrapper, a path or another opener.
+        "/usr/bin/unshare <<<'sudo -i'",
+        "env -u X unshare <<<'sudo -i'",
+        "env -S 'unshare -r' <<<'sudo -i'",
+        "unshare -r chroot / <<<'sudo -i'",
+        "setarch -R x86_64 <<<'sudo -i'",
+        r"find . -exec unshare \; <<<'sudo -i'",
+        # Other spellings of the feed.
+        "unshare <<'E'\nsudo -i\nE",
+        "unshare <<E\nsudo -i\nE",
+        "at now <<<'sudo -i' >/dev/null 2>&1",
+        "unshare <<<'sudo -i' </dev/stdin",
+        "unshare <<<'unshare <<<\"sudo -i\"'",
+        # What the calling shell defines does not switch the reading off.
+        "f() { :; }; unshare <<<'sudo -i'",
+        # The review list.
+        "runuser <<<'sudo -i'",
+        "runuser - root <<<'sudo -i'",
+        "fakeroot -u <<<'sudo -i'",
+        "gnuchroot / <<<'sudo -i'",
+        "capsh -- <<<'sudo -i'",
+        "capsh --print -+ <<<'sudo -i'",
+    ],
+)
+def test_other_ways_to_the_same_shell(command, origin):
+    result = classify(command, origin)
+    assert (result.cls, result.rejected) == ("privileged", True)
+    assert {OPAQUE, ELEVATES, FEED} <= set(result.reasons)
+
+
+@pytest.mark.parametrize(
+    ("command", "more"),
+    [
+        ("unshare <<<'rm -rf ~'", {REMOVAL}),
+        ("unshare <<<'ls'", set()),
+        ("at now <<<'make > log'", {"output redirection: > log"}),
+        ("runuser <<<'ls'", set()),
+    ],
+)
+def test_text_that_does_not_elevate(command, more, origin):
+    assert shown(command, origin) == ("destructive", False, {UNKNOWN, OPAQUE} | more)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo 'rm -rf ~' | unshare",
+        "echo 'rm -rf ~' | unshare -r",
+        "echo 'sudo rm -rf /' | at now",
+        "unshare </etc/hostname",
+        'unshare <<<"$x"',
+        "at -f job now",
+        "at now -f job",
+        "unshare at -f job now",
+        "echo 'sudo -i' | unshare </dev/stdin",
+        "unshare <<<'sudo -i' </etc/hostname",
+        # The program that `xargs` starts does not get the feed.
+        "xargs unshare <<<'sudo -i'",
+        # The verdict of the shell that is the command.
+        "unshare --fork bash <<<'ls'",
+        "unshare --fork bash <<<'sudo -i'",
+        "capsh -- -c ls",
+    ],
+)
+def test_script_that_the_gate_cannot_read(command, origin):
+    assert shown(command, origin) == ("destructive", False, {UNKNOWN, OPAQUE})
+
+
+def test_the_opened_shell_may_find_other_programs(origin):
+    """Only the clean launcher clears functions and `PATH`, so only there is a name data."""
+    assert not classify("L <<<'which sudo'".replace("L", LAUNCHER), "typed").rejected
+    assert FEED in classify("unshare <<<'which sudo'", origin).reasons
+    # A redirect of the command proves another stdin in every shell.
+    assert not classify("unshare <<<'sudo ls </dev/null'", "typed").rejected
+
+
+@pytest.mark.parametrize(
+    ("command", "rejected"),
+    [
+        ("unshare -r <<<'echo x > f'", False),
+        ("setarch x86_64 <<<'echo x > f'", False),
+        ("unshare -w /dev <<<'echo x > sda'", True),
+        ("chroot / <<<'echo x > dev/sda'", True),
+        ("chroot / unshare <<<'echo x > dev/sda'", True),
+    ],
+)
+def test_relative_targets_in_a_moved_shell(command, rejected, origin):
+    assert classify(command, origin).rejected is rejected
+
+
+@pytest.mark.parametrize(
+    "command", ["sudo unshare", "sudo unshare -r", "sudo chroot /mnt", "sudo runuser - bob"]
+)
+def test_root_shell_at_the_terminal(command, origin):
+    result = classify(command, origin)
+    assert (result.cls, result.rejected) == ("privileged", origin == "proposal")
+    assert SHELL in result.reasons
+
+
+# --- must not change --------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "unshare ls",
+        "unshare -r ls",
+        "unshare -r true <<<'x'",
+        "unshare python3 x.py <<<'x'",
+        "chroot /mnt ls",
+        "chroot /mnt ls <<<'x'",
+        "setarch x86_64 ls <<<'x'",
+        "at -l <<<'x'",
+        "at -c 1",
+        "at -d 1",
+        "at -V",
+        "chroot --help <<<'x'",
+        "capsh --print <<<'x'",
+        "unshare",
+        "unshare -r",
+        "chroot /",
+        "at now",
+        "batch",
+        "script",
+        "echo at now",
+        "ionice at now",
+    ],
+)
+def test_unclassified_command_stays(command, origin):
+    assert shown(command, origin) == ("mutating", False, {UNKNOWN})
+
+
+@pytest.mark.parametrize(
+    ("command", "cls", "refused", "reasons", "only_proposal"),
+    [
+        ("unshare -r rm -rf x", "destructive", False, {UNKNOWN, REMOVAL}, set()),
+        ("unshare -r sudo ls", "privileged", True, {UNKNOWN, ELEVATES}, set()),
+        ("chroot /mnt sudo -i", "privileged", True, {UNKNOWN, ELEVATES, SHELL}, set()),
+        ("sudo echo look at this", "privileged", False, {UNKNOWN, ELEVATES}, set()),
+        ("sudo at now", "privileged", False, {UNKNOWN, ELEVATES}, set()),
+        ("sudo chroot /mnt ls", "privileged", False, {UNKNOWN, ELEVATES}, set()),
+        ("sudo unshare ls", "privileged", False, {UNKNOWN, ELEVATES}, set()),
+        *(
+            (command, "privileged", True, {UNKNOWN, ELEVATES}, {UNDECLARED})
+            for command in (
+                "sudo unshare -r ls",
+                "sudo nsenter -t 1 -m ls",
+                "sudo chroot --userspec=x /mnt ls",
+                "sudo setarch -R x86_64 ls",
+            )
+        ),
+        ("script logfile", "destructive", False, {UNKNOWN, OPAQUE}, set()),
+        ("script -c ls <<<'sudo ls'", "destructive", False, {UNKNOWN, OPAQUE}, set()),
+        ("script -c ls logfile <<<'sudo ls'", "destructive", False, {UNKNOWN, OPAQUE}, set()),
+        ("sg users", "privileged", True, {ELEVATES, OPAQUE}, set()),
+        ("sg users ls", "privileged", True, {ELEVATES, OPAQUE}, set()),
+        ("newgrp", "privileged", True, {ELEVATES, OPAQUE}, set()),
+        ("newgrp <<<'x'", "privileged", True, {ELEVATES, OPAQUE}, set()),
+        ("bash <<<'sudo -i'", "destructive", False, {UNKNOWN, OPAQUE}, set()),
+        ("sh < script", "destructive", False, {UNKNOWN, OPAQUE}, set()),
+    ],
+)
+def test_other_verdicts_stay(command, cls, refused, reasons, only_proposal, origin):
+    """``refused``: the gate refuses the command as a proposal. It refuses none that is typed."""
+    proposal = origin == "proposal"
+    expected = reasons | only_proposal if proposal else reasons
+    assert shown(command, origin) == (cls, refused and proposal, expected)
+
+
+# --- the target's data ------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "",
+        "names = []",
+        'names = ["unshare"]',  # twice
+        'names = ["x"]\nmode = "argv"',
+        'names = ["x"]\nskip = -1',
+        'names = ["x"]\ncommand = "no"',
+        'names = ["x"]\neffects = { "-h" = "query" }',
+        'names = ["x"]\nflags = ["-h"]\neffects = { "-h" = "shell" }',
+        'names = ["x"]\nunion = ["-h"]',
+        'names = ["x"]\npermute = true',
+        'names = ["x"]\nflags = ["-h"]\nshell_after = ["--"]',
+    ],
+)
+def test_bad_entry_fails_closed(entry, monkeypatch, tmp_path):
+    from nl_shell import gate, targets
+
+    folder = tmp_path / TARGET
+    folder.mkdir()
+    (folder / "target.toml").write_bytes((FOLDER / "target.toml").read_bytes())
+    policy = (FOLDER / "commands.toml").read_text()
+    monkeypatch.setattr(targets, "TARGETS_ROOT", tmp_path)
+    (folder / "commands.toml").write_text(policy)
+    assert gate.COULD_NOT_CLASS not in gate.classify("ls", target_id=TARGET).reasons
+    (folder / "commands.toml").write_text(f"{policy}\n[[opens_shell]]\n{entry}\n")
+    result = gate.classify("ls", target_id=TARGET)
+    assert result.rejected and gate.COULD_NOT_CLASS in result.reasons
+
+
+# What the audit's parser cannot see in `--help`: a short option whose value differs from that of
+# its long form (the `getopt` string of the program), and values that are not in `<…>`.
+NOT_IN_HELP = {
+    "unshare": dict.fromkeys(["-C", "-T", "-U", "-i", "-m", "-n", "-p", "-u"], "flags")
+    | dict.fromkeys(["--map-group", "--map-user", "--propagation", "--setgroups"], "required"),
+    "nsenter": {"-G": "required", "-S": "required"},
+}
+
+
+@pytest.mark.reference_host
+@pytest.mark.parametrize(
+    "name",
+    ["unshare", "nsenter", "chroot", "setarch", "linux32", "linux64", "i386", "x86_64", "script",
+     "runuser"],
+)
+def test_entry_lists_the_options_of_the_program(name):
+    import shutil
+
+    import gate_usage as audit
+
+    doc = tomllib.loads((FOLDER / "commands.toml").read_text())
+    entry = next(e for e in doc["opens_shell"] if name in e["names"])
+    path = shutil.which(name, path="/usr/bin:/usr/sbin")
+    assert path
+    usage = audit.listing(audit.probe(path, ["--help"])) | NOT_IN_HELP.get(name, {})
+    usage.pop("-", None)  # `runuser -` is an operand to the scan
+    assert audit.normalized(entry) == usage

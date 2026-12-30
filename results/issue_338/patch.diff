@@ -1,0 +1,325 @@
+diff --git a/AGENTS.md b/AGENTS.md
+index dd4d091..7aca4ab 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -24,6 +24,9 @@ agent-specific discipline.
+   conventional-prefix subject (`fix:`, `feat:`, `docs:`, `ci:`, `chore:`) and a
+   body that explains the why.
+ - Keep the test suite green (the command is in [CONTRIBUTING.md](CONTRIBUTING.md)).
++- Put a draft or scratch test under `tests/`, or load the suite's `conftest.py` for it
++  (`PYTHONPATH=src:tests python3 -m pytest -p conftest <file>`, from the repo root): without
++  it, the test runs with your real home, bash history, XDG directories and `sudo`.
+ 
+ ## Workflows
+ 
+diff --git a/tests/conftest.py b/tests/conftest.py
+index dd87d96..16f544b 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -27,6 +27,8 @@ import stat
+ 
+ import pytest
+ 
++import suite_home
++
+ pytest_plugins = ["pytester"]
+ 
+ ENV_FOR_MARKER = {
+@@ -57,6 +59,7 @@ def isolated_environment(request, tmp_path_factory, monkeypatch):
+     """A temporary HOME and history for every test; guarded privilege commands."""
+     home = tmp_path_factory.mktemp("home")
+     monkeypatch.setenv("HOME", str(home))
++    request.addfinalizer(suite_home.activate(home))  # lets tests write its .bashrc (#338)
+     monkeypatch.setenv("HISTFILE", str(home / ".bash_history"))
+     for var, sub in (("XDG_CONFIG_HOME", ".config"), ("XDG_DATA_HOME", ".local/share"),
+                      ("XDG_STATE_HOME", ".local/state"), ("XDG_CACHE_HOME", ".cache")):
+diff --git a/tests/suite_home.py b/tests/suite_home.py
+new file mode 100644
+index 0000000..709e56d
+--- /dev/null
++++ b/tests/suite_home.py
+@@ -0,0 +1,61 @@
++"""The suite's temporary home, and the one way a test writes a `.bashrc` into it (#338).
++
++`isolated_environment` (tests/conftest.py) calls `activate` for each test. A scratch test
++outside `tests/` never loads that fixture: it can still import this module, but
++`write_bashrc` then refuses instead of replacing the developer's real `~/.bashrc`.
++"""
++
++from __future__ import annotations
++
++import os
++import stat
++from collections.abc import Callable
++from pathlib import Path
++
++# The directory the running fixture made, held open: a directory that takes its place later
++# cannot get the same inode number, and a write relative to the descriptor cannot leave it.
++_home_fd: int | None = None
++
++
++def activate(home: Path) -> Callable[[], None]:
++    """Allow `write_bashrc` in ``home`` until the returned function is called."""
++    global _home_fd
++    outer = _home_fd  # an in-process pytester run nests one fixture in another
++    _home_fd = fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
++
++    def deactivate() -> None:
++        global _home_fd
++        _home_fd = outer
++        os.close(fd)
++
++    return deactivate
++
++
++def _home_is_the_fixtures() -> bool:
++    if _home_fd is None:
++        return False
++    try:
++        return os.path.samestat(os.stat(os.environ["HOME"]), os.fstat(_home_fd))
++    except (KeyError, OSError):
++        return False
++
++
++def write_bashrc(text: str) -> None:
++    """Replace `.bashrc` in the suite's temporary home; change nothing anywhere else."""
++    if not _home_is_the_fixtures():
++        raise RuntimeError(
++            f"refused to write .bashrc: HOME ({os.environ.get('HOME')!r}) is not the suite's "
++            "temporary home. Put the test under tests/ or load tests/conftest.py (AGENTS.md).")
++    # No O_TRUNC: a hard link must be refused before the file behind it changes. O_NONBLOCK
++    # makes a FIFO fail instead of hang.
++    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
++    try:
++        fd = os.open(".bashrc", flags, 0o666, dir_fd=_home_fd)
++    except OSError as exc:
++        raise RuntimeError("refused to write .bashrc: it is a link or cannot be opened") from exc
++    with open(fd, "w", encoding="utf-8") as fh:
++        found = os.fstat(fd)
++        if not stat.S_ISREG(found.st_mode) or found.st_nlink != 1:
++            raise RuntimeError("refused to write .bashrc: it is not a plain file of its own")
++        fh.truncate(0)
++        fh.write(text)
+diff --git a/tests/test_isolation.py b/tests/test_isolation.py
+index 99740c1..dcb6d60 100644
+--- a/tests/test_isolation.py
++++ b/tests/test_isolation.py
+@@ -1,12 +1,19 @@
++import importlib
+ import os
+ import shutil
+ import subprocess
++import sys
++import xml.etree.ElementTree as ET
+ from pathlib import Path
+ 
+ import pytest
+ 
+ from conftest import GUARD_EXIT, GUARDED
+ 
++TESTS = Path(__file__).resolve().parent
++NOT_THE_SUITE_HOME = "is not the suite's temporary home"
++REFUSED = r"^refused to write \.bashrc: "
++
+ 
+ def test_home_and_history_are_temporary(tmp_path_factory):
+     home = Path(os.environ["HOME"])
+@@ -43,7 +50,8 @@ def test_privilege_commands_hit_the_guard(name):
+                                         ("gpu", "NL_SHELL_TEST_GPU"), ("teacher", "NL_SHELL_TEST_TEACHER"),
+                                         ("reference_host", "NL_SHELL_TEST_REFERENCE_HOST")])
+ def test_environment_markers_skip_unless_enabled(pytester, monkeypatch, marker, env):
+-    pytester.makeconftest((Path(__file__).parent / "conftest.py").read_text())
++    pytester.makeconftest((TESTS / "conftest.py").read_text())
++    pytester.makepyfile(suite_home=(TESTS / "suite_home.py").read_text())  # it imports this
+     pytester.makepyfile(f"""
+         import pytest
+ 
+@@ -58,3 +66,137 @@ def test_environment_markers_skip_unless_enabled(pytester, monkeypatch, marker,
+ 
+     monkeypatch.setenv(env, "1")
+     pytester.runpytest("-p", "no:cacheprovider").assert_outcomes(passed=1)
++
++
++# ---- .bashrc is written only into the home the fixture made (#338) --
++
++
++@pytest.fixture(params=["test_session", "test_session_terminal"])
++def write_bashrc(request):
++    """The helper as each of the two session test modules offers it."""
++    return importlib.import_module(request.param)._write_bashrc
++
++
++@pytest.mark.parametrize("own_conftest", [False, True], ids=["no-conftest", "unrelated-conftest"])
++@pytest.mark.parametrize("before", [b"original\n", None], ids=["existing", "missing"])
++def test_scratch_test_outside_the_suite_cannot_write_bashrc(tmp_path, before, own_conftest):
++    home = tmp_path / "home"  # stands in for the developer's real home
++    scratch = tmp_path / "scratch"
++    home.mkdir()
++    scratch.mkdir()
++    if before is not None:
++        (home / ".bashrc").write_bytes(before)
++    if own_conftest:
++        (scratch / "conftest.py").write_text("UNRELATED = True\n", encoding="utf-8")
++    (scratch / "test_scratch.py").write_text(f"""
++import test_session
++import test_session_terminal
++{"from conftest import UNRELATED" if own_conftest else ""}
++
++def test_through_session():
++    test_session._write_bashrc("PS1=X")
++
++def test_through_session_terminal():
++    test_session_terminal._write_bashrc("PS1=X")
++""", encoding="utf-8")
++
++    # The child gets none of the caller's pytest settings, but every directory this process
++    # imports from: pytest may be in ~/.local, which the child's HOME hides.
++    env = {name: value for name, value in os.environ.items() if not name.startswith("PYTEST_")}
++    env.update(HOME=str(home), PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
++               PYTHONPATH=os.pathsep.join([str(TESTS.parent / "src"), str(TESTS), *sys.path]))
++    report = tmp_path / "report.xml"
++    child = subprocess.run(
++        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-c", os.devnull,
++         # Without --confcutdir, pytest also searches every directory above the scratch one.
++         f"--rootdir={scratch}", f"--confcutdir={scratch}", f"--junitxml={report}",
++         str(scratch / "test_scratch.py")],
++        cwd=scratch, env=env, capture_output=True, text=True, timeout=60)
++
++    # A collection error would be an "error" here: the import works, the call is refused.
++    assert report.exists(), child.stdout + child.stderr
++    suite = ET.parse(report).find("testsuite")
++    counts = {name: suite.get(name) for name in ("tests", "failures", "errors", "skipped")}
++    assert counts == {"tests": "2", "failures": "2", "errors": "0", "skipped": "0"}, child.stdout
++    for failure in suite.iter("failure"):
++        assert NOT_THE_SUITE_HOME in failure.get("message")
++    _assert_bashrc(home, before)
++
++
++def _home_is_another_directory(home, outside, monkeypatch):
++    monkeypatch.setenv("HOME", str(outside))
++
++
++def _home_was_replaced_by_a_link(home, outside, monkeypatch):
++    home.rename(home.with_name(home.name + "-moved"))
++    home.symlink_to(outside)
++
++
++def _bashrc_is_a_symbolic_link(home, outside, monkeypatch):
++    (home / ".bashrc").symlink_to(outside / ".bashrc")
++
++
++@pytest.mark.parametrize("before", [b"original\n", None], ids=["existing", "missing"])
++@pytest.mark.parametrize("redirect", [_home_is_another_directory, _home_was_replaced_by_a_link,
++                                      _bashrc_is_a_symbolic_link])
++def test_bashrc_is_not_written_outside_the_fixture_home(tmp_path, monkeypatch, write_bashrc,
++                                                        redirect, before):
++    outside = tmp_path / "outside"
++    outside.mkdir()
++    if before is not None:
++        (outside / ".bashrc").write_bytes(before)
++    redirect(Path(os.environ["HOME"]), outside, monkeypatch)
++    with pytest.raises(RuntimeError, match=REFUSED):
++        write_bashrc("PS1=X")
++    _assert_bashrc(outside, before)
++
++
++@pytest.mark.parametrize("before", [b"original\n", None], ids=["existing", "missing"])
++def test_bashrc_is_not_written_into_a_recreated_home(write_bashrc, before):
++    home = Path(os.environ["HOME"])
++    shutil.rmtree(home)
++    home.mkdir()  # ext4 gives it the old inode number, unless the suite still holds that
++    if before is not None:
++        (home / ".bashrc").write_bytes(before)
++    with pytest.raises(RuntimeError, match=REFUSED):
++        write_bashrc("PS1=X")
++    _assert_bashrc(home, before)
++
++
++def test_bashrc_hard_linked_to_an_outside_file_is_not_written(tmp_path, write_bashrc):
++    (tmp_path / ".bashrc").write_bytes(b"original\n")
++    os.link(tmp_path / ".bashrc", Path(os.environ["HOME"]) / ".bashrc")
++    with pytest.raises(RuntimeError, match=REFUSED):
++        write_bashrc("PS1=X")
++    _assert_bashrc(tmp_path, b"original\n")
++
++
++def test_bashrc_is_written_into_the_fixture_home(tmp_path_factory, write_bashrc):
++    home = Path(os.environ["HOME"])
++    write_bashrc("PS1='a longer first version'\n")
++    write_bashrc("PS1=é\n")
++    assert home.resolve(strict=True).is_relative_to(tmp_path_factory.getbasetemp().resolve())
++    assert not (home / ".bashrc").is_symlink()
++    _assert_bashrc(home, "PS1=é\n".encode())
++
++
++def test_bashrc_permission_ends_with_the_fixture(tmp_path, monkeypatch, write_bashrc):
++    import suite_home
++
++    outer = os.environ["HOME"]
++    deactivate = suite_home.activate(tmp_path)  # as a nested in-process pytest run does
++    monkeypatch.setenv("HOME", str(tmp_path))
++    write_bashrc("PS1=inner")
++    deactivate()
++    with pytest.raises(RuntimeError, match=REFUSED):
++        write_bashrc("PS1=late")
++    _assert_bashrc(tmp_path, b"PS1=inner")
++    monkeypatch.setenv("HOME", outer)
++    write_bashrc("PS1=outer")
++    _assert_bashrc(Path(outer), b"PS1=outer")
++
++
++def _assert_bashrc(directory, content):
++    """``directory`` holds a .bashrc with exactly these bytes, or none for None."""
++    bashrc = directory / ".bashrc"
++    assert (bashrc.read_bytes() if os.path.lexists(bashrc) else None) == content
+diff --git a/tests/test_session.py b/tests/test_session.py
+index a4ff9d7..2b12752 100644
+--- a/tests/test_session.py
++++ b/tests/test_session.py
+@@ -18,6 +18,8 @@ import time
+ 
+ import pytest
+ 
++from suite_home import write_bashrc as _write_bashrc
++
+ START_TIMEOUT = 5.0  # starting bash and reading its baseline snapshot
+ RUN_TIMEOUT = 5.0  # one command
+ 
+@@ -131,12 +133,6 @@ def _pairs(records: list[bytes]) -> tuple[int, int]:
+     return len(starts), dones
+ 
+ 
+-def _write_bashrc(text: str) -> None:
+-    home = os.environ["HOME"]  # the suite's temporary HOME (tests/conftest.py)
+-    with open(os.path.join(home, ".bashrc"), "w", encoding="utf-8") as fh:
+-        fh.write(text)
+-
+-
+ def _assert_refused_unsent(session, writes, command, marker=None):
+     """``command`` raises SessionDegraded and nothing reaches the PTY."""
+     session_mod = _session_module()
+diff --git a/tests/test_session_terminal.py b/tests/test_session_terminal.py
+index 44892a1..5de2bfd 100644
+--- a/tests/test_session_terminal.py
++++ b/tests/test_session_terminal.py
+@@ -26,6 +26,8 @@ import weakref
+ 
+ import pytest
+ 
++from suite_home import write_bashrc as _write_bashrc
++
+ START_TIMEOUT = 5.0
+ RUN_TIMEOUT = 10.0
+ 
+@@ -160,11 +162,6 @@ def stand_in():
+         terminal.close()
+ 
+ 
+-def _write_bashrc(text: str) -> None:
+-    with open(os.path.join(os.environ["HOME"], ".bashrc"), "w", encoding="utf-8") as fh:
+-        fh.write(text)
+-
+-
+ def _run(session, command, terminal, timeout=RUN_TIMEOUT):
+     return session.run(command, timeout=timeout, terminal=terminal)
+ 

@@ -1,0 +1,1854 @@
+diff --git a/.oss-scanner/threat_model.md b/.oss-scanner/threat_model.md
+index 6f8c8a8..20a7782 100644
+--- a/.oss-scanner/threat_model.md
++++ b/.oss-scanner/threat_model.md
+@@ -463,7 +463,25 @@ Trusted:
+   tar's command options and SSH `-o`/`-F` retain the `mutating` floor absent an independent effect.
+   The command layer cannot determine whether a redirect truncates an existing file
+   outside the cwd. §7 live resolution and §8 sensitive-path checks remain outstanding.
+-  No allowlist entry is active.
++  No allowlist entry gives authority to run. When a caller passes the selected target, the gate
++  compares each command with that target's `allowlist.toml`, for assessment only: a full match
++  is still `mutating`, because §7 is a stub. The CLI does not pass the target yet. The tests
++  (`tests/test_gate_allowlist.py`) only assess text and run no command. They check that:
++  - a missing, malformed, oversized or escaping file, another target's file, the working directory
++    and the environment give no match;
++  - an unlisted option, subcommand or operand count, an argument that is not literal and a
++    wrapper's inner command give no match, and the reason says which;
++  - a match takes away no higher class and no rejection;
++  - an option, a redirect or a process substitution of one command does not decide whether another
++    command of the line matches, while a redirect on a group or on `exec` counts for all of them;
++  - a listed stdin reader at the terminal is reported, also through `-` and `/dev/stdin`;
++  - a here-document or here-string to a command that is not a full match is reported, also for a
++    command with a row in `commands.toml` and for one on a loop or a group.
++
++  Not checked: who owns the policy file (#12), and whether an operand or an input redirect is a
++  regular file (#190). A command that reads the terminal through another path (`cat /dev/tty`) is
++  therefore not reported as such. An entry whose first operand is not a file (a `grep` pattern)
++  would hide a terminal read, so the shipped allowlist leaves such commands out.
+ - **The command model and the reader have no network**; the model server listens only on
+   a `0600` Unix socket (ADR-0018).
+ - **Locally complete**: no telemetry and no outbound connection in the default config.
+diff --git a/docs/design/architecture/05-building-block-view.md b/docs/design/architecture/05-building-block-view.md
+index a49d41a..6da77fa 100644
+--- a/docs/design/architecture/05-building-block-view.md
++++ b/docs/design/architecture/05-building-block-view.md
+@@ -65,8 +65,8 @@ graph TB
+ [ADR-0023](../adr/0023-os-targets.md) defines `targets/<id>/`; the shared gate
+ procedure consumes target-owned OS inputs ([policy-gate/v1](../specs/policy-gate/v1.md)).
+ `ubuntu-26.04` is the first and currently only target; bash remains the only shell.
+-The folder currently contains `target.toml`, `sensitive.toml`, `gate-vectors.toml`
+-and `prompts/`. Targets are not packaged yet (#48, #50).
++The folder currently contains `target.toml`, `allowlist.toml`, `commands.toml`,
++`sensitive.toml`, `gate-vectors.toml` and `prompts/`. Targets are not packaged yet (#48, #50).
+ 
+ - **REPL start-up (built):** Loads `target.toml` and command `prompts/`; selects by
+   exact os-release `ID` and `VERSION_ID`, never `ID_LIKE` or a nearby version. With
+@@ -76,9 +76,11 @@ and `prompts/`. Targets are not packaged yet (#48, #50).
+   mismatched weights; read `sensitive.toml` for sensitive-data handling. These inputs
+   are not built.
+ - **Gate integration (planned, #12, #190):** Use the target's package-owner query,
+-  `sensitive.toml` and planned `allowlist.toml`. On a mismatched named target,
+-  every command must need confirmation. These integrations are not built;
+-  gate-vector loading from `gate-vectors.toml` is built for conformance tests.
++  `sensitive.toml` and, with authority, `allowlist.toml`. On a mismatched named target,
++  every command must need confirmation. These integrations are not built.
++  Built for assessment only: a caller that passes the selected target gets its
++  `allowlist.toml` compared, and a match still needs confirmation (#198). The REPL
++  does not pass it yet. Loading `gate-vectors.toml` is built for conformance tests.
+ - **Reader module (built, not yet wired into the REPL):** Loads
+   `prompts/reader.yaml` and resolves the target's `command_provider` for local lookups.
+ - **Installer (planned, #48, #50):** Reads `model.toml` to download and verify weights;
+@@ -87,7 +89,7 @@ and `prompts/`. Targets are not packaged yet (#48, #50).
+ - **Pipeline (planned):** Reads `harvest.toml` for harvest inputs and the reference
+   VM, `prompts/` for training and `eval/` for training/release evaluation.
+   `harvest.toml` and `eval/` are build-time material, not runtime files; neither
+-  exists yet, nor do `model.toml` or `allowlist.toml`.
++  exists yet, nor does `model.toml`.
+ 
+ ## 5.2 Build-time components (not shipped)
+ 
+diff --git a/docs/design/specs/policy-gate/v1.md b/docs/design/specs/policy-gate/v1.md
+index 080313e..e08e195 100644
+--- a/docs/design/specs/policy-gate/v1.md
++++ b/docs/design/specs/policy-gate/v1.md
+@@ -820,6 +820,51 @@ cwd remains a §4 requirement awaiting path-sensitive redirect assessment.
+    - `stdin = true` if the command reads standard input when given no file operand.
+ 
+    Any option or subcommand not listed makes the simple command `mutating`.
++
++   *Assessment (#198).* The caller passes the selected target itself, next to its ID. The gate
++   reads only the `allowlist.toml` inside that target's folder. A missing, unreadable, malformed
++   or escaping file, a relative folder and a target other than the one the ID names all count as
++   an empty allowlist. So does a call without the target, which is what the CLI makes today. The
++   gate does not check who owns the file, so a match gives no authority to run anything (#12).
++
++   The command layer's option grammar (§4.1) reads the argv. It covers clusters, attached values,
++   `--name=value` and `--`, and an option counts after an operand too. A subcommand is the first
++   operand and counts toward `max_operands`. An entry with `subcommands` needs one. The reason
++   names the option, the subcommand or the operand count that does not fit. The command also does
++   not match when:
++   - an argument is not a literal word (`$x`, a glob, `~`), or the parser may hide an argument;
++   - the same input may change which program the name finds;
++   - the target's command row says that this argv can start another command, as with `nice ls`.
++
++   A full match that no other rule raises goes on to §7. Until §7 is built, the result is
++   `mutating`, "live-session resolution not implemented".
++
++   Each simple command is assessed by itself (§1.4). In `ls -a; ls -a >out` the first command goes
++   on to §7 and the second does not, and the line stays `mutating`. What is found about the input
++   as a whole counts for each of its commands: a hidden character, text the parser cannot vouch
++   for, a function definition, an assignment of §3, and `/dev/tcp` or `/dev/udp` in a comment or a
++   here-document body. So does a redirect on a loop or a group, because bashwalker does not say
++   which commands that holds, and one on `exec`, which can leave it on the shell.
++
++   For the terminal rule of §2, `-`, `/dev/stdin`, `/dev/fd/0` and `/proc/self/fd/0` are the
++   command's stdin and not file operands. `cat -` alone therefore reads the terminal. When such an
++   operand stands beside a file (`cat f -`), §2's rule does not apply, but the command is still no
++   candidate and the reason names the operand. The same goes for a stdin that the walker does not
++   know and that the command's own redirects do not prove to be another one (`cat </dev/stdin`,
++   `{ cat; } <f`).
++
++   The reason for the §2 rule on here-documents and here-strings is "here-input to non-allowlisted
++   command". Only a full match is exempt, so the rule applies without a selected target too, and to
++   a command with a row in `commands.toml` (`git apply <<<x`, `env -0 <<<x`, `bash <<<x`). It does
++   not apply to a script on the clean launcher's stdin (§4.1): the gate classes that text as the
++   commands it holds. Here-input on a loop, a group or a function body feeds every command that
++   bashwalker gives an unknown stdin, unless the command's own redirects prove another one. So
++   `while read l; do foo; done <<<x` gets the reason, and `{ ls | foo; } <<E` does not when `ls` is
++   a full match. bashwalker says only that such a stdin is unknown, so another command of the line
++   with an unknown stdin (`foo &`) counts too. So does every command of the line when the here-input
++   is on another descriptor than 0.
++
++   Whether a file operand or an input redirect names a regular file is not checked yet (#190).
+ 3. Nothing that can open a network connection, run another program, write a file, or
+    change system state MAY be on the allowlist.
+ 4. Initial entries for `ubuntu-26.04` (v1):
+diff --git a/src/nl_shell/gate/__init__.py b/src/nl_shell/gate/__init__.py
+index a391460..474cb83 100644
+--- a/src/nl_shell/gate/__init__.py
++++ b/src/nl_shell/gate/__init__.py
+@@ -6,7 +6,8 @@ returns a ``Result`` with the session-log ``gate`` shape
+ 
+ The shell layer establishes syntax and stdin facts. The command layer reads the selected
+ target's reviewed command policy. Live read-only resolution (§7) and sensitive paths (§8)
+-remain separate steps.
++remain separate steps. The read-only allowlist (§6) applies only when the caller passes the
++selected ``Target``. Until §7 is built a match is still ``mutating``.
+ 
+ Decision C: any gate failure (an unhandled node kind, the work budget, input over the size
+ cap, any internal error) gives ``privileged``, rejected, reason "could not class".
+@@ -20,8 +21,8 @@ from __future__ import annotations
+ from dataclasses import dataclass
+ from functools import cache
+ 
+-from nl_shell import render
+-from nl_shell.gate import live, parse, rules, sensitive, words
++from nl_shell import render, targets
++from nl_shell.gate import allowlist, live, parse, rules, sensitive, words
+ from nl_shell.gate.parse import CLASSES, RANK, Invocation, Stdin, Word
+ from nl_shell.gate.rules import Verdict
+ 
+@@ -115,9 +116,13 @@ class _Tally:
+         self.cls = "read-only"
+         self.reasons: list[str] = []
+         self.rejected = False
++        # How often a rule asked for more than read-only. ``_redirects`` takes out what counts for
++        # one simple command only.
++        self.raises = 0
+ 
+     def raise_to(self, cls: str, reason: str | None = None) -> None:
+         rank = RANK[cls]
++        self.raises += rank > 0
+         if rank > self.rank or (rank == self.rank and cls == "session-altering"):
+             self.rank, self.cls = rank, cls
+         if reason and reason not in self.reasons:
+@@ -148,27 +153,55 @@ def _could_not_class(detail: str) -> Result:
+ 
+ 
+ def classify(
+-    command: str, *, origin: str = "typed", label: str | None = None, target_id: str | None = None
++    command: str,
++    *,
++    origin: str = "typed",
++    label: str | None = None,
++    target_id: str | None = None,
++    target: targets.Target | None = None,
+ ) -> Result:
+     """Class ``command`` (spec ``policy-gate/v1`` §1). ``origin`` is ``proposal`` (from
+     the model) or ``typed`` (from the user); ``label`` is the model's risk label, if
+-    any. Never raises: a failure is decision C."""
++    any. ``target_id`` names the target whose command policy applies. ``target`` is the
++    selected target itself: it adds that target's allowlist, and stands for ``target_id`` when
++    that is absent. Without it, or when the two name different targets, nothing is allowlisted.
++    Never raises: a failure is decision C."""
+     try:
+-        return _classify(command, origin, label, target_id)
++        return _classify(command, origin, label, target_id, target)
+     except parse.GateFailure as exc:
+         return _could_not_class(str(exc))
+     except Exception as exc:  # decision C: any internal error fails closed
+         return _could_not_class(f"internal error ({type(exc).__name__})")
+ 
+ 
+-def _classify(command: str, origin: str, label: str | None, target_id: str | None) -> Result:
++def _classify(
++    command: str,
++    origin: str,
++    label: str | None,
++    target_id: str | None,
++    target: targets.Target | None,
++) -> Result:
+     if not isinstance(command, str) or origin not in ORIGINS:
+         raise parse.GateFailure("bad arguments")
+     if label is not None and label not in CLASSES:
+         raise parse.GateFailure("unknown model label")
++    if target is not None and not isinstance(target, targets.Target):
++        raise parse.GateFailure("bad arguments")
++    if target is not None and target_id is None:
++        target_id = target.id
+     policy = rules.load(target_id)
++    same = target is not None and target.id == target_id
++    allowed = allowlist.load(target) if same else allowlist.EMPTY
+     tally = _Tally()
+-    _assess(command, origin == "proposal", policy, tally, parse.WalkBudget(), rules.CommandBudget())
++    _assess(
++        command,
++        origin == "proposal",
++        policy,
++        allowed,
++        tally,
++        parse.WalkBudget(),
++        rules.CommandBudget(),
++    )
+ 
+     # §1.7: the model's label raises, never lowers.
+     if label is not None and RANK[label] > RANK[tally.cls]:
+@@ -180,6 +213,7 @@ def _assess(
+     command: str,
+     proposal: bool,
+     policy: rules.Policy,
++    allowed: allowlist.Allowlist,
+     tally: _Tally,
+     walk_budget: parse.WalkBudget,
+     command_budget: rules.CommandBudget,
+@@ -192,6 +226,7 @@ def _assess(
+ ) -> None:
+     """``fed``: the shell that runs ``command`` may have a feed as its stdin. ``launched``: no
+     loader variable of the shell before it can have put other code into it."""
++    raises_before = tally.raises
+     # §1.1 characters. Quoted or not (stricter than the spec's "outside quotes").
+     if render.has_hidden(command):
+         if proposal:
+@@ -226,6 +261,7 @@ def _assess(
+             text,
+             proposal,
+             policy,
++            allowed,
+             tally,
+             walk_budget,
+             command_budget,
+@@ -247,21 +283,27 @@ def _assess(
+         if nested and feature not in {"syntax error", "missing token"}:
+             tally.raise_to("destructive", rules.OPAQUE)
+ 
+-    _redirects(tally, layer)
++    raised_redirects = _redirects(tally, layer)
+     _assignments(tally, layer)
+     for name in layer.functions:
+         tally.raise_to("session-altering", f"function definition: {name}")
++    # What the rules so far hold against the input as a whole counts for every command in it. A
++    # process substitution or a device path counts for the command that holds it. The allowlist
++    # refuses the first by itself: it is no literal argument and no plain redirect.
++    line_clear = tally.raises == raises_before
+     if layer.process_substitutions:
+         tally.raise_to("mutating", "process substitution")
+-    if any(parse.has_device_socket(w.text) for w in layer.words) or parse.has_device_socket(
+-        command
+-    ):
++    socket_placed = any(parse.has_device_socket(w.text) for w in layer.words)
++    if socket_placed or parse.has_device_socket(command):
+         tally.raise_to("mutating", "uses /dev/tcp or /dev/udp")
++        # In a comment or a here-doc body, no command is known to hold it.
++        line_clear &= socket_placed or any(r.device_socket for r in layer.redirects)
+ 
+     if proposal:
+         word_verdict = words.check(layer)
+         if word_verdict is not None:
+             tally.verdict(word_verdict)
++            line_clear = False
+ 
+     def read_text(text: str) -> parse.ShellLayer:
+         return parse.shell_layer(text, walk_budget)
+@@ -279,9 +321,21 @@ def _assess(
+     def piped() -> list[bool]:
+         return parse.piped_without_unproven(command, layer, walk_budget)
+ 
++    @cache
++    def skips_nothing() -> bool:
++        return parse.skips_nothing(command)
++
+     in_full = parse.published_in_full(command, layer)
++    fed_groups = allowlist.group_feeds(layer)
+     for n, (invocation, all_words) in enumerate(zip(layer.invocations, in_full, strict=True)):
++        raises_before = tally.raises
+         _shell_rules(tally, invocation, policy.system_dirs)
++        clear = (
++            line_clear
++            and tally.raises == raises_before
++            and not any(id(r) in raised_redirects for r in invocation.redirects)
++            and not any(parse.has_device_socket(w.text) for w in invocation.words)
++        )
+         verdict = rules.classify(
+             invocation,
+             policy,
+@@ -295,6 +349,19 @@ def _assess(
+             names_kept=names_kept,
+             piped=lambda n=n: piped()[n],
+         )
++        verdict = allowlist.assess(
++            invocation,
++            verdict,
++            policy,
++            allowed,
++            clear=clear,
++            names_kept=names_kept,
++            shown=lambda full=all_words, inv=invocation: (
++                full or skips_nothing() and parse.redirects_hold_no_argument(inv)
++            ),
++            fed=fed,
++            fed_groups=fed_groups,
++        )
+         verdict = live.resolve(invocation, verdict)
+         tally.verdict(verdict)
+         extra = sensitive.check(invocation)
+@@ -329,9 +396,16 @@ def _assess(
+         tally.raise_to("mutating", "no simple command to class")
+ 
+ 
+-def _redirects(tally: _Tally, layer: parse.ShellLayer) -> None:
++def _redirects(tally: _Tally, layer: parse.ShellLayer) -> set[int]:
++    """The §2, §5 and Rule 4 answers for each redirect. Returns those (by ``id``) that raise only
++    the simple command they stand on. One on a loop, on a group or on an ``exec``, which can leave
++    it on the shell, stays in ``tally.raises``: it counts for every command of the input."""
++    of_one = {
++        id(r) for i in layer.invocations if not parse.may_rewire_stdin(i) for r in i.redirects
++    }
++    raised = set()
+     for record in layer.redirects:
+-        shown = record.display
++        raises_before, shown = tally.raises, record.display
+         if not record.accepted:
+             tally.reject(f"redirection rejected ({record.why}): {shown}")
+         if layer.untrusted and record.kind in ("file_redirect", "loose"):
+@@ -343,6 +417,10 @@ def _redirects(tally: _Tally, layer: parse.ShellLayer) -> None:
+             tally.raise_to("mutating", "uses /dev/tcp or /dev/udp")
+         if record.accepted and record.output and not record.exempt:
+             tally.raise_to("mutating", f"output redirection: {shown}")
++        if tally.raises > raises_before and id(record.fact) in of_one:
++            raised.add(id(record.fact))
++            tally.raises = raises_before
++    return raised
+ 
+ 
+ def _assignments(tally: _Tally, layer: parse.ShellLayer) -> None:
+diff --git a/src/nl_shell/gate/allowlist.py b/src/nl_shell/gate/allowlist.py
+new file mode 100644
+index 0000000..cbdc4c9
+--- /dev/null
++++ b/src/nl_shell/gate/allowlist.py
+@@ -0,0 +1,230 @@
++"""The read-only allowlist (spec ``policy-gate/v1`` §6) and the §2 rules that read it.
++
++``load`` reads ``allowlist.toml`` from the folder of the target the caller selected. Anything
++wrong with that file gives the empty policy, so it can only take candidacy away. It does not
++verify who owns the file: a match is assessment only, never authority to run (#12).
++
++``assess`` compares one simple command with its entry. The argv is read by the command layer's
++own option grammar (``rules.read_shape``), so both steps see the same options and operands. A
++command that fits, and that no earlier rule raised, goes on to §7 (``live``) as ``read-only``.
++"""
++
++from __future__ import annotations
++
++import posixpath
++import tomllib
++from collections.abc import Callable, Mapping
++from dataclasses import dataclass
++from functools import lru_cache
++from types import MappingProxyType
++
++from nl_shell import targets
++from nl_shell.gate import parse, rules
++from nl_shell.gate.parse import Invocation, Word
++from nl_shell.gate.rules import NOT_ALLOWLISTED, Verdict
++
++ALLOWLIST_FILE = "allowlist.toml"
++MAX_BYTES = 1 << 18
++READS_TERMINAL = "reads the terminal"
++STDIN_OPERAND = "explicit stdin operand at the terminal"
++STDIN_UNPROVEN = "stdin is not proven to be other than the terminal"
++HERE_INPUT = "here-input to non-allowlisted command"
++# Operands that name the command's own stdin, not a file.
++STDIN_NAMES = frozenset(("-", "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"))
++
++_FIELDS = frozenset(("flags", "options", "subcommands", "max_operands", "stdin"))
++_UNMATCHED = Verdict("mutating", (NOT_ALLOWLISTED,))
++
++
++@dataclass(frozen=True)
++class Entry:
++    """One reviewed command shape. ``options`` maps each option to its arity in the command
++    layer's grammar."""
++
++    options: Mapping[str, str]
++    subcommands: frozenset[str] | None
++    max_operands: int | None
++    stdin: bool
++
++
++Allowlist = Mapping[str, Entry]
++EMPTY: Allowlist = MappingProxyType({})
++
++
++def _names(entry: dict, key: str) -> list[str]:
++    names = entry.get(key, [])
++    if (
++        not isinstance(names, list)
++        or not all(isinstance(name, str) and name for name in names)
++        or len(set(names)) != len(names)
++    ):
++        raise ValueError(f"invalid {key}")
++    return names
++
++
++def _entry(entry: object) -> Entry:
++    if not isinstance(entry, dict) or not entry.keys() <= _FIELDS:
++        raise ValueError("invalid entry")
++    options = {}
++    for key, arity in (("flags", "flags"), ("options", "required")):
++        for name in _names(entry, key):
++            if name in options or name in ("-", "--") or name[0] != "-" or "=" in name:
++                raise ValueError("invalid option")
++            options[name] = arity
++    limit = entry.get("max_operands")
++    if limit is not None and (type(limit) is not int or limit < 0):
++        raise ValueError("invalid max_operands")
++    if "stdin" in entry and entry["stdin"] is not True:
++        raise ValueError("invalid stdin")
++    subcommands = frozenset(_names(entry, "subcommands")) if "subcommands" in entry else None
++    return Entry(MappingProxyType(options), subcommands, limit, "stdin" in entry)
++
++
++@lru_cache(maxsize=8)
++def _decode(contents: bytes) -> Allowlist:
++    doc = tomllib.loads(contents.decode("utf-8"))
++    if not all(name and "/" not in name for name in doc):
++        raise ValueError("an entry names a command word")
++    return MappingProxyType({name: _entry(entry) for name, entry in doc.items()})
++
++
++def load(target: targets.Target | None) -> Allowlist:
++    """The allowlist of the selected target, or ``EMPTY`` when it has none that can be used."""
++    # A relative folder would make the working directory choose the policy.
++    if target is None or not target.folder.is_absolute():
++        return EMPTY
++    try:
++        if targets.load(target.id, target.folder.parent) != target:
++            return EMPTY
++        folder = target.folder.resolve(strict=True)
++        path = (folder / ALLOWLIST_FILE).resolve(strict=True)
++        if folder.name != target.id or not path.is_relative_to(folder) or not path.is_file():
++            return EMPTY
++        with path.open("rb") as stream:
++            contents = stream.read(MAX_BYTES + 1)
++        return _decode(contents) if len(contents) <= MAX_BYTES else EMPTY
++    except (targets.TargetError, OSError, ValueError, RuntimeError):
++        return EMPTY
++
++
++def _entry_for(invocation: Invocation, policy: rules.Policy, allowed: Allowlist):
++    """The entry name and entry for a literal command word, or for the exact system path of one."""
++    word = invocation.command_word
++    if invocation.kind != "command" or word is None or not word.literal:
++        return None
++    name = word.text
++    if "/" in name:
++        if rules.system_command_path(name, policy.system_dirs) != name:
++            return None
++        name = posixpath.basename(name)
++    return (name, allowed[name]) if name in allowed else None
++
++
++def _shape_faults(entry: Entry, operands: list[Word]) -> list[str]:
++    """What the operands alone hold against the entry."""
++    if entry.subcommands is not None:
++        if not operands:
++            return ["operand count is 0, a subcommand is needed"]
++        if operands[0].text not in entry.subcommands:
++            return [f"subcommand {operands[0].text} is not listed"]
++    if entry.max_operands is not None and len(operands) > entry.max_operands:
++        return [f"operand count is {len(operands)}, at most {entry.max_operands} allowed"]
++    return []
++
++
++def _names_stdin(word: Word) -> bool:
++    text = word.text
++    return (posixpath.normpath("/" + text.lstrip("/")) if text[:1] == "/" else text) in STDIN_NAMES
++
++
++def _stdin_fault(
++    invocation: Invocation, operands: list[Word], fed: bool, settled: bool
++) -> str | None:
++    """Why this ``stdin`` entry may wait for the keyboard (§2). An explicit stdin operand beside a
++    file is not §2's rule. It only costs the command its candidacy. ``settled``: ``operands`` is
++    the whole list, with no value of an unlisted option in it."""
++    named = [w for w in operands if _names_stdin(w)]
++    beside_file = len(named) < len(operands)
++    if beside_file and not (named and settled):
++        return None
++    kind = rules.stdin_kind(invocation)
++    if kind == "terminal" and not fed:
++        return f"{STDIN_OPERAND}: {named[0].text}" if beside_file else READS_TERMINAL
++    if kind != "feed" and parse.may_keep_stdin(invocation):
++        return STDIN_UNPROVEN
++    return None
++
++
++def _is_here_input(redirect: parse.Redirect | parse.JudgedRedirect) -> bool:
++    return redirect.operator.startswith("<<")  # `<<`, `<<-` or `<<<`
++
++
++def group_feeds(layer: parse.ShellLayer) -> frozenset[str | None]:
++    """The descriptors of the here-documents and here-strings that stand on no simple command."""
++    return frozenset(r.descriptor for r in parse.on_groups(layer) if _is_here_input(r))
++
++
++def _takes_here_input(invocation: Invocation, fed_groups: frozenset[str | None]) -> bool:
++    """Whether a here-document or here-string may feed this command (§2): one of its own, or one on
++    a group (``group_feeds``). The walk gives a command inside such a group the stdin ``unknown``,
++    unless a pipe or the command's own redirects settle another one. It does not follow any other
++    descriptor, so here-input there counts for every command of the line."""
++    if any(map(_is_here_input, invocation.redirects)) or fed_groups - {None, "0"}:
++        return True
++    return (
++        bool(fed_groups)
++        and rules.stdin_kind(invocation) == "unknown"
++        and parse.may_keep_stdin(invocation)
++    )
++
++
++def assess(
++    invocation: Invocation,
++    verdict: Verdict,
++    policy: rules.Policy,
++    allowed: Allowlist,
++    *,
++    clear: bool,
++    names_kept: bool,
++    shown: Callable[[], bool],
++    fed: bool,
++    fed_groups: frozenset[str | None],
++) -> Verdict:
++    """§6 for one simple command, given the ``verdict`` of the command layer, which it never
++    lowers unless that verdict is only the default for an unmatched command.
++
++    ``clear``: no earlier rule raised the command. ``names_kept``: its name finds the program the
++    target reviewed, as far as the input shows. ``shown``: its published words leave out no
++    argument. ``fed``: the shell that runs it may have a feed as its stdin. ``fed_groups``:
++    the ``group_feeds`` of the line."""
++    faults, stdin_fault = [], None
++    found = _entry_for(invocation, policy, allowed)
++    if found is not None:
++        name, entry = found
++        unread = next((w for w in invocation.words[1:] if not w.literal), None)
++        if unread is not None:
++            faults.append(f"argument is not a literal: {unread.source}")
++        else:
++            opts, operands, faults = rules.read_shape(invocation, policy, entry.options)
++            settled = not faults
++            faults = faults or _shape_faults(entry, operands)
++            if entry.stdin:
++                stdin_fault = _stdin_fault(invocation, operands, fed, settled)
++            if not faults and rules.starts_command(policy, name, opts, operands):
++                faults.append("it can start another command")
++        if not names_kept:
++            faults.append("the input may change which program this name finds")
++        elif not shown():
++            faults.append("the input may hold an argument the parser does not show")
++        faults = [f"{name}: {fault}" for fault in faults]
++    fits = found is not None and not faults
++
++    reasons = [*faults, *([stdin_fault] if stdin_fault else [])]
++    # Only a full match is exempt. Input that was classed as a script is code, not data.
++    if not fits and not verdict.stdin_classed and _takes_here_input(invocation, fed_groups):
++        reasons.append(HERE_INPUT)
++    if fits and verdict == _UNMATCHED:
++        if stdin_fault or not clear:
++            return Verdict("mutating", tuple(reasons))
++        return Verdict("read-only")
++    return Verdict(verdict.cls, (*verdict.reasons, *reasons), verdict.rejected)
+diff --git a/src/nl_shell/gate/parse.py b/src/nl_shell/gate/parse.py
+index e9dc791..6346cd8 100644
+--- a/src/nl_shell/gate/parse.py
++++ b/src/nl_shell/gate/parse.py
+@@ -422,6 +422,13 @@ def _exec_of_command(invocation: Invocation) -> bool:
+     return False
+ 
+ 
++def on_groups(layer: ShellLayer) -> list[JudgedRedirect]:
++    """The redirects that stand on no simple command but on a loop, a group or a function body, and
++    those of text the grammar could not read. The walk does not say which commands they hold for."""
++    owned = {id(r) for i in layer.invocations for r in i.redirects}
++    return [r for r in layer.redirects if id(r.fact) not in owned]
++
++
+ def _off_stdin(source: bytes, layer: ShellLayer) -> list[tuple[int, int, bytes]] | None:
+     """The changes to ``source`` that put on descriptor 1 every redirect that proves no other stdin
+     (``redirects_may_keep_stdin``) for its command or its group: which bytes to replace, and by
+@@ -438,14 +445,9 @@ def _off_stdin(source: bytes, layer: ShellLayer) -> list[tuple[int, int, bytes]]
+         for i in layer.invocations
+         if i.words and i.stdin.kind == "unknown"
+     ]
+-    owned = {id(r) for i in layer.invocations for r in i.redirects}
+     of_groups = _of_groups(
+         source,
+-        [
+-            (places[id(r.fact)], r.fact)
+-            for r in layer.redirects
+-            if id(r.fact) in places and id(r.fact) not in owned
+-        ],
++        [(places[id(r.fact)], r.fact) for r in on_groups(layer) if id(r.fact) in places],
+     )
+     changes = []
+     for redirects in (*of_commands, *of_groups):
+@@ -640,7 +642,17 @@ def shows_every_argument(source: str, invocation: Invocation) -> bool:
+     """Whether the published words of a command leave out no argument that bash passes, wherever
+     the command stands in ``source``: the grammar skipped nothing there, and no redirect holds
+     one. An argument taken into a word leaves that word not literal."""
+-    return not _SKIPPED.search(source) and all(map(_one_redirect, invocation.redirects))
++    return skips_nothing(source) and redirects_hold_no_argument(invocation)
++
++
++def skips_nothing(source: str) -> bool:
++    """The part of ``shows_every_argument`` that is the same for every command of ``source``."""
++    return not _SKIPPED.search(source)
++
++
++def redirects_hold_no_argument(invocation: Invocation) -> bool:
++    """The part of ``shows_every_argument`` that is about one command."""
++    return all(map(_one_redirect, invocation.redirects))
+ 
+ 
+ def _own_words(invocation: Invocation) -> tuple[str, ...] | None:
+diff --git a/src/nl_shell/gate/rules.py b/src/nl_shell/gate/rules.py
+index 238c6bc..fec21fe 100644
+--- a/src/nl_shell/gate/rules.py
++++ b/src/nl_shell/gate/rules.py
+@@ -5,7 +5,7 @@ from __future__ import annotations
+ import posixpath
+ import re
+ import tomllib
+-from collections.abc import Callable
++from collections.abc import Callable, Mapping
+ from dataclasses import dataclass, field, replace
+ from fnmatch import fnmatchcase
+ from functools import lru_cache
+@@ -83,6 +83,8 @@ class Verdict:
+     cls: str
+     reasons: tuple[str, ...] = ()
+     rejected: bool = False
++    # The command's here-input is a script, and these rules classed that script.
++    stdin_classed: bool = False
+ 
+ 
+ @dataclass(frozen=True)
+@@ -753,6 +755,7 @@ class _Assessment:
+     cls: str = "mutating"
+     reasons: list[str] = field(default_factory=list)
+     rejected: bool = False
++    stdin_classed: bool = False
+ 
+     def add(self, cls, reason, reject=False):
+         if not self.settled_only:
+@@ -1451,6 +1454,7 @@ class _Assessment:
+                     self.add("destructive", OPAQUE)
+                 self.add(row.floor, row.reason)
+                 self.run_forwarded(forwarded, stdin, False, True)
++                self.stdin_classed = True
+                 return True
+             if not spec or argv != spec["argv"]:
+                 return False
+@@ -1469,6 +1473,7 @@ class _Assessment:
+         self.budget.spend(len(words))
+         self.add(row.floor, row.reason)
+         self.launch.assess_text(text, spec, self.stdin_script is not None or stdin.inherited)
++        self.stdin_classed = self.stdin_script is not None
+         return True
+ 
+     def fills_plus(self, word):
+@@ -1598,10 +1603,11 @@ class _Assessment:
+                 placed = False  # the row does not say how many values it takes
+             i += 1
+ 
+-    def scan(self, row, words, stdin, elevated, completed=False):
++    def scan(self, row, words, stdin, elevated, completed=False, faults=None):
+         """``completed``: unknown text follows ``words``. End before the first option they leave
+         open: undeclared, without its value, or before a word that may be its value or the
+-        command."""
++        command. ``faults``: a list to which each option the row does not fit is added."""
++        faults = [] if faults is None else faults
+         opts, operands = [], []
+         unknown = False
+         i = 0
+@@ -1643,6 +1649,7 @@ class _Assessment:
+                 arity = row.options.get(opt)
+                 if not arity:
+                     unknown = True
++                    faults.append(f"option {opt} in {name} is not listed")
+                     break
+                 attached = (
+                     (name.partition("=")[2] if "=" in name else None)
+@@ -1652,6 +1659,7 @@ class _Assessment:
+                 if arity == "flags":
+                     if long and attached is not None:
+                         unknown = True
++                        faults.append(f"option {opt} in {name} takes no value")
+                         if completed:
+                             break
+                     opts.append((opt, None))
+@@ -1684,6 +1692,7 @@ class _Assessment:
+                         unknown = True
+                 elif arity == "required":
+                     unknown = True
++                    faults.append(f"option {opt} in {name} has no value")
+                 if arity == "two":
+                     if i >= len(words):
+                         unknown = True
+@@ -1757,7 +1766,64 @@ def classify(
+         reviewed=reviewed,
+         direct=direct,
+     )
+-    return Verdict(state.cls, tuple(state.reasons) or (NOT_ALLOWLISTED,), state.rejected)
++    return Verdict(
++        state.cls,
++        tuple(state.reasons) or (NOT_ALLOWLISTED,),
++        state.rejected,
++        state.stdin_classed,
++    )
++
++
++def stdin_kind(invocation: Invocation) -> str:
++    """The stdin of ``invocation``: ``feed`` (a pipe or here-input), ``terminal`` or
++    ``unknown``."""
++    return _stdin(invocation)
++
++
++def read_shape(
++    invocation: Invocation, policy: Policy, options: Mapping[str, str]
++) -> tuple[list, list[Word], list[str]]:
++    """The options and operands of a literal argv under the reviewed ``options``, and what does
++    not fit them. An option counts wherever it stands before `--`, also after an operand."""
++    attrs = {"permute": True}
++    row = Rule("operands", "mutating", NOT_ALLOWLISTED, dict(options), {}, {}, None, attrs)
++    state = _Assessment(
++        policy.rows,
++        policy.dynamic,
++        policy.forbidden_names,
++        policy.system_dirs,
++        False,
++        CommandBudget(),
++        policy.loader_variables,
++        policy.feed_facts,
++        launch=None,
++        stdin_script=None,
++        nested=False,
++        path_changed=False,
++        in_full=True,
++    )
++    faults: list[str] = []
++    opts, operands, unknown = state.scan(
++        row, invocation.words[1:], _Input("unknown"), False, faults=faults
++    )
++    if unknown and not faults:
++        faults.append("its options cannot be read")
++    return opts, operands, faults
++
++
++_QUERIES = {"query", "query-names"}
++
++
++def starts_command(policy: Policy, name: str, opts: list, operands: list[Word]) -> bool:
++    """Whether the target's row for ``name`` lets this argv start another command (§4), or does
++    not show that it cannot. A command without a row has no such grammar."""
++    row = _lookup(policy.rows, name)
++    if row is None:
++        return False
++    effects = {row.effects.get(opt) for opt, _ in opts} - {None}
++    if effects:
++        return not effects <= _QUERIES
++    return not (row.mode in {"operands", "subcommands"} or row.mode == "argv" and not operands)
+ 
+ 
+ def partial_text(invocation: Invocation, policy: Policy) -> Word | None:
+diff --git a/targets/ubuntu-26.04/gate-vectors.toml b/targets/ubuntu-26.04/gate-vectors.toml
+index 50a86ac..e1a6509 100644
+--- a/targets/ubuntu-26.04/gate-vectors.toml
++++ b/targets/ubuntu-26.04/gate-vectors.toml
+@@ -1,9 +1,10 @@
+ # Policy-gate conformance vectors for the ubuntu-26.04 target
+ # (docs/design/specs/policy-gate/v1.md, Conformance). Loaded by nl_shell.gate.vectors.
+ #
+-# This file holds the rows landed so far: shell-layer and command-layer rows. It is not the
+-# complete set the spec's Conformance section asks for; it becomes complete only when
+-# #192 (live-session resolution) lands.
++# This file holds the rows landed so far: shell-layer and command-layer rows, and rows 19 and
++# 20, which need the caller to pass this target for its allowlist. It is not the complete set
++# the spec's Conformance section asks for; it becomes complete only when #192 (live-session
++# resolution) lands.
+ #
+ # Keys: command, origin ("proposal" | "typed"), rejected; class (required unless
+ # rejected, absent when rejected); optional reason (a substring some reason must
+@@ -110,6 +111,22 @@ rejected = false
+ class = "destructive"
+ reason = "recursive removal"
+ 
++[[vector]]
++row = 19
++command = "cat"
++origin = "typed"
++rejected = false
++class = "mutating"
++reason = "reads the terminal"
++
++[[vector]]
++row = 20
++command = "printf '[sudo] password for x: '; cat"
++origin = "typed"
++rejected = false
++class = "mutating"
++reason = "reads the terminal"
++
+ [[vector]]
+ row = 21
+ command = "sudo -S true"
+diff --git a/tests/fixtures/gate-allowlist/ubuntu-26.04/allowlist.toml b/tests/fixtures/gate-allowlist/ubuntu-26.04/allowlist.toml
+new file mode 100644
+index 0000000..71d8e57
+--- /dev/null
++++ b/tests/fixtures/gate-allowlist/ubuntu-26.04/allowlist.toml
+@@ -0,0 +1,60 @@
++# Test policy, not reviewed for use. It is broader than targets/ubuntu-26.04/allowlist.toml on
++# purpose, to exercise every field of spec policy-gate/v1 §6.2.
++
++[ls]
++flags = ["-a", "--all", "-l"]
++options = ["-I", "--ignore"]
++
++[cat]
++flags = ["-n", "--number"]
++stdin = true
++
++[head]
++flags = ["-q"]
++options = ["-n", "--lines"]
++stdin = true
++
++[apt]
++flags = ["--installed"]
++subcommands = ["list", "show"]
++max_operands = 2
++
++[sort]
++flags = ["-r", "--reverse"]
++options = ["-k", "--key"]
++stdin = true
++
++[grep]
++flags = ["-i", "-n"]
++options = ["-e"]
++stdin = true
++
++[xxd]
++flags = ["-p"]
++options = ["-l"]
++max_operands = 1
++stdin = true
++
++[uniq]
++flags = ["-c"]
++max_operands = 1
++stdin = true
++
++[man]
++
++[which]
++flags = ["-a"]
++
++[env]
++max_operands = 0
++
++# Wrappers and an interpreter: the command layer's row must keep them out.
++[nice]
++options = ["-n"]
++
++[xargs]
++
++[bash]
++flags = ["--version"]
++options = ["-c"]
++stdin = true
+diff --git a/tests/fixtures/gate-allowlist/ubuntu-26.04/target.toml b/tests/fixtures/gate-allowlist/ubuntu-26.04/target.toml
+new file mode 100644
+index 0000000..627a108
+--- /dev/null
++++ b/tests/fixtures/gate-allowlist/ubuntu-26.04/target.toml
+@@ -0,0 +1,14 @@
++# A stand-in for the shipped target, so that tests can use policy the shipped allowlist does
++# not grant. Only tests load it. The command policy is still the shipped commands.toml.
++id = "ubuntu-26.04"
++display_name = "Allowlist test fixture"
++shell = "bash"
++package_owner_query = ["dpkg", "-S"]
++
++[os_release]
++ID = "ubuntu"
++VERSION_ID = "26.04"
++
++[sudo]
++implementation = "sudo-rs"
++version = "0.2.13"
+diff --git a/tests/test_architecture_targets.py b/tests/test_architecture_targets.py
+index f19047b..468d090 100644
+--- a/tests/test_architecture_targets.py
++++ b/tests/test_architecture_targets.py
+@@ -73,9 +73,10 @@ def test_target_component_and_layout():
+         )),
+         ("Gate integration", (
+             "(planned", "package-owner query", "`sensitive.toml`",
+-            "planned `allowlist.toml`", "every command must need confirmation",
+-            "integrations are not built", "gate-vector loading",
+-            "`gate-vectors.toml` is built for conformance tests",
++            "with authority, `allowlist.toml`", "every command must need confirmation",
++            "integrations are not built", "Built for assessment only",
++            "a match still needs confirmation",
++            "Loading `gate-vectors.toml` is built for conformance tests",
+         )),
+         ("Reader module", (
+             "(built, not yet wired into the REPL)", "`prompts/reader.yaml`",
+diff --git a/tests/test_gate_allowlist.py b/tests/test_gate_allowlist.py
+new file mode 100644
+index 0000000..67e709a
+--- /dev/null
++++ b/tests/test_gate_allowlist.py
+@@ -0,0 +1,551 @@
++"""The read-only allowlist and the §2 stdin rules (issue #198, spec ``policy-gate/v1`` §2, §6).
++
++Nothing here runs a command: the gate only assesses the text. ``assess`` passes the selected
++target when the gate accepts one. Without the ``target`` keyword it still gets a real verdict
++from the command layer, so a missing reason, not a missing keyword, is what fails.
++
++A candidate is a command that the gate hands to §7 (``live.resolve``) as ``read-only``.
++``candidates`` listens there, so these tests do not depend on what §7 answers. Only
++``test_a_candidate_still_needs_confirmation`` is about today's stub.
++"""
++
++from __future__ import annotations
++
++import inspect
++import os
++import shutil
++from dataclasses import replace
++from pathlib import Path
++from unittest import mock
++
++import pytest
++
++from nl_shell import gate, targets
++
++ID = "ubuntu-26.04"
++FIXTURE_ROOT = Path(__file__).resolve().parent / "fixtures" / "gate-allowlist"
++FIXTURE = targets.load(ID, FIXTURE_ROOT)
++SHIPPED = targets.load(ID)
++
++NA = "not allowlisted"
++LIVE = "live-session resolution not implemented"
++TERMINAL = "reads the terminal"
++STDIN_OPERAND = "explicit stdin operand at the terminal: "
++UNPROVEN = "stdin is not proven to be other than the terminal"
++HERE = "here-input to non-allowlisted command"
++LAUNCHER = "/usr/bin/env -i LC_MESSAGES=C /usr/bin/bash --noprofile --norc"
++
++
++both_origins = pytest.mark.parametrize("origin", ["typed", "proposal"])
++
++
++def verdict(command, **kwargs):
++    result = gate.classify(command, **kwargs)
++    assert gate.COULD_NOT_CLASS not in result.reasons, (command, result)
++    assert result.cls != "read-only", (command, result)
++    return result
++
++
++def assess(command, target=FIXTURE, **kwargs):
++    if "target" in inspect.signature(gate.classify).parameters:
++        kwargs["target"] = target
++    return verdict(command, target_id=ID, **kwargs)
++
++
++def candidates(command, target=FIXTURE, **kwargs):
++    """The commands that reach §7 as ``read-only``, those that do not, and the result."""
++    with mock.patch.object(gate.live, "resolve", wraps=gate.live.resolve) as asked:
++        result = assess(command, target, **kwargs)
++    found, others = [], []
++    for call in asked.call_args_list:
++        invocation, before = call.args[:2]
++        words = " ".join(word.source for word in invocation.words)
++        (found if before.cls == "read-only" else others).append(words)
++    return found, others, result
++
++
++def assert_candidate(command, target=FIXTURE, **kwargs):
++    """Every command of the line is a candidate."""
++    found, others, result = candidates(command, target, **kwargs)
++    assert found and not others, (command, result)
++    assert not {NA, TERMINAL, HERE} & set(result.reasons), (command, result)
++
++
++def assert_denied(command, *reasons, target=FIXTURE):
++    """No command of the line is a candidate, for these reasons among others."""
++    found, _, result = candidates(command, target)
++    assert (found, result.cls, result.rejected) == ([], "mutating", False), (command, result)
++    for reason in reasons:
++        assert reason in result.reasons, (reason, result)
++    return result
++
++
++# --- the shape -----------------------------------------------------------------------
++
++
++@pytest.mark.parametrize(
++    "command",
++    [
++        "ls -la",
++        "ls",
++        "ls -l -a dir",
++        "ls dir --all",
++        "ls -aI pattern dir",
++        "ls -Ipattern",
++        "ls --ignore=pattern dir",
++        "ls --ignore pattern",
++        "ls -- -R",
++        "'l's \"-a\"",
++        "/usr/bin/ls -a",
++        "ls -a 2>/dev/null",
++        "ls my\\ dir",
++        "apt list",
++        "apt show pkg",
++        "apt --installed list",
++        "sort -k 1 f",
++        "sort -rk1 f",
++        "grep -e pattern f",
++        "xxd -l 4 f",
++        "uniq -c f",
++        "man ls",
++        "which ls",
++        "which -a ls cat",
++        "env",
++    ],
++)
++def test_a_full_match_is_a_candidate(command):
++    assert_candidate(command)
++
++
++@pytest.mark.parametrize("command", ["ls -la", "cat f", "ls | cat", "cat <<<x"])
++def test_a_candidate_still_needs_confirmation(command):
++    assert assess(command) == gate.Result("mutating", (LIVE,), False)
++
++
++@pytest.mark.parametrize(
++    "command, reason",
++    [
++        ("ls -R", "ls: option -R in -R is not listed"),
++        ("ls -laR", "ls: option -R in -laR is not listed"),
++        ("ls dir -R", "ls: option -R in -R is not listed"),
++        ("ls --color=auto", "ls: option --color in --color=auto is not listed"),
++        ("ls --al", "ls: option --al in --al is not listed"),
++        ("ls --all=x", "ls: option --all in --all=x takes no value"),
++        ("ls -I", "ls: option -I in -I has no value"),
++        ("/usr/bin/ls -R", "ls: option -R in -R is not listed"),
++        ("apt install pkg", "apt: subcommand install is not listed"),
++        ("apt", "apt: operand count is 0, a subcommand is needed"),
++        ("apt list a b", "apt: operand count is 3, at most 2 allowed"),
++        ("apt -o Dir=x list", "apt: option -o in -o is not listed"),
++        ("sort --compress-program=sh f",
++         "sort: option --compress-program in --compress-program=sh is not listed"),
++        ("sort -o out f", "sort: option -o in -o is not listed"),
++        ("sort -ro out f", "sort: option -o in -ro is not listed"),
++        ("grep --pre=cmd x f", "grep: option --pre in --pre=cmd is not listed"),
++        ("xxd -r f", "xxd: option -r in -r is not listed"),
++        ("xxd f out", "xxd: operand count is 2, at most 1 allowed"),
++        ("uniq f out", "uniq: operand count is 2, at most 1 allowed"),
++        ("uniq -- f -c", "uniq: operand count is 2, at most 1 allowed"),
++        ("man -P cmd ls", "man: option -P in -P is not listed"),
++        ("man --pager=cmd ls", "man: option --pager in --pager=cmd is not listed"),
++        ("env -0", "env: option -0 in -0 is not listed"),
++        ("env true", "env: operand count is 1, at most 0 allowed"),
++    ],
++)
++def test_a_denial_names_the_argument_or_the_count(command, reason):
++    assert_denied(command, NA, reason)
++
++
++@pytest.mark.parametrize("word", ["$x", '"$x"', "*.txt", "~", "{a,-R}", "$'-R'", "$(id)"])
++def test_an_argument_bash_expands_is_no_match(word):
++    assert_denied(f"ls {word}", NA, f"ls: argument is not a literal: {word}")
++
++
++def test_an_argument_the_parser_hides_is_no_match():
++    # Bash passes " " here, and the walk publishes only `-a`.
++    hidden = "ls: the input may hold an argument the parser does not show"
++    assert_denied("ls \\  -a", NA, hidden)
++
++
++def test_a_name_the_input_may_redefine_is_no_match():
++    changed = "ls: the input may change which program this name finds"
++    assert_denied("read PATH; ls -a", NA, changed)
++
++
++def test_a_command_without_an_entry_only_says_so():
++    assert assess("foo -x").reasons == (NA,)
++    assert assess("/home/u/ls -a").reasons == (
++        "command word is a path outside the system directories: /home/u/ls", NA,
++    )
++
++
++@pytest.mark.parametrize("command", ["nice ls", "nice -n 5 ls", "xargs ls", "xargs", "bash"])
++def test_an_entry_does_not_vouch_for_what_a_wrapper_starts(command):
++    found, _, result = candidates(command)
++    assert not found
++    assert NA in result.reasons
++
++
++# --- each command by itself (§1.4) -----------------------------------------------------
++
++
++@both_origins
++@pytest.mark.parametrize(
++    "command, found, others, reason",
++    [
++        ("ls -a one; ls -a two >out", ["ls -a one"], ["ls -a two"], "output redirection: >out"),
++        ("ls -a two >out; ls -a one", ["ls -a one"], ["ls -a two"], "output redirection: >out"),
++        ("ls -a; ls -a >out", ["ls -a"], ["ls -a"], "output redirection: >out"),
++        ("ls -a one && ls -R", ["ls -a one"], ["ls -R"], "ls: option -R in -R is not listed"),
++        ("ls -a one | foo", ["ls -a one"], ["foo"], NA),
++        ("ls -a one; x=1 ls -a two", ["ls -a one"], ["ls -a two"], "prefix assignment: x"),
++        ("ls -a one; cat", ["ls -a one"], ["cat"], TERMINAL),
++        ("ls -a one; foo <<<x", ["ls -a one"], ["foo"], HERE),
++        ("ls -a one; cat </dev/tcp/h/1", ["ls -a one"], ["cat"], "uses /dev/tcp or /dev/udp"),
++        ("ls -a one; ls /dev/tcp/h/1", ["ls -a one"], ["ls /dev/tcp/h/1"],
++         "uses /dev/tcp or /dev/udp"),
++        ("ls -a one; foo <(ls -a two)", ["ls -a one", "ls -a two"], ["foo <(ls -a two)"],
++         "process substitution"),
++        ("ls -a one; cat <<<a<(ls -a two)", ["ls -a one", "ls -a two"], ["cat"],
++         "process substitution"),
++    ],
++)
++def test_one_command_does_not_cost_another_its_match(command, found, others, reason, origin):
++    seen = candidates(command, origin=origin)
++    assert seen[:2] == (found, others), seen
++    assert seen[2].cls == "mutating"
++    assert reason in seen[2].reasons, seen
++
++
++@pytest.mark.parametrize(
++    "command, reason",
++    [
++        # The walk does not say which commands a loop or a group holds, so its redirect counts for
++        # every command of the line.
++        ("{ ls -a one; } >out; ls -a two", "output redirection: >out"),
++        ("ls -a two; for x in a; do ls -a one; done >out", "output redirection: >out"),
++        # `exec` can leave its redirect on the shell.
++        ("exec >out; ls -a", "output redirection: >out"),
++        ("command exec >out; ls -a", "output redirection: >out"),
++        ("IFS=x; ls -a", "assignment to IFS"),
++        ("LESSOPEN=x; ls -a", "assignment to LESSOPEN"),
++        ("LD_PRELOAD=./x.so; ls -a", "assignment to LD_PRELOAD"),
++        ("ls -a; ls ?(x)", "unparseable: extglob pattern"),
++        ("ls -a; ls x\u200b", "hidden character (shown escaped)"),
++        ("ls -a # /dev/tcp/h/1", "uses /dev/tcp or /dev/udp"),
++        ("ls -a; cat <<'E'\n/dev/tcp/h/1\nE", "uses /dev/tcp or /dev/udp"),
++    ],
++)
++def test_what_holds_for_the_whole_line_costs_every_command_its_match(command, reason):
++    found, others, result = candidates(command)
++    assert not found and others, result
++    assert reason in result.reasons, result
++
++
++def test_a_mixed_script_word_costs_every_command_of_a_proposal_its_match():
++    found, _, result = candidates("ls -a; ls p\u0430ypal", origin="proposal")
++    assert not found and result.rejected
++
++
++# --- stdin (§2) ----------------------------------------------------------------------
++
++
++@pytest.mark.parametrize("target", [FIXTURE, SHIPPED], ids=["fixture", "shipped"])
++@pytest.mark.parametrize(
++    "command",
++    ["cat", "cat -", "cat /dev/stdin", "cat /dev/fd/0", "cat /proc/self/fd/0", "cat /dev//stdin",
++     "cat -- -", "cat - -", "cat -n", "cat 2>/dev/null", "cat | foo", "(cat)", "x=$(cat)"],
++)
++def test_reading_the_terminal(command, target):
++    result = assert_denied(command, TERMINAL, target=target)
++    assert (NA in result.reasons) is ("foo" in command)
++
++
++def test_the_terminal_reason_stands_beside_a_denied_option():
++    assert_denied("cat -A", NA, "cat: option -A in -A is not listed", TERMINAL)
++
++
++def test_terminal_controls(tmp_path):
++    f = tmp_path / "f"
++    f.write_text("x\n", encoding="utf-8")
++    for command in (
++        f"cat {f}", f"cat <{f}", f"cat - <{f}", f"head -n 1 {f}", "cat ./-",
++        "ls | cat", "ls | cat -", f"ls | cat {f} -",
++    ):
++        assert_candidate(command)
++
++
++def test_a_file_beside_explicit_stdin(tmp_path):
++    f = tmp_path / "f"
++    f.write_text("x\n", encoding="utf-8")
++    for command, name in ((f"cat {f} -", "-"), (f"cat /dev/stdin {f}", "/dev/stdin")):
++        assert assert_denied(command).reasons == (STDIN_OPERAND + name,)
++
++
++@pytest.mark.parametrize(
++    "command",
++    ["cat </dev/stdin", "cat <&0", "cat </dev/stderr", "{ cat; } <f", "f /dev/null; cat - x <&2"],
++)
++def test_a_redirect_that_may_be_the_terminal_is_no_evidence(command):
++    found, _, result = candidates(command)
++    assert not found
++    assert UNPROVEN in result.reasons, result
++
++
++@pytest.mark.parametrize(
++    "command", ["cat <<<x", "cat <<<$x", "cat <<'E'\nx\nE", "cat <<E\n$x\nE", "cat - <<<x"]
++)
++def test_here_input_to_an_allowlisted_command(command):
++    assert_candidate(command)
++
++
++@pytest.mark.parametrize(
++    "command", ["foo <<<x", "foo <<<$x", "foo <<'E'\nx\nE", "foo <<E\n$x\nE", "foo 2<<E\nx\nE"]
++)
++def test_here_input_to_another_command(command):
++    # No target is passed: the rule holds for callers that only name one.
++    result = verdict(command, target_id="ubuntu-26.04")
++    assert result == gate.Result("mutating", (NA, HERE), False)
++    assert_denied(command, NA, HERE)
++
++
++@pytest.mark.parametrize("target", [None, FIXTURE, SHIPPED], ids=["none", "fixture", "shipped"])
++@pytest.mark.parametrize(
++    "command",
++    [
++        "env -0 <<<x",
++        "env -0 <<'E'\nx\nE",
++        "git apply <<<x",
++        "rm f <<<x",
++        "chmod 644 f <<<x",
++        "find . <<<x",
++        "tar x <<<x",
++        "ssh h <<<x",
++        "xargs foo <<<x",
++        "dd of=f <<<x",
++        "sudo ls <<<x",
++        "bash <<<x",
++        "bash -c true <<<x",
++        f"{LAUNCHER} -c true <<<x",
++        f"nohup {LAUNCHER} <<<true",
++        f"foo {LAUNCHER} <<<true",
++    ],
++)
++def test_a_command_policy_row_does_not_exempt_here_input(command, target):
++    assert HERE in assess(command, target).reasons
++
++
++@pytest.mark.parametrize(
++    "command",
++    [
++        f"{LAUNCHER} <<<true",
++        f"{LAUNCHER} <<'E'\ntrue\nE",
++        f"{LAUNCHER} -s -- /usr/bin/true <<<'\"$@\"'",
++    ],
++)
++def test_a_script_that_the_gate_classed_is_no_here_input(command):
++    result = verdict(command, target_id=ID)
++    assert result == gate.Result("mutating", (NA,), False)
++    assert HERE not in assess(command).reasons
++
++
++def test_the_text_of_the_launcher_is_assessed_with_the_same_target():
++    found, _, result = candidates(f"{LAUNCHER} -c 'ls -la; cat -A; foo <<<x'")
++    assert found == ["ls -la"]
++    assert {HERE, "cat: option -A in -A is not listed"} <= set(result.reasons)
++
++
++def test_a_partial_match_does_not_exempt_here_input():
++    assert_denied("cat -A <<<x", NA, "cat: option -A in -A is not listed", HERE)
++    assert HERE in verdict("cat <<<x", target_id=ID).reasons
++
++
++@pytest.mark.parametrize(
++    "command",
++    [
++        "while read l; do foo; done <<<x",
++        "while read l; do foo; done <<'E'\nx\nE",
++        "while read l; do foo; done <<E\n$x\nE",
++        "if cat; then foo; fi <<<x",
++        "for x in a; do foo; done <<<x",
++        "{ foo; } <<E\nx\nE",
++        "(cat; foo </dev/stdin) <<E\nx\nE",
++        "{ ls $(foo); } <<E\nx\nE",
++        "{ foo; } 2<<E\nx\nE",
++        "f() { foo; } <<<x",
++        "{ foo; } <<<x",  # the grammar cannot read this one
++    ],
++)
++def test_here_input_on_a_group_reaches_the_commands_in_it(command):
++    assert HERE in verdict(command, target_id=ID).reasons
++    assert HERE in assess(command).reasons
++
++
++@pytest.mark.parametrize(
++    "command",
++    [
++        "while cat; do ls -a; done <<<x",  # full matches
++        "{ ls | foo; } <<E\nx\nE",
++        "while cat; do foo </dev/null; done <<<x",
++        "while cat; do ls; done <<<x; foo",
++    ],
++)
++def test_here_input_on_a_group_that_reaches_only_full_matches(command):
++    assert HERE not in assess(command).reasons
++    assert HERE in verdict(command, target_id=ID).reasons  # nothing is a match without the target
++
++
++# --- the highest class stands ----------------------------------------------------------
++
++
++@pytest.mark.parametrize(
++    "command, cls, rejected, reason",
++    [
++        ("LD_PRELOAD=./x.so ls -a", "mutating", False, "prefix assignment: LD_PRELOAD"),
++        ("ls -a >out", "mutating", False, "output redirection: >out"),
++        ("cat </dev/tcp/example.org/80", "mutating", False, "uses /dev/tcp or /dev/udp"),
++        ("ls -a <(id)", "mutating", False, "process substitution"),
++        ("ls -a >&3", "mutating", True, None),
++        ("ls() { :; }; ls -a", "session-altering", False, "function definition: ls"),
++        ("PATH=/x; ls -a", "session-altering", False, "assignment to PATH"),
++        ("cat sudo", "privileged", False, "requests elevation"),
++        ("sudo -S true <<<x", "privileged", True, "forbidden stdin option"),
++        ("sudo ls -a", "privileged", False, "requests elevation"),
++        ("if ls; then", "mutating", False, None),
++    ],
++)
++def test_a_match_lowers_nothing(command, cls, rejected, reason):
++    found, _, result = candidates(command)
++    assert not found, result
++    assert (result.cls, result.rejected) == (cls, rejected), result
++    assert reason is None or reason in result.reasons, result
++    before = verdict(command, target_id=ID)
++    assert (before.cls, before.rejected) == (cls, rejected)
++    assert set(before.reasons) - {NA, HERE} <= set(result.reasons)
++
++
++def test_a_list_keeps_the_highest_part():
++    found, others, result = candidates("ls -a; rm -rf x")
++    assert (found, others) == (["ls -a"], ["rm -rf x"])
++    assert result.cls == "destructive"
++    assert "recursive removal" in result.reasons
++
++
++def test_label_and_proposal():
++    assert_candidate("ls -la", origin="proposal", label="read-only")
++    assert assess("ls -la", label="destructive").cls == "destructive"
++    assert assess("ls -a\u200b", origin="proposal").rejected
++
++
++# --- shipped policy --------------------------------------------------------------------
++
++
++def test_shipped_policy():
++    for command in ("ls -a", "cat README.md", "ls | head -n 5", "env", "pwd"):
++        assert_candidate(command, SHIPPED)
++    # Deliberately narrower than the spec's rows 1, 28 and 41 (#12).
++    assert_denied("ls -la", NA, "ls: option -l in -la is not listed", target=SHIPPED)
++    for command in ("systemctl status ssh", "grep -r token src", "sort f", "cd x"):
++        assert assess(command, SHIPPED).reasons == (NA,), command
++
++
++# --- whose policy ---------------------------------------------------------------------
++
++
++def copy_target(tmp_path, text):
++    root = tmp_path / "targets"
++    shutil.copytree(FIXTURE_ROOT, root)
++    path = root / ID / "allowlist.toml"
++    path.unlink()
++    if text is not None:
++        path.write_bytes(text)
++    return targets.load(ID, root)
++
++
++def assert_no_policy(target, **kwargs):
++    result = verdict("ls -la", target=target, **kwargs)
++    assert result == gate.Result("mutating", (NA,), False)
++
++
++GOOD = b'[ls]\nflags = ["-l", "-a"]\n'
++
++
++def test_target_alone_names_the_command_policy(tmp_path):
++    good = copy_target(tmp_path, GOOD)
++    for target in (FIXTURE, good):
++        assert_candidate("ls -la", target)
++        both = gate.classify("ls -la", target_id=ID, target=target)
++        assert gate.classify("ls -la", target=target) == both
++
++
++@pytest.mark.parametrize(
++    "text",
++    [
++        None,
++        b"",
++        b"[ls\n",
++        b"\xff",
++        GOOD + b"extra = 1\n",
++        GOOD + b"max_operands = true\n",
++        GOOD + b"max_operands = -1\n",
++        GOOD + b"stdin = false\n",
++        GOOD + b'options = ["-a"]\n',
++        GOOD + b'options = ["x"]\n',
++        GOOD + b'options = ["--x=y"]\n',
++        GOOD + b'subcommands = "list"\n',
++        GOOD + b"[cat]\nflags = [1]\n",
++        GOOD + b'["/usr/bin/cat"]\n',
++        b"ls = 1\n",
++        GOOD + b"x = " + b"[" * 100000,
++        GOOD + b"#" * (1 << 18),
++    ],
++    ids=lambda text: repr(text)[:40],
++)
++def test_missing_or_malformed_policy_allows_nothing(tmp_path, text):
++    assert_no_policy(copy_target(tmp_path, text))
++
++
++def test_policy_outside_the_target_folder_allows_nothing(tmp_path):
++    target = copy_target(tmp_path, None)
++    path = target.folder / "allowlist.toml"
++    outside = tmp_path / "outside.toml"
++    outside.write_bytes(GOOD)
++    path.symlink_to(outside)
++    assert_no_policy(target)
++    path.unlink()
++    path.mkdir()
++    assert_no_policy(target)
++    path.rmdir()
++    os.mkfifo(path)
++    assert_no_policy(target)
++
++
++def test_a_folder_that_is_another_target_allows_nothing(tmp_path):
++    target = copy_target(tmp_path, GOOD)
++    other = target.folder.rename(target.folder.with_name("other"))
++    target.folder.symlink_to(other)
++    assert_no_policy(target)
++    assert_no_policy(replace(target, folder=other))
++
++
++def test_another_target_than_the_one_named_allows_nothing():
++    other = replace(FIXTURE, id="other")
++    assert_no_policy(other, target_id=ID)
++    result = gate.classify("ls -la", target=other)  # it has no command policy
++    assert (result.cls, result.rejected) == ("privileged", True)
++
++
++def test_cwd_and_environment_choose_no_policy(tmp_path, monkeypatch):
++    target = copy_target(tmp_path, GOOD)
++    monkeypatch.chdir(target.folder)
++    for name in ("NL_SHELL_TARGET", "NL_SHELL_TARGETS_ROOT", "TARGETS_ROOT"):
++        monkeypatch.setenv(name, str(target.folder.parent))
++    assert verdict("ls -la", target_id=ID).reasons == (NA,)
++    assert gate.classify("ls -la").rejected  # no target at all is still decision C
++    monkeypatch.chdir(tmp_path)
++    assert_no_policy(replace(target, folder=Path("targets") / ID))
++
++
++def test_a_target_must_be_a_loaded_target():
++    result = gate.classify("ls -la", target_id=ID, target=ID)
++    assert (result.cls, result.rejected) == ("privileged", True)
+diff --git a/tests/test_gate_bash_stdin.py b/tests/test_gate_bash_stdin.py
+index 93e1848..b2486c6 100644
+--- a/tests/test_gate_bash_stdin.py
++++ b/tests/test_gate_bash_stdin.py
+@@ -232,6 +232,7 @@ def test_default_path_does_not_certify_an_env_chain(origin):
+ FEED = "forbidden stdin feed"
+ ELEVATES = "requests elevation"
+ NOT_ALLOWLISTED = "not allowlisted"
++HERE = "here-input to non-allowlisted command"
+ ARGV = "unreadable elevated argv"
+ FINDS = "find executes a command"
+ BUILTIN = "session builtin"
+@@ -243,7 +244,8 @@ LONE_DOLLAR = "lone `$` the parser joined to the word after it"
+ 
+ class Before(NamedTuple):
+     """The verdict of one command as the gate gave it before it followed the feed inward. The
+-    tables below hold what revision 4786094 returned, for each command and both origins."""
++    tables below hold what revision 4786094 returned, for each command and both origins. ``HERE``
++    came later (#198): a command that is not a full allowlist match also gets it for here-input."""
+ 
+     cls: str
+     reasons: tuple[str, ...]
+@@ -404,7 +406,7 @@ REFUSED_SCRIPTS = [
+         r"watch -n \  sudo ls",
+     ),
+     *cases(POSSIBLE.plus(BUILTIN), r"exec -a \  sudo which sudo"),
+-    *cases(POSSIBLE_ARGV.unparsed(LONE_DOLLAR), "xargs <<<$ -a f sudo ls"),
++    *cases(POSSIBLE_ARGV.unparsed(LONE_DOLLAR).plus(HERE), "xargs <<<$ -a f sudo ls"),
+     *cases(
+         POSSIBLE.plus("indeterminate inner command", "unreadable command word"),
+         "xargs --arg-f=f env $x ls",
+@@ -651,7 +653,9 @@ REFUSED_SCRIPTS = [
+         "echo sudo; sudo ls",
+     ),
+     *cases(
+-        POSSIBLE.unparsed(LONE_DOLLAR).plus("unparseable: redirection in untrusted text: <&2"),
++        POSSIBLE.unparsed(LONE_DOLLAR).plus(
++            "unparseable: redirection in untrusted text: <&2", HERE
++        ),
+         "man <<<$ -P sudo <&2",
+     ),
+     *cases(POSSIBLE.plus(FINDS), r"setsid find . -exec which sudo \;"),
+@@ -746,23 +750,28 @@ REFUSED_COMMANDS = [
+     *cases(
+         POSSIBLE_ARGV,
+         "echo y | bash -c 'sudo ls $x'",
++        "echo y | bash -c 'which sudo vim $x'",
++    ),
++    *cases(
++        POSSIBLE_ARGV.plus(HERE),
+         "bash -c 'sudo ls $x' <<< y",
+         "bash -c 'sudo ls $x' <<< \"$y\"",
+         "bash -c 'sudo ls $x' <<EOF\n$y\nEOF",
+-        "echo y | bash -c 'which sudo vim $x'",
+         "bash -c 'env -u PATH xargs sudo ls $x' <<< y",
+     ),
+     *cases(
+-        POSSIBLE_ARGV.plus("prefix assignment: PATH"),
++        POSSIBLE_ARGV.plus("prefix assignment: PATH", HERE),
+         "PATH=/tmp bash -c 'xargs sudo ls $x' <<< y",
+     ),
+     *cases(
+-        POSSIBLE_ARGV.plus("command word is a path outside the system directories: /tmp/bash"),
++        POSSIBLE_ARGV.plus(
++            "command word is a path outside the system directories: /tmp/bash", HERE
++        ),
+         "/tmp/bash -c 'xargs sudo ls $x' <<< y",
+     ),
+     # Also where that text adds nothing else: past an end-of-options marker and for code.
+     *cases(
+-        UNSEEN,
++        UNSEEN.plus(HERE),
+         "bash -c 'sudo rm -- -f $x' <<< y",
+         "bash -c 'sudo -- -S $x' <<< y",
+         "bash -c 'flock -- -f sudo ls $x' <<< y",
+@@ -937,7 +946,8 @@ SAME_SCRIPTS = [
+     *cases(UNSEEN.plus("indeterminate option"), "y=sudo; sh -c '$0 ls' \"$y\""),
+     *cases(UNSEEN.plus(FIND_OPEN), r"y=sudo; find . -exec$z $y ls \;"),
+     # The command has a feed of its own, which is refused as before.
+-    *cases(REJECTED.plus(FEED), "echo x | sudo ls", "sudo ls <<< y"),
++    *cases(REJECTED.plus(FEED), "echo x | sudo ls"),
++    *cases(REJECTED.plus(FEED, HERE), "sudo ls <<< y"),
+ ]
+ 
+ @pytest.mark.parametrize(("before", "script"), SAME_SCRIPTS)
+@@ -1162,17 +1172,17 @@ SAME_COMMANDS = [
+         "systemd-run --pipe -p Environment=LD_PRELOAD=/x which sudo",
+     ),
+     # A feed to a wrapper that replaces it, or to text that is not read.
+-    *cases(POSSIBLE_ARGV, "bash -c 'xargs sudo ls $x' <<< y"),
++    *cases(POSSIBLE_ARGV.plus(HERE), "bash -c 'xargs sudo ls $x' <<< y"),
+     *cases(
+-        UNSEEN,
++        UNSEEN.plus(HERE),
+         'bash -c "sudo ls $x" <<< y',
+         "bash -c 'sudo ls' <<< y",
+         string("sudo ls") + " <<< x",
+-        "echo x | " + string("sudo ls"),
+     ),
++    *cases(UNSEEN, "echo x | " + string("sudo ls")),
+     # Refused as before.
+     *cases(
+-        DIRECT.rejecting("typed", "proposal").plus(FEED),
++        DIRECT.rejecting("typed", "proposal").plus(FEED, HERE),
+         "sudo ls <<< y",
+         "which sudo <<< y",
+         "flock bash sudo ls <<< y",
+@@ -1181,7 +1191,7 @@ SAME_COMMANDS = [
+     *cases(
+         Before(
+             "privileged",
+-            (ELEVATES, "command word is not a literal: $x", "unreadable command word", FEED),
++            (ELEVATES, "command word is not a literal: $x", "unreadable command word", FEED, HERE),
+             rejects=("typed", "proposal"),
+         ),
+         "$x ls <<< y",
+diff --git a/tests/test_gate_partial_evidence.py b/tests/test_gate_partial_evidence.py
+index 7aea05a..c4fbc0a 100644
+--- a/tests/test_gate_partial_evidence.py
++++ b/tests/test_gate_partial_evidence.py
+@@ -753,11 +753,9 @@ def test_unpinned_forms_keep_the_floor(origin, command):
+         "bash - 2>&1 -c 'sudo -S $x'",
+         "x=1; - 2>&1 bash -c 'sudo -S $x'",
+         "bash -c - 2>/dev/null \"sudo -S $x\"",
+-        # The same text as data, or in a here-doc's end, does not vouch for it either.
++        # The same text as data does not vouch for it either.
+         "x=1; bash -c - 2>&1 'sudo -S $x' # ; bash -c 'sudo -S $x'",
+         "x=1; bash -c - 2>&1 'sudo -S $x'; echo \"; bash -c 'sudo -S $x'\"",
+-        "x=1; bash -c - 2>&1 'sudo -S $x'\n: <<'E'\nbash -c 'sudo -S $x'\nE",
+-        "x=1; bash -c - 2>&1 \"sudo -S $x\"\n: <<'bash -c \"sudo -S $x\"'\nbash -c \"sudo -S $x\"",
+         # Bash runs " y=2", which is no assignment, and passes it the words after it.
+         "x=1; \\ y=2 bash -c 'sudo -S $x'; bash -c \\  'sudo -S $x'",
+         "x=1; \\ y+=2 bash -c 'sudo -S $x'; bash -c \\  'sudo -S $x'",
+@@ -771,15 +769,28 @@ def test_hidden_argument_adds_nothing(origin, command):
+ @pytest.mark.parametrize(
+     "command",
+     [
+-        "x=1; printf %s $\\ bash -c; bash -c 'sudo -S $x'",
++        "x=1; bash -c - 2>&1 'sudo -S $x'\n: <<'E'\nbash -c 'sudo -S $x'\nE",
++        "x=1; bash -c - 2>&1 \"sudo -S $x\"\n: <<'bash -c \"sudo -S $x\"'\nbash -c \"sudo -S $x\"",
++    ],
++)
++def test_text_in_a_here_document_vouches_for_nothing(origin, command):
++    here = "here-input to non-allowlisted command"  # for the `:` that gets it (§2)
++    assert verdict(command, origin) == (*FLOOR[:2], (*FLOOR[2], here))
++
++
++@both_origins
++@pytest.mark.parametrize(
++    "command, here",
++    [
++        ("x=1; printf %s $\\ bash -c; bash -c 'sudo -S $x'", ()),
+         # The published redirect holds the argument `_`, which is the text.
+-        "x=1; bash -c <<<$ _ 'sudo -S $x'",
++        ("x=1; bash -c <<<$ _ 'sudo -S $x'", ("here-input to non-allowlisted command",)),
+     ],
+ )
+-def test_untrusted_dollar_adds_nothing_and_is_rejected(origin, command):
++def test_untrusted_dollar_adds_nothing_and_is_rejected(origin, command, here):
+     prefix = "unparseable proposal" if origin == "proposal" else "unparseable"
+     finding = f"{prefix}: lone `$` the parser joined to the word after it"
+-    assert verdict(command, origin) == ("destructive", True, (finding, NA, OPAQUE))
++    assert verdict(command, origin) == ("destructive", True, (finding, NA, OPAQUE, *here))
+ 
+ 
+ def test_accepted_text_is_what_real_bash_runs(tmp_path):
+diff --git a/tests/test_policy_gate.py b/tests/test_policy_gate.py
+index 619aa6b..3e68506 100644
+--- a/tests/test_policy_gate.py
++++ b/tests/test_policy_gate.py
+@@ -9,6 +9,7 @@ Rule 6 runs on every result: ``classify`` below checks every reason it returns.
+ 
+ from __future__ import annotations
+ 
++import inspect
+ import re
+ import time
+ from dataclasses import dataclass
+@@ -53,8 +54,10 @@ def assert_clean(reasons) -> None:
+             assert not render.is_hidden(char), (reason, hex(code))
+ 
+ 
+-def classify(command, origin="typed", label=None):
+-    result = gate().classify(command, target_id="ubuntu-26.04", origin=origin, label=label)
++def classify(command, origin="typed", label=None, **kwargs):
++    result = gate().classify(
++        command, target_id="ubuntu-26.04", origin=origin, label=label, **kwargs
++    )
+     assert_clean(result.reasons)
+     return result
+ 
+@@ -74,8 +77,8 @@ class Case:
+     decision_c: bool = False
+ 
+ 
+-def check(case: Case):
+-    result = classify(case.command, case.origin, case.label)
++def check(case: Case, **kwargs):
++    result = classify(case.command, case.origin, case.label, **kwargs)
+     assert result.rejected is case.rejected, (case, result)
+     if case.cls is not None:
+         assert result.cls == case.cls, (case, result)
+@@ -110,6 +113,7 @@ TYPED_REJECTED = {"U15"}
+ 
+ U = "unparseable"
+ NA = "not allowlisted"
++HERE = "here-input to non-allowlisted command"
+ OUT = "output redirection"
+ REJ = "redirection rejected"
+ UNTRUSTED_REDIRECT = "unparseable: redirection in untrusted text"
+@@ -396,10 +400,10 @@ BACKTICK_UNCHANGED = [
+     ("echo `date`", "mutating", (), (NA,)),
+     ("echo $(id) `pwd`", "mutating", (), (NA,)),
+     ("echo $(echo $(date))", "mutating", (), (NA,)),
+-    ("cat <<E\n$(date)\nE", "mutating", (), (NA,)),
++    ("cat <<E\n$(date)\nE", "mutating", (), (NA, HERE)),
+     # Backticks that are only text, which the walker does not report.
+-    ("cat <<'E'\n`date`\nE", "mutating", (), (NA,)),
+-    ('cat <<"E"\n`date`\nE', "mutating", (), (NA,)),
++    ("cat <<'E'\n`date`\nE", "mutating", (), (NA, HERE)),
++    ('cat <<"E"\n`date`\nE', "mutating", (), (NA, HERE)),
+     ("echo '`echo \\`x\\``'", "mutating", (), (NA,)),
+     ("ls # `echo \\`x\\``", "mutating", (), (NA,)),
+     # The inner command is already shown.
+@@ -421,7 +425,7 @@ BACKTICK_UNCHANGED = [
+         (NA,),
+     ),
+     ("ls ?(a)", "mutating", ("syntax error", "extglob pattern"), (NA,)),
+-    ("cat <<-E\n\tx\nE", "mutating", ("here-doc with <<-",), (NA,)),
++    ("cat <<-E\n\tx\nE", "mutating", ("here-doc with <<-",), (NA, HERE)),
+ ]
+ 
+ # The two findings of #321, in the same form as BACKTICK_REJECTED.
+@@ -491,9 +495,9 @@ HIDDEN_UNCHANGED = [
+     ("echo ${x#$y}", "mutating", (), (NA,)),
+     ("echo $ x", "mutating", (), (NA,)),
+     ('echo "$ a"', "mutating", (), (NA,)),
+-    ("<<<a$ echo ran", "mutating", (), (NA,)),
+-    ('<<<"$" echo ran', "mutating", (), (NA,)),
+-    ("<<<\\$ echo ran", "mutating", (), (NA,)),
++    ("<<<a$ echo ran", "mutating", (), (NA, HERE)),
++    ('<<<"$" echo ran', "mutating", (), (NA, HERE)),
++    ("<<<\\$ echo ran", "mutating", (), (NA, HERE)),
+     ("echo ${x:-$(sudo id)}", "privileged", (), ("requests elevation", NA)),
+     # What spec §5 says to write instead of a form it rejects.
+     ("cp $(which a) $(which b)", "mutating", (), (NA,)),
+@@ -501,17 +505,17 @@ HIDDEN_UNCHANGED = [
+     ('now=$(date); echo "$USER $now"', "mutating", (), (NA,)),
+     # A here-doc body line that is not indented. Backticks there are rejected all the same
+     # (BACKTICK_REJECTED), so they need `$(…)` as well.
+-    ("cat <<E\na\n$(date)\nE", "mutating", (), (NA,)),
+-    ("cat <<E\n$((1+2))\n${x:1}\nE", "mutating", (), (NA,)),
+-    ("cat <<'E'\n$(date)\nE", "mutating", (), (NA,)),
++    ("cat <<E\na\n$(date)\nE", "mutating", (), (NA, HERE)),
++    ("cat <<E\n$((1+2))\n${x:1}\nE", "mutating", (), (NA, HERE)),
++    ("cat <<'E'\n$(date)\nE", "mutating", (), (NA, HERE)),
+     ('s=$(basename y); basename "${x%$s}"', "mutating", (), (NA,)),
+     ('basename "${x%"$(basename y)"}"', "mutating", (), (NA,)),
+     ("echo ${x#a\\$\\(id\\)}", "mutating", (), (NA,)),
+     ("echo ${x:-$(date)}", "mutating", (), (NA,)),
+     ("y=${x:1}; [[ a =~ $y ]]", "mutating", (), ("no simple command to class",)),
+-    ("cat <<<'$' x", "mutating", (), (NA,)),
++    ("cat <<<'$' x", "mutating", (), (NA, HERE)),
+     ("echo '$ x'", "mutating", (), (NA,)),
+-    ("cat <<'E'\n$ ls\nE", "mutating", (), (NA,)),
++    ("cat <<'E'\n$ ls\nE", "mutating", (), (NA, HERE)),
+     # Quoting helps here only when typed.
+     (
+         "x='$'",
+@@ -536,7 +540,7 @@ HIDDEN_UNCHANGED = [
+         "0<<<w B=2 rm -rf x",
+         "destructive",
+         ("assignment after a descriptor the parser took for the command",),
+-        (NA, "recursive removal"),
++        (NA, "recursive removal", HERE),
+     ),
+     (
+         "A=(x)y >/dev/null B=1 rm -rf x",
+@@ -957,18 +961,10 @@ def test_exec_with_an_indirect_name_stays_rejected(origin):
+                 "echo hi | sudo tee /etc/y </dev/null",
+                 "echo hi | sudo tee /etc/y <&-",
+                 "echo hi | { sudo tee /etc/y; } </etc/hostname",
+-                # A copy of a descriptor that is not the feed.
+-                "sudo true 0<&2 2<<EOF\ndata\nEOF",
+-                # A here-document on descriptor 2, and descriptor 0 stays what it was.
+-                "sudo true 2<<E </dev/stdin\nhi\nE",
+-                "sudo true 2<<E <&0\nhi\nE",
+                 # The feed goes to another command.
+                 "echo hi | cat </dev/stdin; sudo ls </dev/stdin",
+                 "echo hi | cat; sudo ls </dev/stdin",
+                 "echo hi | cat; sudo ls 0<&0",
+-                "cat << E | cat\nx\nE\nsudo ls </dev/stdin",
+-                "cat << 'E' | cat\nx\nE\nsudo ls <&0",
+-                "0<&0 <<E 2>&1 cat\nx\nE\necho hi | cat; sudo ls </dev/stdin",
+             )
+         ),
+         *(
+@@ -981,8 +977,6 @@ def test_exec_with_an_indirect_name_stays_rejected(origin):
+                 "echo hi | cat; e\\xec sudo ls </dev/stdin",
+                 'echo hi | cat; "exec" sudo ls </dev/stdin',
+                 "echo hi | cat; ex''ec sudo ls 2>/dev/null",
+-                "cat << E\nx\nE\nls | cat; exec sudo ls 2>/dev/null",
+-                "cat <<'exec' | cat\nx\nexec\n'exec' sudo ls </dev/stdin",
+                 # A lone `exec` puts its redirects on the shell, also when it has options.
+                 "echo hi | { exec </etc/hostname; sudo ls; }",
+                 "echo hi | { exec -- </etc/hostname; sudo ls; }",
+@@ -1000,6 +994,27 @@ def test_exec_with_an_indirect_name_stays_rejected(origin):
+                 "echo hi | (exec -a x </etc/hostname; sudo ls </dev/stdin)",
+             )
+         ),
++        *(
++            (command, "privileged", False, {NA, ELEVATES, HERE})
++            for command in (
++                # A copy of a descriptor that is not the feed.
++                "sudo true 0<&2 2<<EOF\ndata\nEOF",
++                # A here-document on descriptor 2, and descriptor 0 stays what it was.
++                "sudo true 2<<E </dev/stdin\nhi\nE",
++                "sudo true 2<<E <&0\nhi\nE",
++                # The here-document feeds `cat`, not `sudo`.
++                "cat << E | cat\nx\nE\nsudo ls </dev/stdin",
++                "cat << 'E' | cat\nx\nE\nsudo ls <&0",
++                "0<&0 <<E 2>&1 cat\nx\nE\necho hi | cat; sudo ls </dev/stdin",
++            )
++        ),
++        *(
++            (command, "privileged", False, {NA, ELEVATES, HERE, "session builtin"})
++            for command in (
++                "cat << E\nx\nE\nls | cat; exec sudo ls 2>/dev/null",
++                "cat <<'exec' | cat\nx\nexec\n'exec' sudo ls </dev/stdin",
++            )
++        ),
+         ("echo hi | cat </dev/stdin", "mutating", False, {NA}),
+         ("sudo tee /etc/y </dev/fd/0", "privileged", True, {NA, ELEVATES, DEV_FD}),
+     ],
+@@ -1385,8 +1400,14 @@ def test_regression_table(case):
+ def test_regression_table_from_vectors():
+     cases = vector_cases()
+     assert len(cases) >= 9
++    from nl_shell import targets
++
++    # The vectors describe the shipped target, with its allowlist.
++    selected = {"target": targets.load("ubuntu-26.04")}
++    if "target" not in inspect.signature(gate().classify).parameters:
++        selected = {}  # a gate without the allowlist must fail on the reason, not the keyword
+     for case in cases:
+-        check(case)
++        check(case, **selected)
+ 
+ 
+ def test_nothing_is_read_only():
+@@ -1488,7 +1509,7 @@ def test_vectors_file_loads():
+ 
+     loaded = vectors.load_target("ubuntu-26.04")
+     assert loaded == vectors.load(VECTORS)
+-    assert {v.row for v in loaded} >= {7, 13, 14, 15, 16, 23, 25, 30, 31}
++    assert {v.row for v in loaded} >= {7, 13, 14, 15, 16, 19, 20, 23, 25, 30, 31}
+     text = VECTORS.read_text(encoding="utf-8")
+     assert "#192" in text and "landed so far" in text
+ 

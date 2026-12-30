@@ -1,0 +1,19 @@
+The core fix is right, but the brief's invariant ("all text it writes before its `D` record reaches the real terminal, or `mirror_dropped` says it did not") can't be met. `D` carries no position in the PTY stream, so nl-shell has to guess whose the last text is. Three attempts guessed in different ways and each left new holes. Narrow the guarantee in the new brief.
+
+Keep (from the iteration 3 patch):
+- The copy goes on past a printed marker until `D`, with the filter in place, and the held text before the last marker is shown.
+- The bounded read at the end of the run, and the tests for both.
+
+Drop:
+- The comparison with the first prompt (`_is_prompt`, `_first_prompt`, `_Ownership.shown`). `mirror_dropped` keeps the meaning it has on `main`. Reproduced at sign-off: with `PROMPT_COMMAND='echo in $PWD'`, every command after `cd /` reports a loss though nothing was lost; with a hook that prints `AFTERNOON`, a lost `AFTER` is still silent because it matches the start.
+
+List as a known limit in pty-protocol v1 §6.2 and the threat model:
+- A command that prints the marker and then keeps the real one off the PTY (fd 1 moved, `stty olcuc`) can lose its last text without a report. Reliable detection becomes a separate issue; it probably needs a protocol change.
+- The third limit on prompt isolation (`D` kept from arriving while the channel stays open) needs an explicit decision in the brief, which allows only two limits now.
+
+Fix, each with a test that forces the timing:
+- Regression: when the prompt hook itself exits bash after the command closed fd 3, the hook's text is shown (`PROMPT_COMMAND='if [[ -n $leave ]]; then echo HOOK-TEXT; exit; fi'`, command `leave=1; printf 'mine\n'; exec 3>&-`, late PTY reads: 3 of 3 runs, never on `main`). An exited bash without `D` does not prove that no hook ran.
+- Race (adversary, not re-run at sign-off): `_exited()` reads `/proc/<pid>/stat` once, while a dying bash can still be `R`, so the last text before `exit` was lost in 5 of 60 runs under load. The present test sleeps in every read and can't catch it.
+- Deadline (reviewer, not re-run at sign-off): `_read_tail` does not check the clock between readiness and the read, so it took bytes written at 65 ms despite the 50 ms limit.
+
+Decide in the brief: a shell that is stopped (`kill -STOP $$`) loses unread output without a report under load. `main` does this too. Either cover it with the bounded read or list it as a limit.
